@@ -4,5 +4,5 @@ Package {
     src: "."
     caps: []
     test_caps: [.Fs]
-    deps: [Dep { name: "rdf" }]
+    deps: [Dep { name: "rdf" }, Dep { name: "iri" }]
 }

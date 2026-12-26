@@ -1,0 +1,210 @@
+/// The term dictionary: every distinct term gets one small integer id, and the rest of the
+/// stack works on ids alone.
+namespace rdf
+
+/// The id of a term in one `Dictionary`. Ids from different dictionaries do not compare.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct TermId {
+    pub raw: u32
+}
+
+/// The id every dictionary gives the default graph.
+pub const DEFAULT_GRAPH: TermId = TermId { raw: 0 }
+
+/// The id every dictionary gives the IRI `xsd:string`, the datatype of a plain literal.
+pub const XSD_STRING: TermId = TermId { raw: 1 }
+
+/// The id every dictionary gives the IRI `rdf:langString`, the datatype of a tagged string.
+pub const RDF_LANG_STRING: TermId = TermId { raw: 2 }
+
+/// Maps terms to ids and back. Ids are dense, start at 0 and are never reused or removed.
+///
+/// Each term is stored once, as a key whose first byte says what it is:
+/// `I<iri>`, `B<label>`, `S<lexical>` for a plain string, `@<lang> <lexical>` for a
+/// language-tagged string and `^<datatype> <lexical>` for any other literal. Neither a
+/// language tag nor an IRI can hold a space, so the first space ends the prefix.
+pub struct Dictionary {
+    priv keys: std.SecureMap<str, ()>
+    priv fresh: u64
+}
+
+/// An empty dictionary with a fixed hash key: ids and iteration are reproducible, which tests
+/// want. For terms that come from an untrusted source use `Dictionary.seeded`.
+pub fn Dictionary.new() -> Dictionary {
+    Dictionary.seeded(std.crypto.SipKey.from_bytes(b"blood-rdf-terms!"))
+}
+
+/// An empty dictionary whose hash key the caller draws at random, so an attacker who picks
+/// the terms cannot aim them at one hash bucket.
+pub fn Dictionary.seeded(key: std.crypto.SipKey) -> Dictionary {
+    let keys = std.SecureMap.with_key<str, ()>(key)
+    let _ = keys.put("D", ())
+    let d = Dictionary { keys, fresh: 0 }
+    let _ = d.iri(rdf.vocab.XSD_STRING)
+    let _ = d.iri(rdf.vocab.RDF_LANG_STRING)
+    d
+}
+
+/// How many ids are in use, counting the three every dictionary starts with.
+pub fn Dictionary.len(d: Dictionary) -> u64 { d.keys.len() }
+
+/// The id of this IRI, added if new.
+pub fn Dictionary.iri(mut d: Dictionary, value: str) -> TermId {
+    let key: str = "I"
+    key.push(value)
+    d.ensure(key)
+}
+
+/// The id of the blank node with this label, added if new.
+pub fn Dictionary.blank(mut d: Dictionary, label: str) -> TermId {
+    let key: str = "B"
+    key.push(label)
+    d.ensure(key)
+}
+
+/// A blank node no earlier call returned, with a generated label.
+pub fn Dictionary.fresh_blank(mut d: Dictionary) -> TermId {
+    loop {
+        let key: str = "Bg"
+        key.push_u64(d.fresh)
+        d.fresh += 1
+        if !d.keys.contains_str(key) { break d.ensure(key) }
+    }
+}
+
+/// The id of this plain `xsd:string` literal, added if new.
+pub fn Dictionary.string(mut d: Dictionary, lexical: str) -> TermId {
+    let key: str = "S"
+    key.push(lexical)
+    d.ensure(key)
+}
+
+/// The id of this language-tagged string, added if new. The tag is lower-cased.
+pub fn Dictionary.lang_string(mut d: Dictionary, lexical: str, lang: str) -> TermId {
+    let key: str = "@"
+    key.push(std.text.ascii_lower_str(lang))
+    key.push(" ")
+    key.push(lexical)
+    d.ensure(key)
+}
+
+/// The id of this literal with an explicit datatype, added if new. `xsd:string` gives the
+/// same id as `Dictionary.string`.
+pub fn Dictionary.typed(mut d: Dictionary, lexical: str, datatype: str) -> TermId {
+    if datatype == rdf.vocab.XSD_STRING { return d.string(lexical) }
+    let key: str = "^"
+    key.push(datatype)
+    key.push(" ")
+    key.push(lexical)
+    d.ensure(key)
+}
+
+/// The id of this term, added if new.
+pub fn Dictionary.intern(mut d: Dictionary, t: Term) -> TermId {
+    match t {
+        .Iri(value) => d.iri(value),
+        .Blank(label) => d.blank(label),
+        .Literal { lexical, datatype, lang } => {
+            if lang.len() > 0 { d.lang_string(lexical, lang) } else { d.typed(lexical, datatype) }
+        }
+    }
+}
+
+/// The id of this IRI if the dictionary holds it. Adds nothing.
+pub fn Dictionary.find_iri(d: Dictionary, value: str) -> Option<TermId> {
+    let key: str = "I"
+    key.push(value)
+    d.find_key(key)
+}
+
+/// What kind of term `id` names.
+pub fn Dictionary.kind(d: Dictionary, id: TermId) -> Kind {
+    match d.key(id).byte(0) {
+        'I' => .Iri,
+        'B' => .Blank,
+        'D' => .DefaultGraph,
+        _ => .Literal,
+    }
+}
+
+/// True for an IRI.
+pub fn Dictionary.is_iri(d: Dictionary, id: TermId) -> bool { d.key(id).byte(0) == 'I' }
+
+/// True for a blank node.
+pub fn Dictionary.is_blank(d: Dictionary, id: TermId) -> bool { d.key(id).byte(0) == 'B' }
+
+/// True for a literal.
+pub fn Dictionary.is_literal(d: Dictionary, id: TermId) -> bool {
+    let tag = d.key(id).byte(0)
+    tag == 'S' || tag == '@' || tag == '^'
+}
+
+/// The IRI text, the blank node label or the literal's lexical form; empty for the default graph.
+pub fn Dictionary.value(d: Dictionary, id: TermId) -> view str {
+    let key: view str = d.key(id)
+    let tag = key.byte(0)
+    if tag == '@' || tag == '^' {
+        let rest: view str = key[space_at(key) + 1..]
+        return rest
+    }
+    let rest: view str = key[1..]
+    rest
+}
+
+/// The language tag of a language-tagged string; empty for every other term.
+pub fn Dictionary.lang(d: Dictionary, id: TermId) -> view str {
+    let key: view str = d.key(id)
+    if key.byte(0) != '@' { return "" }
+    let tag: view str = key[1..space_at(key)]
+    tag
+}
+
+/// The datatype IRI of a literal; empty for a term that is not one.
+pub fn Dictionary.datatype(d: Dictionary, id: TermId) -> view str {
+    let key: view str = d.key(id)
+    let tag = key.byte(0)
+    if tag == '^' {
+        let iri: view str = key[1..space_at(key)]
+        return iri
+    }
+    if tag == 'S' { return d.value(XSD_STRING) }
+    if tag == '@' { return d.value(RDF_LANG_STRING) }
+    ""
+}
+
+/// The term as an owned value; `.None` for the default graph id, which names no term.
+pub fn Dictionary.term(d: Dictionary, id: TermId) -> Option<Term> {
+    match d.kind(id) {
+        .Iri => .Some(.Iri(d.value(id).to_owned())),
+        .Blank => .Some(.Blank(d.value(id).to_owned())),
+        .Literal => .Some(.Literal {
+            lexical: d.value(id).to_owned(),
+            datatype: d.datatype(id).to_owned(),
+            lang: d.lang(id).to_owned(),
+        }),
+        .DefaultGraph => .None,
+    }
+}
+
+priv fn Dictionary.ensure(mut d: Dictionary, key: str) -> TermId {
+    TermId { raw: d.keys.ensure_str(key, ()).to_u32() }
+}
+
+priv fn Dictionary.find_key(d: Dictionary, key: str) -> Option<TermId> {
+    match d.keys.index_of_str_opt(key) {
+        .Some(i) => .Some(TermId { raw: i.to_u32() }),
+        .None => .None,
+    }
+}
+
+priv fn Dictionary.key(d: Dictionary, id: TermId) -> view str {
+    d.keys.keys_view()[id.raw.to_u64()]
+}
+
+/// The index of the first space in `key`, which ends a language tag or datatype IRI.
+priv fn space_at(key: str) -> u64 {
+    for i in 1..key.len() {
+        if key.byte(i) == ' ' { return i }
+    }
+    key.len()
+}

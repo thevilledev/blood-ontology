@@ -1,0 +1,213 @@
+/// Token readers the line formats and Turtle share. Each one starts at byte `at` of `text`,
+/// leaves `at` just past what it read and appends the decoded text to `out`.
+namespace rdf.io
+
+/// The error for a problem at byte `at` of `text`. Finds the line by counting from the start,
+/// which only an error pays for.
+priv fn error_at(text: str, at: u64, msg: str) -> SyntaxError {
+    let stop = if at < text.len() { at } else { text.len() }
+    let line: u64 = 1
+    let line_start: u64 = 0
+    for i in 0..stop {
+        if text.byte(i) == '\n' {
+            line += 1
+            line_start = i + 1
+        }
+    }
+    SyntaxError { line, col: stop - line_start + 1, msg: msg.clone() }
+}
+
+/// Skips spaces and tabs.
+priv fn skip_blanks(text: str, mut at: u64) {
+    while at < text.len() && (text.byte(at) == ' ' || text.byte(at) == '\t') { at += 1 }
+}
+
+/// Skips to the end of the line, leaving `at` on the line break or at the end of `text`.
+priv fn skip_line(text: str, mut at: u64) {
+    while at < text.len() && text.byte(at) != '\n' && text.byte(at) != '\r' { at += 1 }
+}
+
+/// Appends `text[from..to]`. Callers cut only at ASCII bytes, so both ends are boundaries.
+priv fn push_run(mut out: str, text: str, from: u64, to: u64) {
+    if to > from {
+        let run: view str = text[from..to]
+        out.push(run)
+    }
+}
+
+/// Reads `<...>`, decoding `\u` and `\U` escapes. Does not check that the IRI is absolute.
+priv fn read_iriref(text: str, mut at: u64, mut out: str) fails { SyntaxError } {
+    let n = text.len()
+    let open = at
+    at += 1
+    let run = at
+    while at < n {
+        let c = text.byte(at)
+        if c == '>' {
+            push_run(mut out, text, run, at)
+            at += 1
+            return
+        }
+        if c == '\\' {
+            push_run(mut out, text, run, at)
+            at += 1
+            if at >= n || (text.byte(at) != 'u' && text.byte(at) != 'U') {
+                fail error_at(text, at - 1, "an IRI allows only \\u and \\U escapes")
+            }
+            let escape = at - 1
+            let cp = read_uchar(text, mut at)?
+            if cp < 128 && !iri_byte_ok(cp.to_u8()) {
+                fail error_at(text, escape, "escaped character is not allowed in an IRI")
+            }
+            std.text.push_scalar(mut out, cp)
+            run = at
+        } else {
+            if !iri_byte_ok(c) { fail error_at(text, at, "character is not allowed in an IRI") }
+            at += 1
+        }
+    }
+    fail error_at(text, open, "IRI is missing its closing >")
+}
+
+/// True for a byte an IRI may hold unescaped: anything but controls, space and `<>"{}|^`\`.
+priv fn iri_byte_ok(c: u8) -> bool {
+    c > ' ' && c != '<' && c != '>' && c != '"' && c != '{' && c != '}' && c != '|' && c != '^' && c != '`' && c != '\\'
+}
+
+/// Reads the hex digits of a `\uXXXX` or `\UXXXXXXXX` escape with `at` on the `u` or `U`.
+priv fn read_uchar(text: str, mut at: u64) -> u32 fails { SyntaxError } {
+    let digits: u64 = if text.byte(at) == 'u' { 4 } else { 8 }
+    let escape = at - 1
+    at += 1
+    if at + digits > text.len() { fail error_at(text, escape, "escape is cut short") }
+    let cp: u32 = 0
+    for i in 0..digits {
+        let h = hex_value(text.byte(at + i))
+        if h > 15 { fail error_at(text, at + i, "expected a hex digit") }
+        cp = cp * 16 + h
+    }
+    at += digits
+    if cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF) {
+        fail error_at(text, escape, "escape is not a Unicode scalar value")
+    }
+    cp
+}
+
+/// The value of a hex digit, or 16 for any other byte.
+priv fn hex_value(c: u8) -> u32 {
+    if c >= '0' && c <= '9' { return (c - '0').to_u32() }
+    if c >= 'a' && c <= 'f' { return (c - 'a').to_u32() + 10 }
+    if c >= 'A' && c <= 'F' { return (c - 'A').to_u32() + 10 }
+    16
+}
+
+/// Reads a `"..."` string on one line, decoding its escapes.
+priv fn read_quoted(text: str, mut at: u64, mut out: str) fails { SyntaxError } {
+    let n = text.len()
+    let open = at
+    at += 1
+    let run = at
+    while at < n {
+        let c = text.byte(at)
+        if c == '"' {
+            push_run(mut out, text, run, at)
+            at += 1
+            return
+        }
+        if c == '\n' || c == '\r' { fail error_at(text, at, "line break inside a string") }
+        if c == '\\' {
+            push_run(mut out, text, run, at)
+            at += 1
+            if at >= n { fail error_at(text, at - 1, "escape is cut short") }
+            read_string_escape(text, mut at, mut out)?
+            run = at
+        } else {
+            at += 1
+        }
+    }
+    fail error_at(text, open, "string is missing its closing quote")
+}
+
+/// Decodes one escape in a string with `at` on the byte after the backslash.
+priv fn read_string_escape(text: str, mut at: u64, mut out: str) fails { SyntaxError } {
+    let e = text.byte(at)
+    if e == 'u' || e == 'U' {
+        let cp = read_uchar(text, mut at)?
+        std.text.push_scalar(mut out, cp)
+        return
+    }
+    let decoded: u32 = match e {
+        't' => 9,
+        'b' => 8,
+        'n' => 10,
+        'r' => 13,
+        'f' => 12,
+        '"' => 34,
+        '\'' => 39,
+        '\\' => 92,
+        _ => 0,
+    }
+    if decoded == 0 { fail error_at(text, at - 1, "unknown escape in a string") }
+    std.text.push_scalar(mut out, decoded)
+    at += 1
+}
+
+/// Reads `_:label`, appending the label without the `_:`. A label holds no `:`. The N-Triples
+/// grammar as published allows one, but that is an erratum and the W3C tests reject it.
+priv fn read_blank_label(text: str, mut at: u64, mut out: str) fails { SyntaxError } {
+    let n = text.len()
+    if at + 1 >= n || text.byte(at + 1) != ':' { fail error_at(text, at, "expected _: to start a blank node") }
+    at += 2
+    let start = at
+    if at >= n { fail error_at(text, at, "blank node label is empty") }
+    let first = std.text.decode_char(text, at)
+    let c0: u32 = first.c
+    if !(is_pn_chars_u(c0) || (c0 >= '0' && c0 <= '9')) {
+        fail error_at(text, at, "character cannot start a blank node label")
+    }
+    at += first.len
+    let floor = at
+    while at < n {
+        let d = std.text.decode_char(text, at)
+        let c: u32 = d.c
+        if !(is_pn_chars(c) || c == '.') { break }
+        at += d.len
+    }
+    // A label cannot end with `.`: a trailing one ends the statement instead.
+    while at > floor && text.byte(at - 1) == '.' { at -= 1 }
+    push_run(mut out, text, start, at)
+}
+
+/// Reads `@tag`, appending the tag without the `@`.
+priv fn read_langtag(text: str, mut at: u64, mut out: str) fails { SyntaxError } {
+    let n = text.len()
+    at += 1
+    let start = at
+    while at < n && is_ascii_alpha(text.byte(at)) { at += 1 }
+    if at == start { fail error_at(text, at, "language tag must start with a letter") }
+    while at < n && text.byte(at) == '-' {
+        let sub = at + 1
+        let j = sub
+        while j < n && (is_ascii_alpha(text.byte(j)) || is_ascii_digit(text.byte(j))) { j += 1 }
+        if j == sub { fail error_at(text, at, "language subtag is empty") }
+        at = j
+    }
+    push_run(mut out, text, start, at)
+}
+
+priv fn is_ascii_alpha(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+
+priv fn is_ascii_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// `PN_CHARS_BASE` from the Turtle and SPARQL grammars.
+priv fn is_pn_chars_base(c: u32) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= 0xC0 && c <= 0xD6) || (c >= 0xD8 && c <= 0xF6) || (c >= 0xF8 && c <= 0x2FF) || (c >= 0x370 && c <= 0x37D) || (c >= 0x37F && c <= 0x1FFF) || (c >= 0x200C && c <= 0x200D) || (c >= 0x2070 && c <= 0x218F) || (c >= 0x2C00 && c <= 0x2FEF) || (c >= 0x3001 && c <= 0xD7FF) || (c >= 0xF900 && c <= 0xFDCF) || (c >= 0xFDF0 && c <= 0xFFFD) || (c >= 0x10000 && c <= 0xEFFFF)
+}
+
+/// `PN_CHARS_U` as Turtle defines it: `PN_CHARS_BASE` or `_`.
+priv fn is_pn_chars_u(c: u32) -> bool { is_pn_chars_base(c) || c == '_' }
+
+/// `PN_CHARS`: what a name may hold after its first character, apart from `.`.
+priv fn is_pn_chars(c: u32) -> bool {
+    is_pn_chars_u(c) || c == '-' || (c >= '0' && c <= '9') || c == 0xB7 || (c >= 0x300 && c <= 0x36F) || (c >= 0x203F && c <= 0x2040)
+}

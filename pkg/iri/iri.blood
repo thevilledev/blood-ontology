@@ -1,9 +1,139 @@
-/// IRIs as RDF uses them: parsed into components without normalising.
+/// IRIs as RDF uses them: split into components and resolved against a base, without the
+/// normalisation a WHATWG URL parser applies. RDF compares IRIs character by character, so the
+/// text that goes in is the text that comes out.
 namespace iri
 
-/// True when `s` starts with a scheme followed by `:`.
+/// A byte range `from..to` inside the IRI it was split from.
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub from: u64
+    pub to: u64
+}
+
+/// The five components of an IRI reference (RFC 3986 section 3). `path` is always present and
+/// may be empty; each other component is present only when its flag is set, so an empty query
+/// (`a?`) differs from no query (`a`).
+@derive(Eq, Show)
+pub struct Parts {
+    pub has_scheme: bool
+    pub scheme: Span
+    pub has_authority: bool
+    pub authority: Span
+    pub path: Span
+    pub has_query: bool
+    pub query: Span
+    pub has_fragment: bool
+    pub fragment: Span
+}
+
+/// Splits an IRI reference into its components. Every string splits: validity is not checked.
+pub fn split(s: str) -> Parts {
+    let n = s.len()
+    let none = Span { from: 0, to: 0 }
+    let at: u64 = 0
+    let has_scheme = false
+    let scheme = none
+    let colon = scheme_len(s)
+    if colon > 0 {
+        has_scheme = true
+        scheme = Span { from: 0, to: colon }
+        at = colon + 1
+    }
+    let has_authority = false
+    let authority = none
+    if at + 1 < n && s.byte(at) == '/' && s.byte(at + 1) == '/' {
+        let from = at + 2
+        let to = scan_until(s, from, true)
+        has_authority = true
+        authority = Span { from, to }
+        at = to
+    }
+    let path_end = scan_until(s, at, false)
+    let path = Span { from: at, to: path_end }
+    at = path_end
+    let has_query = false
+    let query = none
+    if at < n && s.byte(at) == '?' {
+        let to = find_byte(s, at + 1, '#')
+        has_query = true
+        query = Span { from: at + 1, to }
+        at = to
+    }
+    let has_fragment = false
+    let fragment = none
+    if at < n && s.byte(at) == '#' {
+        has_fragment = true
+        fragment = Span { from: at + 1, to: n }
+    }
+    Parts { has_scheme, scheme, has_authority, authority, path, has_query, query, has_fragment, fragment }
+}
+
+/// True when `s` starts with a scheme followed by `:`, which makes it an absolute IRI or one
+/// with a fragment. RDF syntaxes without a base, such as N-Triples, accept only these.
 pub fn is_absolute(s: str) -> bool {
     scheme_len(s) > 0
+}
+
+/// Resolves `reference` against `base` (RFC 3986 section 5.2.2, strict). `base` should be
+/// absolute; with a relative base the result is relative too.
+pub fn resolve(base: str, reference: str) -> str {
+    let r = split(reference)
+    let b = split(base)
+    let out: str = ""
+    if r.has_scheme {
+        push_span(mut out, reference, r.scheme)
+        out.push(":")
+        if r.has_authority {
+            out.push("//")
+            push_span(mut out, reference, r.authority)
+        }
+        push_without_dots(mut out, reference, r.path)
+        push_query(mut out, reference, r)
+    } else {
+        if b.has_scheme {
+            push_span(mut out, base, b.scheme)
+            out.push(":")
+        }
+        if r.has_authority {
+            out.push("//")
+            push_span(mut out, reference, r.authority)
+            push_without_dots(mut out, reference, r.path)
+            push_query(mut out, reference, r)
+        } else {
+            if b.has_authority {
+                out.push("//")
+                push_span(mut out, base, b.authority)
+            }
+            if r.path.from == r.path.to {
+                push_span(mut out, base, b.path)
+                if r.has_query {
+                    push_query(mut out, reference, r)
+                } else {
+                    push_query(mut out, base, b)
+                }
+            } else {
+                if reference.byte(r.path.from) == '/' {
+                    push_without_dots(mut out, reference, r.path)
+                } else {
+                    let merged = merge(base, b, reference, r)
+                    push_without_dots(mut out, merged, Span { from: 0, to: merged.len() })
+                }
+                push_query(mut out, reference, r)
+            }
+        }
+    }
+    if r.has_fragment {
+        out.push("#")
+        push_span(mut out, reference, r.fragment)
+    }
+    out
+}
+
+/// The path with its `.` and `..` segments removed (RFC 3986 section 5.2.4).
+pub fn remove_dot_segments(path: str) -> str {
+    let out: str = ""
+    push_without_dots(mut out, path, Span { from: 0, to: path.len() })
+    out
 }
 
 /// The length of the scheme at the start of `s`, without the `:`; 0 when there is none.
@@ -15,6 +145,101 @@ priv fn scheme_len(s: str) -> u64 {
         if !(is_alpha(c) || is_digit(c) || c == '+' || c == '-' || c == '.') { return 0 }
     }
     0
+}
+
+/// The first index at or after `from` holding `?` or `#`, or `/` too when `stop_at_slash`;
+/// the length of `s` when there is none.
+priv fn scan_until(s: str, from: u64, stop_at_slash: bool) -> u64 {
+    for i in from..s.len() {
+        let c = s.byte(i)
+        if c == '?' || c == '#' || (stop_at_slash && c == '/') { return i }
+    }
+    s.len()
+}
+
+priv fn find_byte(s: str, from: u64, want: u8) -> u64 {
+    for i in from..s.len() {
+        if s.byte(i) == want { return i }
+    }
+    s.len()
+}
+
+priv fn push_span(mut out: str, s: str, span: Span) {
+    let part: view str = s[span.from..span.to]
+    out.push(part)
+}
+
+priv fn push_query(mut out: str, s: str, p: Parts) {
+    if p.has_query {
+        out.push("?")
+        push_span(mut out, s, p.query)
+    }
+}
+
+/// The base path up to its last `/`, followed by the reference path (RFC 3986 section 5.2.3).
+priv fn merge(base: str, b: Parts, reference: str, r: Parts) -> str {
+    let out: str = ""
+    if b.has_authority && b.path.from == b.path.to {
+        out.push("/")
+    } else {
+        let cut = b.path.from
+        for i in b.path.from..b.path.to {
+            if base.byte(i) == '/' { cut = i + 1 }
+        }
+        push_span(mut out, base, Span { from: b.path.from, to: cut })
+    }
+    push_span(mut out, reference, r.path)
+    out
+}
+
+/// Appends `s[span]` to `out` with dot segments removed. Output segments are tracked by the
+/// offsets where they start in `out`, so `..` truncates back to the previous one.
+priv fn push_without_dots(mut out: str, s: str, span: Span) {
+    let floor = out.len()
+    let starts: Vec<u64> = []
+    let at = span.from
+    let end = span.to
+    while at < end {
+        // A segment is an optional leading `/` and the text up to the next `/`.
+        let lead = s.byte(at) == '/'
+        let body = if lead { at + 1 } else { at }
+        let stop = body
+        while stop < end && s.byte(stop) != '/' { stop += 1 }
+        let len = stop - body
+        let dot = len == 1 && s.byte(body) == '.'
+        let dotdot = len == 2 && s.byte(body) == '.' && s.byte(body + 1) == '.'
+        if dot || dotdot {
+            if dotdot {
+                if starts.len() > 0 {
+                    let last = starts[starts.len() - 1]
+                    starts.truncate(starts.len() - 1)
+                    truncate_text(mut out, last)
+                } else {
+                    truncate_text(mut out, floor)
+                }
+            }
+            // A dot segment at the very end leaves a trailing `/`; one at the very start of a
+            // relative path leaves nothing.
+            if stop == end && lead { out.push("/") }
+            if stop == end && !lead { break }
+            at = stop
+            if !lead && at < end { at += 1 }
+        } else {
+            starts.push(out.len())
+            if lead { out.push("/") }
+            let seg: view str = s[body..stop]
+            out.push(seg)
+            at = stop
+        }
+    }
+}
+
+/// Cuts `out` back to `len` bytes. `len` is always a previous length of `out`, so it sits on a
+/// character boundary.
+priv fn truncate_text(mut out: str, len: u64) {
+    let head: view str = out[0..len]
+    let kept: str = head.to_owned()
+    out = kept
 }
 
 priv fn is_alpha(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }

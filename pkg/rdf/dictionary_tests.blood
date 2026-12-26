@@ -1,0 +1,108 @@
+namespace rdf
+
+test "a new dictionary holds the default graph and the two built-in datatypes" {
+    let d = Dictionary.new()
+    assert d.len() == 3
+    assert d.kind(DEFAULT_GRAPH) == .DefaultGraph
+    assert d.value(XSD_STRING) == rdf.vocab.XSD_STRING
+    assert d.value(RDF_LANG_STRING) == rdf.vocab.RDF_LANG_STRING
+    assert d.term(DEFAULT_GRAPH).is_none()
+}
+
+test "the same term always gets the same id" {
+    let d = Dictionary.new()
+    let a = d.iri("http://example.org/a")
+    let b = d.iri("http://example.org/b")
+    assert a != b
+    assert d.iri("http://example.org/a") == a
+    assert d.len() == 5
+    assert d.find_iri("http://example.org/b") == .Some(b)
+    assert d.find_iri("http://example.org/c").is_none()
+    assert d.len() == 5
+}
+
+test "an IRI, a blank node and a string with the same text are three terms" {
+    let d = Dictionary.new()
+    let i = d.iri("x")
+    let b = d.blank("x")
+    let s = d.string("x")
+    assert i != b && b != s && i != s
+    assert d.kind(i) == .Iri && d.is_iri(i)
+    assert d.kind(b) == .Blank && d.is_blank(b)
+    assert d.kind(s) == .Literal && d.is_literal(s)
+    assert d.value(i) == "x" && d.value(b) == "x" && d.value(s) == "x"
+}
+
+test "literals keep their lexical form, datatype and language" {
+    let d = Dictionary.new()
+    let plain = d.string("a b")
+    let tagged = d.lang_string("a b", "en-GB")
+    let typed = d.typed("1 2", "http://example.org/dt")
+    assert d.value(plain) == "a b" && d.lang(plain) == "" && d.datatype(plain) == rdf.vocab.XSD_STRING
+    assert d.value(tagged) == "a b" && d.lang(tagged) == "en-gb"
+    assert d.datatype(tagged) == rdf.vocab.RDF_LANG_STRING
+    assert d.value(typed) == "1 2" && d.lang(typed) == "" && d.datatype(typed) == "http://example.org/dt"
+    assert d.datatype(d.iri("x")) == "" && d.lang(d.iri("x")) == ""
+}
+
+test "a literal typed xsd:string is the plain literal" {
+    let d = Dictionary.new()
+    assert d.typed("x", rdf.vocab.XSD_STRING) == d.string("x")
+}
+
+test "language tags that differ only in case are one term" {
+    let d = Dictionary.new()
+    assert d.lang_string("chat", "FR") == d.lang_string("chat", "fr")
+    assert d.lang_string("chat", "fr") != d.lang_string("chat", "en")
+}
+
+test "an empty lexical form and a lexical form with spaces round-trip" {
+    let d = Dictionary.new()
+    let e = d.string("")
+    let t = d.typed("", "http://example.org/dt")
+    let l = d.lang_string(" lead", "en")
+    assert d.value(e) == "" && d.value(t) == "" && d.value(l) == " lead"
+    assert d.datatype(t) == "http://example.org/dt"
+}
+
+test "terms round-trip through intern and term" {
+    let d = Dictionary.new()
+    let terms: Vec<Term> = [
+        Term.iri("http://example.org/a"),
+        Term.blank("b0"),
+        Term.string("hello"),
+        Term.lang_string("hello", "en"),
+        Term.typed("42", rdf.vocab.XSD_INTEGER),
+    ]
+    for t in terms {
+        let id = d.intern(t)
+        assert d.term(id) == .Some(t.clone())
+        assert d.intern(t) == id
+    }
+}
+
+test "fresh blank nodes never repeat and never collide with a label in use" {
+    let d = Dictionary.new()
+    let taken = d.blank("g0")
+    let a = d.fresh_blank()
+    let b = d.fresh_blank()
+    assert a != taken && b != taken && a != b
+    assert d.is_blank(a) && d.is_blank(b)
+}
+
+test "a dataset is a set of quads" {
+    let ds = Dataset.new()
+    let s = ds.dict.iri("http://example.org/s")
+    let p = ds.dict.iri("http://example.org/p")
+    let o = ds.dict.string("o")
+    let g = ds.dict.iri("http://example.org/g")
+    assert ds.is_empty()
+    assert ds.insert(Quad.triple(s, p, o))
+    assert !ds.insert(Quad.triple(s, p, o))
+    assert ds.insert(Quad { s, p, o, g })
+    assert ds.len() == 2
+    assert ds.contains(Quad.triple(s, p, o)) && !ds.contains(Quad.triple(s, p, s))
+    assert ds.quads()[0] == Quad.triple(s, p, o) && ds.quads()[1].g == g
+    assert ds.remove(Quad.triple(s, p, o)) && !ds.remove(Quad.triple(s, p, o))
+    assert ds.len() == 1
+}

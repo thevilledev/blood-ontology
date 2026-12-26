@@ -1,0 +1,201 @@
+/// N-Triples and N-Quads (RDF 1.1): one statement a line, absolute IRIs, no prefixes.
+namespace rdf.io
+
+/// Parses N-Triples, adding each triple to the default graph of `ds`. On a failure `ds`
+/// keeps the statements read before it.
+pub fn parse_ntriples(text: str, mut ds: rdf.Dataset) fails { SyntaxError } {
+    parse_lines(text, mut ds, false)?
+}
+
+/// Parses N-Quads, adding each statement to `ds`. A statement with no graph label goes to the
+/// default graph. On a failure `ds` keeps the statements read before it.
+pub fn parse_nquads(text: str, mut ds: rdf.Dataset) fails { SyntaxError } {
+    parse_lines(text, mut ds, true)?
+}
+
+priv fn parse_lines(text: str, mut ds: rdf.Dataset, graph_ok: bool) fails { SyntaxError } {
+    let n = text.len()
+    let at: u64 = 0
+    while at < n {
+        skip_blanks(text, mut at)
+        if at >= n { break }
+        let c = text.byte(at)
+        if c == '\n' || c == '\r' {
+            at += 1
+        } else {
+            if c == '#' {
+                skip_line(text, mut at)
+            } else {
+                read_statement(text, mut at, mut ds, graph_ok)?
+            }
+        }
+    }
+}
+
+/// Reads one statement and whatever follows it on its line.
+priv fn read_statement(text: str, mut at: u64, mut ds: rdf.Dataset, graph_ok: bool) fails { SyntaxError } {
+    let n = text.len()
+    let s = read_term(text, mut at, mut ds, true, false, "subject")?
+    skip_blanks(text, mut at)
+    let p = read_term(text, mut at, mut ds, false, false, "predicate")?
+    skip_blanks(text, mut at)
+    let o = read_term(text, mut at, mut ds, true, true, "object")?
+    skip_blanks(text, mut at)
+    let g = rdf.DEFAULT_GRAPH
+    if graph_ok && at < n && (text.byte(at) == '<' || text.byte(at) == '_') {
+        g = read_term(text, mut at, mut ds, true, false, "graph label")?
+        skip_blanks(text, mut at)
+    }
+    if at >= n || text.byte(at) != '.' { fail error_at(text, at, "expected . to end the statement") }
+    at += 1
+    skip_blanks(text, mut at)
+    if at < n {
+        let c = text.byte(at)
+        if c == '#' {
+            skip_line(text, mut at)
+        } else {
+            if c != '\n' && c != '\r' { fail error_at(text, at, "expected the line to end after .") }
+        }
+    }
+    let _ = ds.insert(rdf.Quad { s, p, o, g })
+}
+
+/// Reads one term. An IRI is always allowed; `blank_ok` and `literal_ok` allow the other two.
+priv fn read_term(text: str, mut at: u64, mut ds: rdf.Dataset, blank_ok: bool, literal_ok: bool, what: str) -> rdf.TermId fails { SyntaxError } {
+    if at >= text.len() { fail error_at(text, at, "statement is cut short: expected a $what") }
+    let c = text.byte(at)
+    if c == '<' { return read_absolute_iri(text, mut at, mut ds)? }
+    if c == '_' && blank_ok {
+        let label: str = ""
+        read_blank_label(text, mut at, mut label)?
+        return ds.dict.blank(label)
+    }
+    if c == '"' && literal_ok { return read_literal(text, mut at, mut ds)? }
+    fail error_at(text, at, "expected a $what")
+}
+
+priv fn read_absolute_iri(text: str, mut at: u64, mut ds: rdf.Dataset) -> rdf.TermId fails { SyntaxError } {
+    let open = at
+    let value: str = ""
+    read_iriref(text, mut at, mut value)?
+    if !iri.is_absolute(value) { fail error_at(text, open, "IRI must be absolute") }
+    ds.dict.iri(value)
+}
+
+priv fn read_literal(text: str, mut at: u64, mut ds: rdf.Dataset) -> rdf.TermId fails { SyntaxError } {
+    let n = text.len()
+    let lexical: str = ""
+    read_quoted(text, mut at, mut lexical)?
+    if at < n && text.byte(at) == '@' {
+        let lang: str = ""
+        read_langtag(text, mut at, mut lang)?
+        return ds.dict.lang_string(lexical, lang)
+    }
+    if at + 1 < n && text.byte(at) == '^' && text.byte(at + 1) == '^' {
+        at += 2
+        if at >= n || text.byte(at) != '<' { fail error_at(text, at, "expected a datatype IRI after ^^") }
+        let open = at
+        let datatype: str = ""
+        read_iriref(text, mut at, mut datatype)?
+        if !iri.is_absolute(datatype) { fail error_at(text, open, "IRI must be absolute") }
+        return ds.dict.typed(lexical, datatype)
+    }
+    ds.dict.string(lexical)
+}
+
+/// The default graph of `ds` as N-Triples, one triple a line in insertion order. Quads in
+/// named graphs are left out: N-Triples cannot say which graph a triple is in.
+pub fn write_ntriples(ds: rdf.Dataset) -> str {
+    let out: str = ""
+    for q in ds.quads() {
+        if q.g == rdf.DEFAULT_GRAPH { push_statement(mut out, ds.dict, q) }
+    }
+    out
+}
+
+/// All of `ds` as N-Quads, one statement a line in insertion order.
+pub fn write_nquads(ds: rdf.Dataset) -> str {
+    let out: str = ""
+    for q in ds.quads() { push_statement(mut out, ds.dict, q) }
+    out
+}
+
+priv fn push_statement(mut out: str, d: rdf.Dictionary, q: rdf.Quad) {
+    push_term(mut out, d, q.s)
+    out.push(" ")
+    push_term(mut out, d, q.p)
+    out.push(" ")
+    push_term(mut out, d, q.o)
+    if q.g != rdf.DEFAULT_GRAPH {
+        out.push(" ")
+        push_term(mut out, d, q.g)
+    }
+    out.push(" .\n")
+}
+
+/// Appends one term in N-Triples syntax: `<iri>`, `_:label`, `"text"`, `"text"@lang` or
+/// `"text"^^<datatype>`. Appends nothing for the default graph id.
+pub fn push_term(mut out: str, d: rdf.Dictionary, id: rdf.TermId) {
+    match d.kind(id) {
+        .Iri => push_iri(mut out, d.value(id)),
+        .Blank => {
+            out.push("_:")
+            out.push(d.value(id))
+        }
+        .Literal => {
+            out.push("\"")
+            push_escaped_string(mut out, d.value(id))
+            out.push("\"")
+            let lang: view str = d.lang(id)
+            if lang.len() > 0 {
+                out.push("@")
+                out.push(lang)
+            } else {
+                let datatype: view str = d.datatype(id)
+                if datatype != rdf.vocab.XSD_STRING {
+                    out.push("^^")
+                    push_iri(mut out, datatype)
+                }
+            }
+        }
+        .DefaultGraph => {}
+    }
+}
+
+/// Appends `<iri>`. A byte the grammar does not allow is written as a `\u` escape, which keeps
+/// the statement on one line. Such an IRI is not valid, and a parser refuses it either way.
+priv fn push_iri(mut out: str, value: str) {
+    out.push("<")
+    let run: u64 = 0
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if c < 128 && !iri_byte_ok(c) {
+            push_run(mut out, value, run, i)
+            out.push("\\u00")
+            out.push(HEX[(c / 16).to_u64()..(c / 16).to_u64() + 1])
+            out.push(HEX[(c % 16).to_u64()..(c % 16).to_u64() + 1])
+            run = i + 1
+        }
+    }
+    push_run(mut out, value, run, value.len())
+    out.push(">")
+}
+
+priv const HEX: str = "0123456789ABCDEF"
+
+/// Appends a lexical form with `"`, `\`, line feed and carriage return escaped.
+priv fn push_escaped_string(mut out: str, lexical: str) {
+    let run: u64 = 0
+    for i in 0..lexical.len() {
+        let c = lexical.byte(i)
+        if c == '"' || c == '\\' || c == '\n' || c == '\r' {
+            push_run(mut out, lexical, run, i)
+            if c == '"' { out.push("\\\"") }
+            if c == '\\' { out.push("\\\\") }
+            if c == '\n' { out.push("\\n") }
+            if c == '\r' { out.push("\\r") }
+            run = i + 1
+        }
+    }
+    push_run(mut out, lexical, run, lexical.len())
+}

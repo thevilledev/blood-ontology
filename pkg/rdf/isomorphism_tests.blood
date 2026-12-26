@@ -1,0 +1,108 @@
+namespace rdf
+
+/// A term from test shorthand: `_:x` is a blank node, `"x` a string, anything else an IRI.
+priv fn term(mut d: Dictionary, text: str) -> TermId {
+    if text.starts_with("_:") { return d.blank(text[2..]) }
+    if text.starts_with("\"") { return d.string(text[1..]) }
+    if text == "" { return DEFAULT_GRAPH }
+    d.iri(text)
+}
+
+/// A dataset from `subject predicate object` lines, with an optional fourth graph column.
+priv fn dataset(lines: str) -> Dataset {
+    let ds = Dataset.new()
+    for line in lines.lines() {
+        let parts = line.trim().split(" ")
+        if parts.len() >= 3 {
+            let s = term(mut ds.dict, parts[0])
+            let p = term(mut ds.dict, parts[1])
+            let o = term(mut ds.dict, parts[2])
+            let g = if parts.len() > 3 { term(mut ds.dict, parts[3]) } else { DEFAULT_GRAPH }
+            let _ = ds.insert(Quad { s, p, o, g })
+        }
+    }
+    ds
+}
+
+priv fn same(a: str, b: str) -> bool {
+    isomorphic(dataset(a), dataset(b))
+}
+
+test "ground datasets are isomorphic exactly when they are equal" {
+    assert same("e:s e:p e:o\ne:s e:p \"x", "e:s e:p \"x\ne:s e:p e:o")
+    assert !same("e:s e:p e:o", "e:s e:p e:o2")
+    assert !same("e:s e:p e:o", "e:s e:p \"e:o")
+    assert !same("e:s e:p e:o", "e:s e:p e:o\ne:s e:p e:o2")
+    assert same("", "")
+}
+
+test "blank nodes may be renamed" {
+    assert same("_:a e:p _:b\n_:b e:p e:o", "_:x e:p _:y\n_:y e:p e:o")
+    assert same("_:a e:p _:b\n_:b e:p e:o", "_:b e:p _:a\n_:a e:p e:o")
+    assert !same("_:a e:p _:b\n_:b e:p e:o", "_:x e:p _:y\n_:x e:p e:o")
+}
+
+test "a blank node is not an IRI and two nodes are not one" {
+    assert !same("_:a e:p e:o", "e:a e:p e:o")
+    assert !same("_:a e:p _:a", "_:a e:p _:b")
+    assert !same("_:a e:p _:b\n_:b e:p _:a", "_:a e:p _:a\n_:b e:p _:b")
+}
+
+test "one cycle of six is not two cycles of three" {
+    let six = "_:a e:p _:b\n_:b e:p _:c\n_:c e:p _:d\n_:d e:p _:e\n_:e e:p _:f\n_:f e:p _:a"
+    let twice_three = "_:a e:p _:b\n_:b e:p _:c\n_:c e:p _:a\n_:d e:p _:e\n_:e e:p _:f\n_:f e:p _:d"
+    let six_renamed = "_:q e:p _:r\n_:t e:p _:u\n_:r e:p _:s\n_:v e:p _:q\n_:s e:p _:t\n_:u e:p _:v"
+    assert !same(six, twice_three)
+    assert same(six, six_renamed)
+    assert same(twice_three, twice_three)
+}
+
+test "blank nodes that look alike everywhere still pair up" {
+    assert same("_:a e:p e:o\n_:b e:p e:o\n_:c e:p e:o", "_:x e:p e:o\n_:y e:p e:o\n_:z e:p e:o")
+    assert !same("_:a e:p e:o\n_:b e:p e:o\n_:c e:q e:o", "_:x e:p e:o\n_:y e:q e:o\n_:z e:q e:o")
+}
+
+test "blank nodes are matched as graph names and predicates count" {
+    assert same("e:s e:p e:o _:g\n_:g e:label \"g", "e:s e:p e:o _:h\n_:h e:label \"g")
+    assert !same("e:s e:p e:o _:g\n_:g e:label \"g", "e:s e:p e:o _:h\n_:k e:label \"g")
+    assert !same("_:a e:p _:b", "_:a e:q _:b")
+    assert !same("e:s e:p e:o e:g", "e:s e:p e:o")
+}
+
+test "the same dataset under a random renaming and order is isomorphic" {
+    verify.property(seed: 7, trials: 150) { mut t =>
+        let nodes = t.pick(6) + 1
+        let edges = t.pick(12) + 1
+        let forward: str = ""
+        let lines: Vec<str> = []
+        // A random renaming: node i becomes node (i * step + shift) mod nodes, with step coprime.
+        let shift = t.pick(nodes)
+        for _ in 0..edges {
+            let s = t.pick(nodes)
+            let o = t.pick(nodes)
+            let p = t.pick(2)
+            forward.push("_:n$s e:p$p _:n$o\n")
+            let rs = (s + shift) % nodes
+            let ro = (o + shift) % nodes
+            lines.push("_:m$rs e:p$p _:m$ro")
+        }
+        lines.reverse()
+        same(forward, std.text.join(lines, "\n"))
+    }
+}
+
+test "changing one predicate breaks isomorphism" {
+    verify.property(seed: 11, trials: 150) { mut t =>
+        let nodes = t.pick(5) + 1
+        let edges = t.pick(8) + 1
+        let a: str = ""
+        let b: str = ""
+        for i in 0..edges {
+            let s = t.pick(nodes)
+            let o = t.pick(nodes)
+            a.push("_:n$s e:p _:n$o\n")
+            if i == 0 { b.push("_:n$s e:other _:n$o\n") } else { b.push("_:n$s e:p _:n$o\n") }
+        }
+        !same(a, b)
+    }
+}

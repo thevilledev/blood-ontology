@@ -10,7 +10,7 @@ An RDF, SPARQL and OWL RL pipeline and knowledge graph engine, written from firs
 | Milestone | State |
 |---|---|
 | M0 Workspace, toolchain pin, W3C suites | done |
-| M1 RDF model, N-Triples, N-Quads | in progress |
+| M1 RDF model, N-Triples, N-Quads, isomorphism | done |
 | M2 Turtle, TriG | planned |
 | M3 Triple store | planned |
 | M4 SPARQL 1.1 Query | planned |
@@ -20,6 +20,16 @@ An RDF, SPARQL and OWL RL pipeline and knowledge graph engine, written from firs
 | M8 SPARQL HTTP endpoint | planned |
 | M9 MCP server | planned |
 | M10 Persistent store on `kv` | planned |
+
+## Conformance
+
+Each row is a test that fails unless every case in the W3C manifest has the right outcome.
+Run them with `blood test --tag w3c`.
+
+| Suite | Cases | Passing |
+|---|---|---|
+| RDF 1.1 N-Triples syntax | 70 | 70 |
+| RDF 1.1 N-Quads syntax | 87 | 87 |
 
 ## Build and test
 

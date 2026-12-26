@@ -1,5 +1,0 @@
-namespace rdf
-
-test "rdf sees iri" {
-    assert probe("urn:a")
-}

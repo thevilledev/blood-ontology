@@ -1,0 +1,144 @@
+namespace rdf.io
+
+priv fn parsed(text: str) -> rdf.Dataset fails { SyntaxError } {
+    let ds = rdf.Dataset.new()
+    parse_nquads(text, mut ds)?
+    ds
+}
+
+/// The error parsing `text` gives, or a `SyntaxError` at 0:0 when it parses.
+priv fn error_of(text: str) -> SyntaxError {
+    let ds = rdf.Dataset.new()
+    try {
+        parse_nquads(text, mut ds)?
+        SyntaxError { line: 0, col: 0, msg: "parsed" }
+    } catch {
+        e => e
+    }
+}
+
+test "a triple with an IRI, a blank node and each kind of literal" {
+    let ds = parsed("<http://e/s> <http://e/p> <http://e/o> .\n_:b1 <http://e/p> \"plain\" .\n<http://e/s> <http://e/p> \"chat\"@FR-be .\n<http://e/s> <http://e/p> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n")?
+    assert ds.len() == 4
+    let q = ds.quads()
+    assert ds.dict.value(q[0].s) == "http://e/s" && ds.dict.is_iri(q[0].o)
+    assert ds.dict.is_blank(q[1].s) && ds.dict.value(q[1].s) == "b1"
+    assert ds.dict.value(q[1].o) == "plain" && ds.dict.datatype(q[1].o) == rdf.vocab.XSD_STRING
+    assert ds.dict.value(q[2].o) == "chat" && ds.dict.lang(q[2].o) == "fr-be"
+    assert ds.dict.value(q[3].o) == "1" && ds.dict.datatype(q[3].o) == rdf.vocab.XSD_INTEGER
+    assert q[0].g == rdf.DEFAULT_GRAPH
+}
+
+test "N-Quads puts a statement in its graph and N-Triples refuses a graph label" {
+    let ds = parsed("<http://e/s> <http://e/p> <http://e/o> <http://e/g> .\n<http://e/s> <http://e/p> <http://e/o> _:g .")?
+    assert ds.len() == 2
+    assert ds.dict.value(ds.quads()[0].g) == "http://e/g"
+    assert ds.dict.is_blank(ds.quads()[1].g)
+    let triples = rdf.Dataset.new()
+    let refused = try {
+        parse_ntriples("<http://e/s> <http://e/p> <http://e/o> <http://e/g> .", mut triples)?
+        false
+    } catch {
+        SyntaxError { .. } => true,
+    }
+    assert refused
+}
+
+test "blank lines, comments, CRLF and missing spaces are fine" {
+    let ds = parsed("# header\r\n\r\n  <http://e/s><http://e/p><http://e/o>.# trailing\r\n\t\n<http://e/s><http://e/p>_:o.\n<http://e/s> <http://e/p> \"x\" . ")?
+    assert ds.len() == 3
+    assert ds.dict.value(ds.quads()[1].o) == "o"
+}
+
+test "escapes decode in strings and IRIs" {
+    let ds = parsed("<http://e/\\u00E9> <http://e/p> \"tab\\t quote\\\" back\\\\ nl\\n u\\u00e9 U\\U0001F600 sq\\'\" .")?
+    let q = ds.quads()[0]
+    assert ds.dict.value(q.s) == "http://e/é"
+    assert ds.dict.value(q.o) == "tab\t quote\" back\\ nl\n ué U😀 sq'"
+}
+
+test "the same blank label is the same node and a repeated statement is stored once" {
+    let ds = parsed("_:a <http://e/p> _:a .\n_:a <http://e/p> _:a .\n_:a <http://e/p> _:b .")?
+    assert ds.len() == 2
+    assert ds.quads()[0].s == ds.quads()[0].o
+    assert ds.quads()[1].s != ds.quads()[1].o
+}
+
+test "an error names the line and column" {
+    let e = error_of("<http://e/s> <http://e/p> <http://e/o> .\n<http://e/s> <http://e/p> oops .")
+    assert e.line == 2 && e.col == 27
+    assert e.msg == "expected a object"
+    let cut = error_of("<http://e/s> <http://e/p>")
+    assert cut.line == 1 && cut.col == 26
+}
+
+test "what N-Triples refuses" {
+    let bad: Vec<str> = [
+        "<s> <http://e/p> <http://e/o> .",
+        "<http://e/s> <http://e/p> <http://e/o>",
+        "<http://e/s> <http://e/p> <http://e/o> . <http://e/s> <http://e/p> <http://e/o> .",
+        "\"lit\" <http://e/p> <http://e/o> .",
+        "<http://e/s> _:p <http://e/o> .",
+        "<http://e/s> <http://e/p> 'single' .",
+        "<http://e/s> <http://e/p> \"a\nb\" .",
+        "<http://e/s> <http://e/p> \"x\"@ .",
+        "<http://e/s> <http://e/p> \"x\"@en- .",
+        "<http://e/s> <http://e/p> \"x\"^^\"y\" .",
+        "<http://e/s> <http://e/p> \"x\\q\" .",
+        "<http://e/s> <http://e/p> \"x\\uD800\" .",
+        "<http://e/s> <http://e/p> \"x\\u12\" .",
+        "<http://e/ s> <http://e/p> <http://e/o> .",
+        "<http://e/\\u0020s> <http://e/p> <http://e/o> .",
+        "<http://e/s> <http://e/p> <http://e/o",
+        "<http://e/s> <http://e/p> \"open .",
+        "<http://e/s> <http://e/p> 1 .",
+        "_: <http://e/p> <http://e/o> .",
+    ]
+    for text in bad {
+        let e = error_of(text)
+        assert e.line == 1
+    }
+}
+
+test "writing then parsing gives the same statements" {
+    let text = "<http://e/s> <http://e/p> \"q\\\" b\\\\ n\\n r\\r t\t é\"@en <http://e/g> .\n_:b0 <http://e/p> \"5\"^^<http://e/dt> .\n<http://e/s> <http://e/p> \"plain\" .\n"
+    let ds = parsed(text)?
+    let written = write_nquads(ds)
+    assert written == text
+    let again = parsed(written)?
+    assert write_nquads(again) == written
+}
+
+test "N-Triples output leaves out named graphs" {
+    let ds = parsed("<http://e/s> <http://e/p> <http://e/o> <http://e/g> .\n<http://e/s> <http://e/p> <http://e/o> .\n")?
+    assert write_ntriples(ds) == "<http://e/s> <http://e/p> <http://e/o> .\n"
+}
+
+test "an IRI built in code with a forbidden character is written escaped and stays refused" {
+    let ds = rdf.Dataset.new()
+    let s = ds.dict.iri("http://e/a b<c>")
+    let _ = ds.insert(rdf.Quad.triple(s, s, s))
+    let written = write_ntriples(ds)
+    assert written.starts_with("<http://e/a\\u0020b\\u003Cc\\u003E> ")
+    assert written.lines().len() == 1
+    assert error_of(written).msg == "escaped character is not allowed in an IRI"
+}
+
+test "arbitrary text parses or fails cleanly" (seed: u64, mut random: std.Tape) {
+    let pieces: Vec<str> = ["<", ">", "\"", "\\", "_:", ".", "@", "^^", "#", "\\u", "\\U", "00E9", "D800", "a", "é", "😀", "\n", "\r", " ", "\t", "-", "http://e/", "en"]
+    let text: str = ""
+    let count = random.pick(40)
+    for _ in 0..count { text.push(pieces[random.pick(pieces.len())]) }
+    let ds = rdf.Dataset.new()
+    let parsed = try {
+        parse_nquads(text, mut ds)?
+        true
+    } catch {
+        SyntaxError { .. } => false,
+    }
+    // Whatever was read must write back as text that parses to the same statements.
+    let again = rdf.Dataset.new()
+    parse_nquads(write_nquads(ds), mut again)?
+    assert again.len() == ds.len()
+    assert parsed || ds.len() <= count
+}

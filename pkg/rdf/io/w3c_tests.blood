@@ -1,0 +1,79 @@
+/// Runs the W3C syntax suites in `third_party/rdf-tests`. Until the Turtle parser exists the
+/// manifests are scanned line by line for each test's type and action file.
+namespace rdf.io
+
+priv const SUITES: str = "third_party/rdf-tests/rdf/rdf11"
+
+priv struct Case {
+    name: str
+    positive: bool
+    file: str
+}
+
+/// The text between the first `open` and the next `close` in `line`, or "" when either is missing.
+priv fn between(line: str, open: str, close: str) -> str {
+    let from = (line.find(open) ?? line.len()) + open.len()
+    if from > line.len() { return "" }
+    let to = line.find_from(close, from) ?? line.len()
+    if to >= line.len() { return "" }
+    let part: view str = line[from..to]
+    part.to_owned()
+}
+
+priv fn manifest_cases(manifest: str) -> Vec<Case> {
+    let cases: Vec<Case> = []
+    let lines = manifest.lines()
+    for i in 0..lines.len() {
+        if lines[i].starts_with("<#") && lines[i].contains(" rdft:Test") {
+            let file: str = ""
+            let j = i
+            while j < lines.len() && file.len() == 0 {
+                if lines[j].contains("mf:action") { file = between(lines[j], "<", ">") }
+                j += 1
+            }
+            cases.push(Case {
+                name: between(lines[i], "<#", ">"),
+                positive: lines[i].contains("PositiveSyntax"),
+                file,
+            })
+        }
+    }
+    cases
+}
+
+/// Runs every case in `dir` and returns the names of those with the wrong outcome.
+priv fn check_suite(dir: str, quads: bool, want_cases: u64) needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError, std.Malformed } {
+    let manifest = std.sys.Fs.read_text(std.path.join(dir, "manifest.ttl"))?
+    let cases = manifest_cases(manifest)
+    let wrong: Vec<str> = []
+    for t in cases {
+        let bytes = std.sys.Fs.read(std.path.join(dir, t.file))?
+        let parsed = try {
+            let text = std.text.from_utf8(bytes)?
+            let ds = rdf.Dataset.new()
+            if quads { parse_nquads(text, mut ds)? } else { parse_ntriples(text, mut ds)? }
+            true
+        } catch {
+            SyntaxError { .. } => false,
+            std.Malformed { .. } => false,
+        }
+        if parsed != t.positive { wrong.push(t.name.clone()) }
+    }
+    let wrong_names = std.text.join(wrong, " ")
+    assert wrong_names == ""
+    assert cases.len() == want_cases
+}
+
+@tag("w3c")
+test "W3C N-Triples syntax suite" {
+    provide { std.sys.Host } {
+        check_suite(std.path.join(SUITES, "rdf-n-triples"), false, 70)?
+    }
+}
+
+@tag("w3c")
+test "W3C N-Quads syntax suite" {
+    provide { std.sys.Host } {
+        check_suite(std.path.join(SUITES, "rdf-n-quads"), true, 87)?
+    }
+}

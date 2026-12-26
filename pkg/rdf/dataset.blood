@@ -1,0 +1,55 @@
+/// Quads and the dataset that holds them.
+namespace rdf
+
+/// One statement: subject, predicate, object and the graph it is in. A triple in the default
+/// graph has `g == DEFAULT_GRAPH`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct Quad {
+    pub s: TermId
+    pub p: TermId
+    pub o: TermId
+    pub g: TermId
+}
+
+/// A statement in the default graph.
+pub fn Quad.triple(s: TermId, p: TermId, o: TermId) -> Quad {
+    Quad { s, p, o, g: DEFAULT_GRAPH }
+}
+
+/// An RDF dataset: a set of quads and the dictionary their ids come from. A graph is a
+/// dataset whose quads are all in the default graph.
+///
+/// This is the plain container parsers fill and serializers read. It keeps insertion order
+/// and has no indexes; querying goes through the store.
+pub struct Dataset {
+    pub dict: Dictionary
+    priv quads: Set<Quad>
+}
+
+/// An empty dataset with a fresh `Dictionary.new()`.
+pub fn Dataset.new() -> Dataset {
+    Dataset.with_dictionary(Dictionary.new())
+}
+
+/// An empty dataset over a dictionary the caller built, for example a seeded one.
+pub fn Dataset.with_dictionary(move dict: Dictionary) -> Dataset {
+    Dataset { dict, quads: Set.new() }
+}
+
+/// Adds a quad. False when it was already there.
+pub fn Dataset.insert(mut ds: Dataset, q: Quad) -> bool { ds.quads.insert(q) }
+
+/// Removes a quad. False when it was not there.
+pub fn Dataset.remove(mut ds: Dataset, q: Quad) -> bool { ds.quads.remove(q) }
+
+/// True when the dataset holds this quad.
+pub fn Dataset.contains(ds: Dataset, q: Quad) -> bool { ds.quads.contains(q) }
+
+/// How many quads the dataset holds.
+pub fn Dataset.len(ds: Dataset) -> u64 { ds.quads.len() }
+
+/// True when the dataset holds no quads.
+pub fn Dataset.is_empty(ds: Dataset) -> bool { ds.quads.len() == 0 }
+
+/// The quads in insertion order, until one is removed.
+pub fn Dataset.quads(ds: Dataset) -> [Quad] { ds.quads.items_view() }
