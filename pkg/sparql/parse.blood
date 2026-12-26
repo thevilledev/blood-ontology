@@ -1,0 +1,711 @@
+/// The SPARQL 1.1 query parser: recursive descent over the token list, one function per group
+/// of grammar productions.
+namespace sparql
+
+/// How deep groups, brackets and collections may nest. Deeper input is refused rather than
+/// allowed to exhaust the stack.
+priv const MAX_DEPTH: u64 = 128
+
+priv const XSD_INTEGER: str = "http://www.w3.org/2001/XMLSchema#integer"
+priv const XSD_DECIMAL: str = "http://www.w3.org/2001/XMLSchema#decimal"
+priv const XSD_DOUBLE: str = "http://www.w3.org/2001/XMLSchema#double"
+priv const XSD_BOOLEAN: str = "http://www.w3.org/2001/XMLSchema#boolean"
+
+priv struct Parser {
+    tokens: Vec<Token>
+    pos: u64 = 0
+    base: str
+    prefixes: rdf.io.Prefixes
+    /// How many anonymous blank nodes have been named.
+    fresh: u64 = 0
+    /// The basic graph pattern being read, and how many have been started.
+    bgp: u64 = 0
+    bgps: u64 = 0
+    /// The basic graph pattern each blank node label was used in.
+    labels: std.SecureMap<str, u64>
+    depth: u64 = 0
+    /// True in a graph pattern, where a blank node is a variable. False in a template or in
+    /// data, where it is a term.
+    blank_vars: bool = true
+    /// False where the grammar allows no blank node at all.
+    blanks_ok: bool = true
+}
+
+/// Parses a query. Relative IRIs resolve against `base`, which may be empty.
+pub fn parse_query(text: str, base: str) -> Query fails { rdf.io.SyntaxError } {
+    let p = new_parser(text, base)?
+    prologue(mut p)?
+    let q = query_body(mut p)?
+    if kind(p) != .End { fail syntax(p, "unexpected text after the query") }
+    q.base = p.base.clone()
+    check_query(q)?
+    q
+}
+
+priv fn new_parser(text: str, base: str) -> Parser fails { rdf.io.SyntaxError } {
+    let plain = decode_codepoints(text)?
+    Parser {
+        tokens: tokenize(plain)?,
+        base: base.clone(),
+        prefixes: rdf.io.Prefixes.new(),
+        labels: std.SecureMap.with_key(std.crypto.SipKey.from_bytes(b"blood-sparql-bn!")),
+    }
+}
+
+// ---- Tokens ----
+
+priv fn kind(p: Parser) -> Tok { p.tokens[p.pos].kind }
+
+priv fn syntax(p: Parser, msg: str) -> rdf.io.SyntaxError {
+    rdf.io.SyntaxError { line: p.tokens[p.pos].line, col: p.tokens[p.pos].col, msg: msg.clone() }
+}
+
+priv fn advance(mut p: Parser) {
+    if p.tokens[p.pos].kind != .End { p.pos += 1 }
+}
+
+priv fn at_punct(p: Parser, symbol: str) -> bool {
+    p.tokens[p.pos].kind == .Punct && p.tokens[p.pos].text == symbol
+}
+
+priv fn at_word(p: Parser, word: str) -> bool {
+    p.tokens[p.pos].kind == .Word && std.text.eq_ignore_ascii_case(p.tokens[p.pos].text, word)
+}
+
+priv fn take_punct(mut p: Parser, symbol: str) -> bool {
+    if !at_punct(p, symbol) { return false }
+    p.pos += 1
+    true
+}
+
+priv fn take_word(mut p: Parser, word: str) -> bool {
+    if !at_word(p, word) { return false }
+    p.pos += 1
+    true
+}
+
+priv fn expect_punct(mut p: Parser, symbol: str) fails { rdf.io.SyntaxError } {
+    if !take_punct(mut p, symbol) { fail syntax(p, "expected $symbol") }
+}
+
+priv fn expect_word(mut p: Parser, word: str) fails { rdf.io.SyntaxError } {
+    if !take_word(mut p, word) { fail syntax(p, "expected $word") }
+}
+
+priv fn enter(mut p: Parser) fails { rdf.io.SyntaxError } {
+    p.depth += 1
+    if p.depth > MAX_DEPTH { fail syntax(p, "query nests too deeply") }
+}
+
+// ---- Prologue and query forms ----
+
+priv fn prologue(mut p: Parser) fails { rdf.io.SyntaxError } {
+    loop {
+        if take_word(mut p, "BASE") {
+            if kind(p) != .Iri { fail syntax(p, "expected an IRI after BASE") }
+            let resolved = iri.resolve(p.base, p.tokens[p.pos].text)
+            p.base = resolved
+            advance(mut p)
+        } else if take_word(mut p, "PREFIX") {
+            if kind(p) != .PName || p.tokens[p.pos].extra.len() > 0 { fail syntax(p, "expected a prefix name ending in a colon") }
+            let name = p.tokens[p.pos].text.clone()
+            advance(mut p)
+            if kind(p) != .Iri { fail syntax(p, "expected an IRI after the prefix name") }
+            let resolved = iri.resolve(p.base, p.tokens[p.pos].text)
+            p.prefixes.set(name, resolved)
+            advance(mut p)
+        } else {
+            break
+        }
+    }
+}
+
+priv fn query_body(mut p: Parser) -> Query fails { rdf.io.SyntaxError } {
+    let q = if at_word(p, "SELECT") {
+        select_query(mut p)?
+    } else if take_word(mut p, "CONSTRUCT") {
+        construct_query(mut p)?
+    } else if take_word(mut p, "DESCRIBE") {
+        describe_query(mut p)?
+    } else if take_word(mut p, "ASK") {
+        let q = Query { form: .Ask }
+        dataset_clauses(mut p, mut q)?
+        where_clause(mut p, mut q)?
+        solution_modifier(mut p, mut q)?
+        q
+    } else {
+        fail syntax(p, "expected SELECT, CONSTRUCT, DESCRIBE or ASK")
+    }
+    if take_word(mut p, "VALUES") { q.values = .Some(data_block(mut p)?) }
+    q
+}
+
+/// `SELECT ... WHERE ... modifiers`, for a query or a subquery.
+priv fn select_query(mut p: Parser) -> Query fails { rdf.io.SyntaxError } {
+    expect_word(mut p, "SELECT")?
+    let q = Query { form: .Select }
+    if take_word(mut p, "DISTINCT") {
+        q.distinct = true
+    } else if take_word(mut p, "REDUCED") {
+        q.reduced = true
+    }
+    if take_punct(mut p, "*") {
+        q.star = true
+    } else {
+        loop {
+            if kind(p) == .Var {
+                q.projection.push(Projected { name: p.tokens[p.pos].text.clone() })
+                advance(mut p)
+            } else if take_punct(mut p, "(") {
+                let e = expression(mut p)?
+                expect_word(mut p, "AS")?
+                let name = var_name(mut p)?
+                expect_punct(mut p, ")")?
+                q.projection.push(Projected { name, expr: [e] })
+            } else {
+                break
+            }
+        }
+        if q.projection.len() == 0 { fail syntax(p, "SELECT needs * or at least one variable") }
+    }
+    dataset_clauses(mut p, mut q)?
+    where_clause(mut p, mut q)?
+    solution_modifier(mut p, mut q)?
+    q
+}
+
+priv fn construct_query(mut p: Parser) -> Query fails { rdf.io.SyntaxError } {
+    let q = Query { form: .Construct }
+    if at_punct(p, "{") {
+        q.template = template(mut p)?
+        dataset_clauses(mut p, mut q)?
+        where_clause(mut p, mut q)?
+    } else {
+        // The short form: the WHERE pattern is also the template, and holds triples only.
+        dataset_clauses(mut p, mut q)?
+        expect_word(mut p, "WHERE")?
+        q.template = template(mut p)?
+        let same: Vec<TriplePattern> = []
+        for t in q.template {
+            same.push(TriplePattern { s: blank_to_var(t.s), p: t.p.clone(), o: blank_to_var(t.o) })
+        }
+        if same.len() > 0 { q.pattern.push(.Triples(same)) }
+    }
+    solution_modifier(mut p, mut q)?
+    q
+}
+
+/// In the short `CONSTRUCT WHERE` form the one pattern is read as a template, where a blank
+/// node is a term. As a pattern it must match like a variable.
+priv fn blank_to_var(n: Node) -> Node {
+    if n is .Term(t) && t is .Blank(label) {
+        if label.starts_with("[]") { return .Var(label.clone()) }
+        return .Var("_:$label")
+    }
+    n.clone()
+}
+
+/// `{ triples }` read as a template: blank nodes are terms and no property paths.
+priv fn template(mut p: Parser) -> Vec<TriplePattern> fails { rdf.io.SyntaxError } {
+    expect_punct(mut p, "{")?
+    let was = p.blank_vars
+    p.blank_vars = false
+    let out: Vec<TriplePattern> = []
+    while !at_punct(p, "}") {
+        triples_same_subject(mut p, mut out, false)?
+        if !take_punct(mut p, ".") { break }
+    }
+    p.blank_vars = was
+    expect_punct(mut p, "}")?
+    out
+}
+
+priv fn describe_query(mut p: Parser) -> Query fails { rdf.io.SyntaxError } {
+    let q = Query { form: .Describe }
+    if take_punct(mut p, "*") {
+        q.star = true
+    } else {
+        loop {
+            if kind(p) == .Var {
+                q.describe.push(.Var(p.tokens[p.pos].text.clone()))
+                advance(mut p)
+            } else if kind(p) == .Iri || kind(p) == .PName {
+                q.describe.push(.Term(.Iri(iri_ref(mut p)?)))
+            } else {
+                break
+            }
+        }
+        if q.describe.len() == 0 { fail syntax(p, "DESCRIBE needs * or at least one resource") }
+    }
+    dataset_clauses(mut p, mut q)?
+    if at_word(p, "WHERE") || at_punct(p, "{") { where_clause(mut p, mut q)? }
+    solution_modifier(mut p, mut q)?
+    q
+}
+
+priv fn dataset_clauses(mut p: Parser, mut q: Query) fails { rdf.io.SyntaxError } {
+    while take_word(mut p, "FROM") {
+        if take_word(mut p, "NAMED") {
+            q.named_graphs.push(iri_ref(mut p)?)
+        } else {
+            q.default_graphs.push(iri_ref(mut p)?)
+        }
+    }
+}
+
+priv fn where_clause(mut p: Parser, mut q: Query) fails { rdf.io.SyntaxError } {
+    let _ = take_word(mut p, "WHERE")
+    q.pattern = group_graph_pattern(mut p)?
+}
+
+priv fn solution_modifier(mut p: Parser, mut q: Query) fails { rdf.io.SyntaxError } {
+    if take_word(mut p, "GROUP") {
+        expect_word(mut p, "BY")?
+        loop {
+            if kind(p) == .Var {
+                q.group.push(GroupKey { expr: .Var(p.tokens[p.pos].text.clone()) })
+                advance(mut p)
+            } else if take_punct(mut p, "(") {
+                let e = expression(mut p)?
+                let name: str = ""
+                if take_word(mut p, "AS") { name = var_name(mut p)? }
+                expect_punct(mut p, ")")?
+                q.group.push(GroupKey { expr: e, name })
+            } else if call_starts(p) {
+                q.group.push(GroupKey { expr: primary(mut p)? })
+            } else {
+                break
+            }
+        }
+        if q.group.len() == 0 { fail syntax(p, "GROUP BY needs at least one condition") }
+    }
+    if take_word(mut p, "HAVING") {
+        while at_punct(p, "(") || call_starts(p) { q.having.push(primary(mut p)?) }
+        if q.having.len() == 0 { fail syntax(p, "HAVING needs at least one condition") }
+    }
+    if take_word(mut p, "ORDER") {
+        expect_word(mut p, "BY")?
+        loop {
+            if at_word(p, "ASC") || at_word(p, "DESC") {
+                let descending = at_word(p, "DESC")
+                advance(mut p)
+                if !at_punct(p, "(") { fail syntax(p, "expected ( after ASC or DESC") }
+                q.order.push(OrderKey { expr: primary(mut p)?, descending })
+            } else if kind(p) == .Var || at_punct(p, "(") || call_starts(p) {
+                q.order.push(OrderKey { expr: primary(mut p)? })
+            } else {
+                break
+            }
+        }
+        if q.order.len() == 0 { fail syntax(p, "ORDER BY needs at least one condition") }
+    }
+    // LIMIT and OFFSET come in either order, each at most once.
+    let seen_limit = false
+    let seen_offset = false
+    loop {
+        if !seen_limit && take_word(mut p, "LIMIT") {
+            q.limit = .Some(unsigned(mut p)?)
+            seen_limit = true
+        } else if !seen_offset && take_word(mut p, "OFFSET") {
+            q.offset = unsigned(mut p)?
+            seen_offset = true
+        } else {
+            break
+        }
+    }
+}
+
+priv fn unsigned(mut p: Parser) -> u64 fails { rdf.io.SyntaxError } {
+    if kind(p) != .Integer || p.tokens[p.pos].signed { fail syntax(p, "expected a whole number") }
+    let parsed = try {
+        Option.Some(std.num.parse_u64(p.tokens[p.pos].text)?)
+    } catch {
+        std.Malformed { .. } => Option<u64>.None,
+        std.Overflow { .. } => Option<u64>.None,
+    }
+    let .Some(v) = parsed else { fail syntax(p, "number is too large") }
+    advance(mut p)
+    v
+}
+
+priv fn var_name(mut p: Parser) -> str fails { rdf.io.SyntaxError } {
+    if kind(p) != .Var { fail syntax(p, "expected a variable") }
+    let name = p.tokens[p.pos].text.clone()
+    advance(mut p)
+    name
+}
+
+// ---- Terms ----
+
+/// Reads `<iri>` or `prefix:local` as an absolute IRI.
+priv fn iri_ref(mut p: Parser) -> str fails { rdf.io.SyntaxError } {
+    if kind(p) == .Iri {
+        let out = iri.resolve(p.base, p.tokens[p.pos].text)
+        advance(mut p)
+        return out
+    }
+    if kind(p) == .PName {
+        let out: str = ""
+        match p.prefixes.get(p.tokens[p.pos].text) {
+            .Some(ns) => out.push(ns),
+            .None => fail syntax(p, "prefix is not declared"),
+        }
+        out.push(p.tokens[p.pos].extra)
+        advance(mut p)
+        return out
+    }
+    fail syntax(p, "expected an IRI")
+}
+
+/// True when a literal starts here.
+priv fn literal_starts(p: Parser) -> bool {
+    let k = kind(p)
+    k == .String || k == .Integer || k == .Decimal || k == .Double || at_word(p, "true") || at_word(p, "false")
+}
+
+/// Reads a string, numeric or boolean literal.
+priv fn literal(mut p: Parser) -> rdf.Term fails { rdf.io.SyntaxError } {
+    let k = kind(p)
+    if k == .String {
+        let lexical = p.tokens[p.pos].text.clone()
+        advance(mut p)
+        if kind(p) == .LangTag {
+            let tag = p.tokens[p.pos].text.clone()
+            advance(mut p)
+            return rdf.Term.lang_string(lexical, tag)
+        }
+        if take_punct(mut p, "^^") {
+            let datatype = iri_ref(mut p)?
+            return rdf.Term.typed(lexical, datatype)
+        }
+        return rdf.Term.string(lexical)
+    }
+    if k == .Integer || k == .Decimal || k == .Double {
+        let datatype = if k == .Integer { XSD_INTEGER } else if k == .Decimal { XSD_DECIMAL } else { XSD_DOUBLE }
+        let term = rdf.Term.typed(p.tokens[p.pos].text, datatype)
+        advance(mut p)
+        return term
+    }
+    if take_word(mut p, "true") { return rdf.Term.typed("true", XSD_BOOLEAN) }
+    if take_word(mut p, "false") { return rdf.Term.typed("false", XSD_BOOLEAN) }
+    fail syntax(p, "expected a literal")
+}
+
+/// The node for `_:label`.
+priv fn labelled_blank(mut p: Parser) -> Node fails { rdf.io.SyntaxError } {
+    if !p.blanks_ok { fail syntax(p, "a blank node is not allowed here") }
+    let label = p.tokens[p.pos].text.clone()
+    if !p.blank_vars {
+        advance(mut p)
+        return .Term(rdf.Term.blank(label))
+    }
+    // One label cannot appear in two basic graph patterns.
+    if p.labels.get_cloned_str(label) is .Some(serial) && serial != p.bgp {
+        fail syntax(p, "blank node label is used in two graph patterns")
+    }
+    p.labels.insert(label.clone(), p.bgp)
+    advance(mut p)
+    .Var("_:$label")
+}
+
+/// A node for `[]`, or for a node a collection or `[ ... ]` introduces.
+priv fn anonymous(mut p: Parser) -> Node fails { rdf.io.SyntaxError } {
+    if !p.blanks_ok { fail syntax(p, "a blank node is not allowed here") }
+    let name = "[]${p.fresh}"
+    p.fresh += 1
+    if p.blank_vars { .Var(name) } else { .Term(rdf.Term.blank(name)) }
+}
+
+/// `VarOrTerm`: a variable, IRI, literal, blank node or `()`.
+priv fn var_or_term(mut p: Parser) -> Node fails { rdf.io.SyntaxError } {
+    let k = kind(p)
+    if k == .Var { return .Var(var_name(mut p)?) }
+    if k == .Iri || k == .PName { return .Term(.Iri(iri_ref(mut p)?)) }
+    if k == .Blank { return labelled_blank(mut p)? }
+    if literal_starts(p) { return .Term(literal(mut p)?) }
+    if at_punct(p, "[") {
+        advance(mut p)
+        expect_punct(mut p, "]")?
+        return anonymous(mut p)?
+    }
+    if at_punct(p, "(") {
+        advance(mut p)
+        expect_punct(mut p, ")")?
+        return .Term(.Iri(rdf.vocab.RDF_NIL))
+    }
+    fail syntax(p, "expected a variable or a term")
+}
+
+// ---- Triples ----
+
+/// `TriplesSameSubject[Path]`: one subject with its property list. With `paths`, a verb may
+/// be a property path.
+priv fn triples_same_subject(mut p: Parser, mut out: Vec<TriplePattern>, paths: bool) fails { rdf.io.SyntaxError } {
+    let before = out.len()
+    let subject = graph_node(mut p, mut out, paths)?
+    // A collection or `[ p o ]` has made triples already and may stand alone.
+    let alone_ok = out.len() > before
+    if verb_starts(p, paths) {
+        property_list(mut p, subject, mut out, paths)?
+    } else if !alone_ok {
+        fail syntax(p, "expected a predicate")
+    }
+}
+
+priv fn verb_starts(p: Parser, paths: bool) -> bool {
+    let k = kind(p)
+    if k == .Var || k == .Iri || k == .PName || at_word(p, "a") { return true }
+    paths && (at_punct(p, "^") || at_punct(p, "!") || at_punct(p, "("))
+}
+
+priv fn property_list(mut p: Parser, subject: Node, mut out: Vec<TriplePattern>, paths: bool) fails { rdf.io.SyntaxError } {
+    loop {
+        let verb = if kind(p) == .Var {
+            Path.Var(var_name(mut p)?)
+        } else if paths {
+            path(mut p)?
+        } else if take_word(mut p, "a") {
+            Path.Link(rdf.vocab.RDF_TYPE)
+        } else {
+            Path.Link(iri_ref(mut p)?)
+        }
+        loop {
+            let object = graph_node(mut p, mut out, paths)?
+            out.push(TriplePattern { s: subject.clone(), p: verb.clone(), o: object })
+            if !take_punct(mut p, ",") { break }
+        }
+        if !take_punct(mut p, ";") { break }
+        while take_punct(mut p, ";") {}
+        if !verb_starts(p, paths) { break }
+    }
+}
+
+/// `GraphNode`: a variable or term, or a collection or `[ p o ]` whose triples go to `out`.
+priv fn graph_node(mut p: Parser, mut out: Vec<TriplePattern>, paths: bool) -> Node fails { rdf.io.SyntaxError } {
+    if at_punct(p, "(") && !(p.tokens[p.pos + 1].kind == .Punct && p.tokens[p.pos + 1].text == ")") {
+        enter(mut p)?
+        advance(mut p)
+        let head = anonymous(mut p)?
+        let cell = head.clone()
+        loop {
+            let item = graph_node(mut p, mut out, paths)?
+            out.push(TriplePattern { s: cell.clone(), p: .Link(rdf.vocab.RDF_FIRST), o: item })
+            if take_punct(mut p, ")") {
+                out.push(TriplePattern { s: cell.clone(), p: .Link(rdf.vocab.RDF_REST), o: .Term(.Iri(rdf.vocab.RDF_NIL)) })
+                break
+            }
+            let next = anonymous(mut p)?
+            out.push(TriplePattern { s: cell.clone(), p: .Link(rdf.vocab.RDF_REST), o: next.clone() })
+            cell = next
+        }
+        p.depth -= 1
+        return head
+    }
+    if at_punct(p, "[") && !(p.tokens[p.pos + 1].kind == .Punct && p.tokens[p.pos + 1].text == "]") {
+        enter(mut p)?
+        advance(mut p)
+        let node = anonymous(mut p)?
+        if !verb_starts(p, paths) { fail syntax(p, "expected a predicate") }
+        property_list(mut p, node, mut out, paths)?
+        expect_punct(mut p, "]")?
+        p.depth -= 1
+        return node
+    }
+    var_or_term(mut p)?
+}
+
+// ---- Property paths ----
+
+priv fn path(mut p: Parser) -> Path fails { rdf.io.SyntaxError } {
+    let first = path_sequence(mut p)?
+    if !at_punct(p, "|") { return first }
+    let parts: Vec<Path> = [first]
+    while take_punct(mut p, "|") { parts.push(path_sequence(mut p)?) }
+    .Alternative(parts)
+}
+
+priv fn path_sequence(mut p: Parser) -> Path fails { rdf.io.SyntaxError } {
+    let first = path_step(mut p)?
+    if !at_punct(p, "/") { return first }
+    let parts: Vec<Path> = [first]
+    while take_punct(mut p, "/") { parts.push(path_step(mut p)?) }
+    .Sequence(parts)
+}
+
+/// `PathEltOrInverse`: an optional `^`, a primary and an optional `?`, `*` or `+`.
+priv fn path_step(mut p: Parser) -> Path fails { rdf.io.SyntaxError } {
+    let inverse = take_punct(mut p, "^")
+    let step = path_primary(mut p)?
+    if take_punct(mut p, "?") {
+        step = .ZeroOrOne([step])
+    } else if take_punct(mut p, "*") {
+        step = .ZeroOrMore([step])
+    } else if take_punct(mut p, "+") {
+        step = .OneOrMore([step])
+    }
+    if inverse { .Inverse([step]) } else { step }
+}
+
+priv fn path_primary(mut p: Parser) -> Path fails { rdf.io.SyntaxError } {
+    if take_word(mut p, "a") { return .Link(rdf.vocab.RDF_TYPE) }
+    if take_punct(mut p, "(") {
+        enter(mut p)?
+        let inner = path(mut p)?
+        expect_punct(mut p, ")")?
+        p.depth -= 1
+        return inner
+    }
+    if take_punct(mut p, "!") {
+        let forward: Vec<str> = []
+        let backward: Vec<str> = []
+        if take_punct(mut p, "(") {
+            if !at_punct(p, ")") {
+                loop {
+                    negated_step(mut p, mut forward, mut backward)?
+                    if !take_punct(mut p, "|") { break }
+                }
+            }
+            expect_punct(mut p, ")")?
+        } else {
+            negated_step(mut p, mut forward, mut backward)?
+        }
+        return .Negated { forward, backward }
+    }
+    .Link(iri_ref(mut p)?)
+}
+
+priv fn negated_step(mut p: Parser, mut forward: Vec<str>, mut backward: Vec<str>) fails { rdf.io.SyntaxError } {
+    let inverse = take_punct(mut p, "^")
+    let link = if take_word(mut p, "a") { rdf.vocab.RDF_TYPE } else { iri_ref(mut p)? }
+    if inverse { backward.push(link) } else { forward.push(link) }
+}
+
+// ---- Graph patterns ----
+
+/// `{ ... }`: a subquery or the elements of a group.
+priv fn group_graph_pattern(mut p: Parser) -> Vec<Pattern> fails { rdf.io.SyntaxError } {
+    expect_punct(mut p, "{")?
+    enter(mut p)?
+    let outer = p.bgp
+    p.bgps += 1
+    p.bgp = p.bgps
+    let out: Vec<Pattern> = []
+    if at_word(p, "SELECT") {
+        let sub = select_query(mut p)?
+        if take_word(mut p, "VALUES") { sub.values = .Some(data_block(mut p)?) }
+        out.push(.SubSelect([sub]))
+    } else {
+        group_elements(mut p, mut out)?
+    }
+    expect_punct(mut p, "}")?
+    p.depth -= 1
+    p.bgp = outer
+    out
+}
+
+priv fn group_elements(mut p: Parser, mut out: Vec<Pattern>) fails { rdf.io.SyntaxError } {
+    let after_triples = false
+    loop {
+        if at_punct(p, "}") || kind(p) == .End { break }
+        let breaks_bgp = true
+        let was_triples = false
+        if take_word(mut p, "OPTIONAL") {
+            out.push(.Optional(group_graph_pattern(mut p)?))
+        } else if take_word(mut p, "MINUS") {
+            out.push(.Minus(group_graph_pattern(mut p)?))
+        } else if take_word(mut p, "GRAPH") {
+            let name = var_or_iri(mut p)?
+            out.push(.Graph { name, pattern: group_graph_pattern(mut p)? })
+        } else if take_word(mut p, "SERVICE") {
+            let silent = take_word(mut p, "SILENT")
+            let name = var_or_iri(mut p)?
+            out.push(.Service { name, silent, pattern: group_graph_pattern(mut p)? })
+        } else if take_word(mut p, "FILTER") {
+            if !(at_punct(p, "(") || call_starts(p)) { fail syntax(p, "expected a condition after FILTER") }
+            out.push(.Filter(primary(mut p)?))
+            breaks_bgp = false
+        } else if take_word(mut p, "BIND") {
+            expect_punct(mut p, "(")?
+            let expr = expression(mut p)?
+            expect_word(mut p, "AS")?
+            let name = var_name(mut p)?
+            expect_punct(mut p, ")")?
+            out.push(.Bind { expr, name })
+        } else if take_word(mut p, "VALUES") {
+            out.push(.Values(data_block(mut p)?))
+        } else if at_punct(p, "{") {
+            let first = group_graph_pattern(mut p)?
+            if at_word(p, "UNION") {
+                let parts: Vec<Vec<Pattern>> = [first]
+                while take_word(mut p, "UNION") { parts.push(group_graph_pattern(mut p)?) }
+                out.push(.Union(parts))
+            } else {
+                out.push(.Group(first))
+            }
+        } else {
+            // A triples block: subjects separated by full stops.
+            if after_triples { fail syntax(p, "expected a full stop between triples") }
+            let triples: Vec<TriplePattern> = []
+            loop {
+                triples_same_subject(mut p, mut triples, true)?
+                if !take_punct(mut p, ".") { break }
+                if !triples_start(p) { break }
+            }
+            out.push(.Triples(triples))
+            // The block has read its own full stops, and it is the pattern itself.
+            was_triples = true
+        }
+        after_triples = was_triples
+        if !was_triples {
+            if breaks_bgp {
+                p.bgps += 1
+                p.bgp = p.bgps
+            }
+            let _ = take_punct(mut p, ".")
+        }
+    }
+}
+
+/// True when a triple's subject can start here.
+priv fn triples_start(p: Parser) -> bool {
+    let k = kind(p)
+    k == .Var || k == .Iri || k == .PName || k == .Blank || literal_starts(p) || at_punct(p, "[") || at_punct(p, "(")
+}
+
+priv fn var_or_iri(mut p: Parser) -> Node fails { rdf.io.SyntaxError } {
+    if kind(p) == .Var { return .Var(var_name(mut p)?) }
+    .Term(.Iri(iri_ref(mut p)?))
+}
+
+/// A `VALUES` block after the keyword: one variable with bare values, or a bracketed list
+/// of variables with bracketed rows.
+priv fn data_block(mut p: Parser) -> Data fails { rdf.io.SyntaxError } {
+    let data = Data { vars: [], rows: [] }
+    if kind(p) == .Var {
+        data.vars.push(var_name(mut p)?)
+        expect_punct(mut p, "{")?
+        while !at_punct(p, "}") { data.rows.push([data_value(mut p)?]) }
+        expect_punct(mut p, "}")?
+        return data
+    }
+    expect_punct(mut p, "(")?
+    while kind(p) == .Var { data.vars.push(var_name(mut p)?) }
+    expect_punct(mut p, ")")?
+    expect_punct(mut p, "{")?
+    while take_punct(mut p, "(") {
+        let row: Vec<Option<rdf.Term>> = []
+        while !at_punct(p, ")") { row.push(data_value(mut p)?) }
+        expect_punct(mut p, ")")?
+        if row.len() != data.vars.len() { fail syntax(p, "a VALUES row must have one value per variable") }
+        data.rows.push(row)
+    }
+    expect_punct(mut p, "}")?
+    data
+}
+
+priv fn data_value(mut p: Parser) -> Option<rdf.Term> fails { rdf.io.SyntaxError } {
+    if take_word(mut p, "UNDEF") { return .None }
+    if kind(p) == .Iri || kind(p) == .PName { return .Some(.Iri(iri_ref(mut p)?)) }
+    if literal_starts(p) { return .Some(literal(mut p)?) }
+    fail syntax(p, "expected an IRI, a literal or UNDEF")
+}

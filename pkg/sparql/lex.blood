@@ -1,0 +1,267 @@
+/// The SPARQL tokenizer. The parser never looks at the query text itself.
+namespace sparql
+
+@derive(Copy, Eq, Show)
+priv enum Tok {
+    End
+    /// `<...>`; `text` is the IRI as written, which may be relative.
+    Iri
+    /// `prefix:local`; `text` is the prefix and `extra` the unescaped local part.
+    PName
+    /// `_:label`; `text` is the label.
+    Blank
+    /// `?name` or `$name`; `text` is the name.
+    Var
+    /// A quoted string; `text` is its decoded value.
+    String
+    /// `@tag`; `text` is the tag.
+    LangTag
+    /// Numbers; `text` is the lexical form, sign included when `signed`.
+    Integer
+    Decimal
+    Double
+    /// A bare word: a keyword, `a`, `true` or `false`.
+    Word
+    /// A symbol; `text` is the symbol itself.
+    Punct
+}
+
+priv struct Token {
+    kind: Tok
+    text: str
+    extra: str = ""
+    signed: bool = false
+    line: u64
+    col: u64
+}
+
+/// The longest symbols first, so `<=` is not read as `<` then `=`.
+priv const SYMBOLS: [str; 24] = ["||", "&&", "!=", "<=", ">=", "^^", "{", "}", "(", ")", "[", "]", ".", ";", ",", "=", "<", ">", "+", "-", "*", "/", "!", "^"]
+
+/// Splits a query into tokens, ending with one `End` token.
+priv fn tokenize(text: str) -> Vec<Token> fails { rdf.io.SyntaxError } {
+    let out: Vec<Token> = []
+    let n = text.len()
+    let at: u64 = 0
+    let line: u64 = 1
+    let line_start: u64 = 0
+    // Line counting resumes from here, so each token pays only for the text since the last.
+    let counted: u64 = 0
+    loop {
+        // Skip white space and comments.
+        while at < n {
+            let c = text.byte(at)
+            if c == '#' {
+                while at < n && text.byte(at) != '\n' && text.byte(at) != '\r' { at += 1 }
+            } else {
+                if c != ' ' && c != '\t' && c != '\n' && c != '\r' { break }
+                at += 1
+            }
+        }
+        while counted < at {
+            if text.byte(counted) == '\n' {
+                line += 1
+                line_start = counted + 1
+            }
+            counted += 1
+        }
+        let col = at - line_start + 1
+        if at >= n {
+            out.push(Token { kind: .End, text: "", line, col })
+            break
+        }
+        let c = text.byte(at)
+        let start = at
+        let tok = Token { kind: .Punct, text: "", line, col }
+        if c == '<' && rdf.io.iriref_starts(text, at) {
+            tok.kind = .Iri
+            rdf.io.scan_iriref(text, mut at, mut tok.text)?
+        } else {
+            if c == '"' || c == '\'' {
+                tok.kind = .String
+                rdf.io.scan_string(text, mut at, mut tok.text)?
+            } else {
+                if c == '@' {
+                    tok.kind = .LangTag
+                    rdf.io.scan_langtag(text, mut at, mut tok.text)?
+                } else {
+                    if c == '_' && at + 1 < n && text.byte(at + 1) == ':' {
+                        tok.kind = .Blank
+                        rdf.io.scan_blank_label(text, mut at, mut tok.text)?
+                    } else {
+                        if (c == '?' || c == '$') && var_end(text, at + 1) > at + 1 {
+                            tok.kind = .Var
+                            at = var_end(text, at + 1)
+                            tok.text.push(text[start + 1..at])
+                        } else {
+                            if number_end(text, at) > at {
+                                read_number(text, mut at, mut tok)
+                            } else {
+                                if !read_name(text, mut at, mut tok)? { read_symbol(text, mut at, mut tok)? }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out.push(move tok)
+    }
+    out
+}
+
+/// The end of the `VARNAME` starting at `at`; `at` itself when none does.
+priv fn var_end(text: str, at: u64) -> u64 {
+    let n = text.len()
+    let end = at
+    while end < n {
+        let d = std.text.decode_char(text, end)
+        let c: u32 = d.c
+        let ok = rdf.io.is_name_start(c) || (c >= '0' && c <= '9') || (end > at && (c == 0xB7 || (c >= 0x300 && c <= 0x36F) || (c >= 0x203F && c <= 0x2040)))
+        if !ok { break }
+        end += d.len
+    }
+    end
+}
+
+priv fn digits_from(text: str, at: u64) -> u64 {
+    let i = at
+    while i < text.len() && text.byte(i) >= '0' && text.byte(i) <= '9' { i += 1 }
+    i
+}
+
+/// The end of the number starting at `at`, sign included; `at` itself when none does.
+priv fn number_end(text: str, at: u64) -> u64 {
+    let n = text.len()
+    let i = at
+    if i < n && (text.byte(i) == '+' || text.byte(i) == '-') { i += 1 }
+    let whole_end = digits_from(text, i)
+    let end = whole_end
+    let has_digits = whole_end > i
+    if end < n && text.byte(end) == '.' {
+        let frac_end = digits_from(text, end + 1)
+        if frac_end > end + 1 {
+            end = frac_end
+            has_digits = true
+        } else {
+            // `1.e3` is a double; `1.` alone is an integer followed by a full stop.
+            if has_digits && exponent_to(text, end + 1) > end + 1 { end += 1 }
+        }
+    }
+    if !has_digits { return at }
+    exponent_to(text, end)
+}
+
+/// The end of the exponent starting at `at`; `at` itself when none does.
+priv fn exponent_to(text: str, at: u64) -> u64 {
+    let n = text.len()
+    if at >= n || (text.byte(at) != 'e' && text.byte(at) != 'E') { return at }
+    let i = at + 1
+    if i < n && (text.byte(i) == '+' || text.byte(i) == '-') { i += 1 }
+    let end = digits_from(text, i)
+    if end == i { at } else { end }
+}
+
+priv fn read_number(text: str, mut at: u64, mut tok: Token) {
+    let end = number_end(text, at)
+    let lexical: view str = text[at..end]
+    tok.signed = text.byte(at) == '+' || text.byte(at) == '-'
+    tok.kind = .Integer
+    for i in at..end {
+        let c = text.byte(i)
+        if c == '.' && tok.kind == .Integer { tok.kind = .Decimal }
+        if c == 'e' || c == 'E' { tok.kind = .Double }
+    }
+    tok.text.push(lexical)
+    at = end
+}
+
+/// Reads a prefixed name or a bare word. False when neither starts here.
+priv fn read_name(text: str, mut at: u64, mut tok: Token) -> bool fails { rdf.io.SyntaxError } {
+    let end = rdf.io.scan_prefix_end(text, at)
+    if end < text.len() && text.byte(end) == ':' {
+        tok.kind = .PName
+        tok.text.push(text[at..end])
+        at = end + 1
+        rdf.io.scan_local_name(text, mut at, mut tok.extra)?
+        return true
+    }
+    if end == at { return false }
+    // A word is ASCII letters, digits and `_`; anything else in it is a mistake.
+    let stop = at
+    while stop < end {
+        let c = text.byte(stop)
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') { break }
+        stop += 1
+    }
+    if stop == at { fail rdf.io.syntax_error(text, at, "unexpected character") }
+    tok.kind = .Word
+    tok.text.push(text[at..stop])
+    at = stop
+    true
+}
+
+priv fn read_symbol(text: str, mut at: u64, mut tok: Token) fails { rdf.io.SyntaxError } {
+    let rest: view str = text[at..]
+    for symbol in SYMBOLS {
+        if rest.starts_with(symbol) {
+            tok.text.push(symbol)
+            at += symbol.len()
+            return
+        }
+    }
+    // `?` and `|` stand alone only in property paths.
+    let c = text.byte(at)
+    if c == '?' || c == '|' {
+        tok.text.push(text[at..at + 1])
+        at += 1
+        return
+    }
+    fail rdf.io.syntax_error(text, at, "unexpected character")
+}
+
+/// Replaces `\uXXXX` and `\UXXXXXXXX` throughout a query, which SPARQL does before it reads
+/// any token. An escape for a quote, a backslash or a line break is left for the string
+/// reader, where it means that character rather than the end of the string.
+priv fn decode_codepoints(text: str) -> str fails { rdf.io.SyntaxError } {
+    if !text.contains("\\") { return text.clone() }
+    let out: str = ""
+    let n = text.len()
+    let at: u64 = 0
+    let run: u64 = 0
+    while at < n {
+        if text.byte(at) != '\\' {
+            at += 1
+        } else if at + 1 < n && (text.byte(at + 1) == 'u' || text.byte(at + 1) == 'U') {
+            let digits: u64 = if text.byte(at + 1) == 'u' { 4 } else { 8 }
+            if at + 2 + digits > n { fail rdf.io.syntax_error(text, at, "escape is cut short") }
+            let cp: u32 = 0
+            for i in 0..digits {
+                let c = text.byte(at + 2 + i)
+                let h: u32 = if c >= '0' && c <= '9' {
+                    (c - '0').to_u32()
+                } else if c >= 'a' && c <= 'f' {
+                    (c - 'a').to_u32() + 10
+                } else if c >= 'A' && c <= 'F' {
+                    (c - 'A').to_u32() + 10
+                } else {
+                    fail rdf.io.syntax_error(text, at + 2 + i, "expected a hex digit")
+                }
+                cp = cp * 16 + h
+            }
+            if cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF) {
+                fail rdf.io.syntax_error(text, at, "escape is not a Unicode scalar value")
+            }
+            if cp != '"' && cp != '\'' && cp != '\\' && cp != '\n' && cp != '\r' {
+                out.push(text[run..at])
+                std.text.push_scalar(mut out, cp)
+                run = at + 2 + digits
+            }
+            at += 2 + digits
+        } else {
+            // Any other escape: keep both characters, so `\\u0041` is not read as an escape.
+            at += 2
+        }
+    }
+    if run < n { out.push(text[run..]) }
+    out
+}

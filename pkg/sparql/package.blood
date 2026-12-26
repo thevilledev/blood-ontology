@@ -1,0 +1,17 @@
+/// `sparql`: a SPARQL 1.1 query engine over `rdf.store`.
+/// Pure Blood: no capabilities and no FFI.
+Package {
+    name: "sparql"
+    src: "."
+    caps: []
+    test_caps: [.Fs]
+    deps: [
+        Dep { name: "rdf" },
+        Dep { name: "rdf.io" },
+        Dep { name: "rdf.store" },
+        Dep { name: "iri" },
+        Dep { name: "regex", source: .Blood },
+        Dep { name: "decimal", source: .Blood },
+    ]
+    test_deps: [Dep { name: "verify", source: .Blood }, Dep { name: "xml", source: .Blood }]
+}
