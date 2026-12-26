@@ -46,6 +46,15 @@ def rehearse(root, previous, candidate):
     expected = verify(previous, live)
     shutil.copytree(live, backup)
     assert verify(candidate, live) == expected
+    upgraded = root / "upgraded"
+    shutil.copytree(backup, upgraded)
+    run(candidate, upgraded, "update", "-e", PREFIX + "CREATE GRAPH ex:empty")
+    catalog_backup = root / "catalog-backup"
+    shutil.copytree(upgraded, catalog_backup)
+    assert ask(candidate, catalog_backup, "GRAPH ex:empty {}")
+    assert verify(candidate, catalog_backup) == expected
+    run(candidate, upgraded, "update", "-e", PREFIX + "DROP GRAPH ex:empty")
+    assert not ask(candidate, upgraded, "GRAPH ex:empty {}")
     exported = root / "export.trig"
     run(candidate, live, "convert", "--to", "trig", "-o", exported)
     compact = root / "compact"

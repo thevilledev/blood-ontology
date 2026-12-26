@@ -188,7 +188,7 @@ test "a directory that is not a store, or a damaged one, is refused" {
         // Someone else's database.
         poke("/s/other", "hello", "world")?
         assert refusal("/s/other") == "/s/other: not a bonto store"
-        poke("/s/future", "mformat", "bonto-store-2")?
+        poke("/s/future", "mformat", "bonto-store-3")?
         assert refusal("/s/future") == "/s/future: a store of a format this bonto does not read"
 
         let damaged = "/s/kg: the store is damaged: a record cannot be read"
@@ -303,6 +303,7 @@ priv fn cut_short(cut: u64) -> str needs { std.sim.Disk } fails { rdf.io.SyntaxE
         // The change removes a graph and adds three statements with new terms.
         let _ = o.st.clear_graph(o.st.dict.iri("http://e/g"))
         add(mut o, CHANGE)?
+        let _ = o.st.create_graph(o.st.dict.iri("http://e/empty"))
         new = lines(o.st)
         outcome = try {
             let _ = o.disk.save(o.st, o.prefixes)?
@@ -318,9 +319,12 @@ priv fn cut_short(cut: u64) -> str needs { std.sim.Disk } fails { rdf.io.SyntaxE
             Failure { msg, .. } => return "$outcome, and then the store does not open: $msg",
         }
         let found = lines(after.st)
-        if found == new { return "$outcome, new" }
+        let catalog = after.st.empty_graphs()
+        if found == new && catalog.len() == 1 && after.st.dict.find_iri("http://e/empty") == .Some(catalog[0]) {
+            return "$outcome, new"
+        }
         // A save that said it succeeded must be there after the power comes back.
-        if found == old && outcome == "failed" { return "failed, old" }
+        if found == old && catalog.is_empty() && outcome == "failed" { return "failed, old" }
         "$outcome, but the store reads back as neither the old graph nor the new one, or lost a save: $found"
     }
 }

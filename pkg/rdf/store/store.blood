@@ -24,8 +24,10 @@ pub struct Store {
     priv ospg: std.BTreeSet<Key>
     priv gspo: std.BTreeSet<Key>
     /// How many quads use each predicate, and how many each named graph holds. An entry is
-    /// removed when its count reaches zero, so a named graph exists exactly while it has quads.
+    /// removed when its count reaches zero, with empty names kept separately.
     priv by_predicate: Map<u32, u64>
+    priv empty_names: Map<rdf.TermId, bool>
+    priv catalog_changes: Map<rdf.TermId, bool>
     priv by_graph: Map<u32, u64>
 }
 
@@ -67,6 +69,8 @@ pub fn Store.with_dictionary(move dict: rdf.Dictionary) -> Store {
         ospg: std.BTreeSet.new(),
         gspo: std.BTreeSet.new(),
         by_predicate: Map.new(),
+        empty_names: Map.new(),
+        catalog_changes: Map.new(),
         by_graph: Map.new(),
     }
 }
@@ -88,7 +92,10 @@ pub fn Store.insert(mut st: Store, q: rdf.Quad) -> bool {
     let _ = st.gspo.insert(key_of(.Gspo, q))
     track(mut st, q, true)
     bump(mut st.by_predicate, q.p.raw)
-    if q.g != rdf.DEFAULT_GRAPH { bump(mut st.by_graph, q.g.raw) }
+    if q.g != rdf.DEFAULT_GRAPH {
+        let _ = st.drop_empty(q.g)
+        bump(mut st.by_graph, q.g.raw)
+    }
     true
 }
 
@@ -151,15 +158,16 @@ pub fn Store.count_up_to(st: Store, pattern: Pattern, cap: u64) -> u64 {
 /// How many quads use this predicate, in any graph.
 pub fn Store.predicate_count(st: Store, p: rdf.TermId) -> u64 { st.by_predicate.lookup(p.raw) ?? 0 }
 
-/// The named graphs that hold at least one quad, in the order they first got one.
+/// All named graphs, including registered empty graphs.
 pub fn Store.graphs(st: Store) -> Vec<rdf.TermId> {
     let out: Vec<rdf.TermId> = Vec.with_capacity(st.by_graph.len())
+    for g in st.empty_names.keys_view() { out.push(g) }
     for raw in st.by_graph.keys_view() { out.push(rdf.TermId { raw }) }
     out
 }
 
-/// True when this named graph holds at least one quad.
-pub fn Store.has_graph(st: Store, g: rdf.TermId) -> bool { st.by_graph.contains(g.raw) }
+/// True for a populated or registered empty named graph.
+pub fn Store.has_graph(st: Store, g: rdf.TermId) -> bool { st.by_graph.contains(g.raw) || st.empty_names.contains(g) }
 
 /// Removes every quad of one graph and returns how many there were. Pass
 /// `rdf.DEFAULT_GRAPH` for the default graph.
@@ -173,6 +181,7 @@ pub fn Store.clear_graph(mut st: Store, g: rdf.TermId) -> u64 {
 
 /// Removes every quad. The dictionary keeps its terms: ids stay valid.
 pub fn Store.clear(mut st: Store) {
+    for g in st.empty_graphs() { let _ = st.drop_empty(g) }
     if st.mark.is_some() {
         for q in st.matching(Pattern {}) { track(mut st, q, false) }
     }

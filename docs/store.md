@@ -51,12 +51,22 @@ One `kv` database (Blood's log-structured key-value engine): the statements, a d
 their terms, the prefixes, and a format marker with a generation number. The files are
 `kv`'s own (`CURRENT`, `MANIFEST-*`, `wal-*.log`, `LOCK`); do not edit them.
 
+The first save that retains an empty named graph upgrades `bonto-store-1` to
+`bonto-store-2`. The format marker and empty graph names commit atomically
+with the statements. Version 2 persists even after the last empty name is
+dropped. Older binaries reject it. Upgrade a stopped copy and keep the original
+with its binary for rollback. Restoring that pair discards subsequent writes.
+
 A term stays in the dictionary after its last statement is removed. To compact a store,
-write it out and load it into a new one (TriG keeps the graphs and the prefixes):
+write it out and load it into a new one (TriG keeps populated graphs and prefixes):
 
 ```sh
 bonto convert --store kg --to trig -o kg.trig && bonto load --store kg2 kg.trig
 ```
+
+Use a full directory backup to preserve empty names. Before file-based
+compaction, record `SELECT ?g WHERE { GRAPH ?g {} FILTER NOT EXISTS { GRAPH ?g { ?s ?p ?o } } }`
+and recreate each empty IRI graph with `CREATE GRAPH <IRI>` afterwards.
 
 The layout is described at the top of [`pkg/persist/persist.blood`](../pkg/persist/persist.blood).
 

@@ -44,7 +44,7 @@ test "data is inserted into and deleted from the default and named graphs" {
     assert dump(st) == "<a> <p> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> <g> ."
     assert change(mut st, "DELETE DATA { GRAPH :g { :a :p 2 } }", []) == "ok"
     assert st.is_empty()
-    assert st.graphs().len() == 0
+    assert st.graphs().len() == 1
 }
 
 test "a template's blank node is a new node for every solution" {
@@ -196,6 +196,8 @@ test "random requests leave the store as a simple model predicts" {
     verify.property(seed: 23, trials: 300) { mut t =>
         let st = rdf.store.Store.new()
         let model: Vec<bool> = Vec.filled(MODEL_GRAPHS * MODEL_TRIPLES, false)
+        let exists: Vec<bool> = Vec.filled(MODEL_GRAPHS, false)
+        exists[0] = true
         let steps = 1 + t.pick(12)
         let held = true
         for _ in 0..steps {
@@ -205,9 +207,12 @@ test "random requests leave the store as a simple model predicts" {
             let triple = ":s$i :p :s$i"
             let block = if g == 0 { "{ $triple }" } else { "{ GRAPH :g$g { $triple } }" }
             let text: str = ""
-            match t.pick(9) {
+            let op = t.pick(9)
+            let expected_error = op == 8 || (op >= 3 && op <= 6 && !exists[g])
+            match op {
                 0 => {
                     text = "INSERT DATA $block"
+                    exists[g] = true
                     model[g * MODEL_TRIPLES + i] = true
                 }
                 1 => {
@@ -230,11 +235,13 @@ test "random requests leave the store as a simple model predicts" {
                 }
                 5 => {
                     text = "COPY ${model_graph(g)} TO ${model_graph(h)}"
-                    for k in 0..MODEL_TRIPLES { model[h * MODEL_TRIPLES + k] = model[g * MODEL_TRIPLES + k] }
+                    if exists[g] {
+                        for k in 0..MODEL_TRIPLES { model[h * MODEL_TRIPLES + k] = model[g * MODEL_TRIPLES + k] }
+                    }
                 }
                 6 => {
                     text = "MOVE ${model_graph(g)} TO ${model_graph(h)}"
-                    if g != h {
+                    if g != h && exists[g] {
                         for k in 0..MODEL_TRIPLES {
                             model[h * MODEL_TRIPLES + k] = model[g * MODEL_TRIPLES + k]
                             model[g * MODEL_TRIPLES + k] = false
@@ -256,7 +263,20 @@ test "random requests leave the store as a simple model predicts" {
                 }
             }
             let out = change(mut st, text, [])
-            if (out == "ok") == text.ends_with("missing>") { held = false }
+            if (out == "ok") == expected_error { held = false }
+            if !expected_error && op >= 4 && op <= 6 {
+                exists[h] = true
+                if op == 6 && g != h && g != 0 { exists[g] = false }
+            }
+            if op == 7 {
+                for k in 0..MODEL_TRIPLES {
+                    if model[h * MODEL_TRIPLES + k] { exists[h] = true }
+                }
+            }
+            for name in 1..MODEL_GRAPHS {
+                let present = st.dict.find_iri("http://example.org/g$name") is .Some(id) && st.has_graph(id)
+                if present != exists[name] { held = false }
+            }
             if observed(st) != model { held = false }
         }
         held
@@ -281,4 +301,19 @@ test "arbitrary update text parses and applies, or fails cleanly" (seed: u64, mu
     let before = dump(st)
     let out = change(mut st, text, [])
     if out != "ok" { assert dump(st) == before }
+}
+
+test "empty graphs survive clear and failed requests and disappear on drop" {
+    let st = rdf.store.Store.new()
+    assert change(mut st, "CREATE GRAPH :g ; CLEAR GRAPH :g ; COPY :g TO :h", []) == "ok"
+    assert st.graphs().len() == 2 && st.is_empty()
+    assert change(mut st, "CREATE GRAPH :g", []).starts_with("error:")
+    assert change(mut st, "DROP GRAPH :g ; INSERT DATA { GRAPH :h { :a :b :c } } ; DROP GRAPH :missing", []).starts_with("error:")
+    assert st.empty_graphs().len() == 2 && st.is_empty()
+    assert change(mut st, "MOVE :g TO :i ; CREATE GRAPH :g ; DROP NAMED", []) == "ok"
+    assert st.graphs().is_empty()
+    assert change(mut st, "INSERT DATA { GRAPH :h { :s :p :o } } ; COPY SILENT :missing TO :h", []) == "ok"
+    assert st.len() == 1
+    assert change(mut st, "CLEAR NAMED", []) == "ok"
+    assert st.empty_graphs().len() == 1
 }

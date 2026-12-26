@@ -330,7 +330,7 @@ priv fn graph_request(mut s: Server, a: Ask) -> Reply {
     let name: str = if wants_default { "" } else { names[0].clone() }
     if !wants_default && !iri.is_writable(name) { return refuse(400, "graph `$name` is not an absolute IRI") }
     let id: Option<rdf.TermId> = if wants_default { .Some(rdf.DEFAULT_GRAPH) } else { s.kg.st.dict.find_iri(name) }
-    // The default graph always exists; a named graph exists while it holds a triple.
+    // The default graph always exists; a named graph may be empty.
     let exists = wants_default || match id {
         .Some(g) => s.kg.st.has_graph(g),
         .None => false,
@@ -353,6 +353,7 @@ priv fn graph_request(mut s: Server, a: Ask) -> Reply {
         if !exists { return refuse(404, "there is no graph <$name>") }
         if id is .Some(g) {
             let _ = s.kg.st.clear_graph(g)
+            let _ = s.kg.st.drop_empty(g)
         }
         if after_change(mut s) is .Some(problem) { return problem }
         return Reply { status: 204, body: "" }
@@ -380,6 +381,7 @@ priv fn graph_request(mut s: Server, a: Ask) -> Reply {
     }
     let into = if wants_default { rdf.DEFAULT_GRAPH } else { s.kg.st.dict.iri(name) }
     let _ = s.kg.st.add_dataset_into(incoming.dataset(.Default), into)
+    let _ = s.kg.st.create_graph(into)
     if after_change(mut s) is .Some(problem) { return problem }
     Reply { status: if exists { 204 } else { 201 }, body: "" }
 }

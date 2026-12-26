@@ -25,9 +25,11 @@ pub fn update(mut st: rdf.store.Store, text: str, base: str, options: Options, d
 
 /// One change made to the store, kept so a failed request can be undone.
 @derive(Copy)
-priv struct Change {
-    added: bool
-    quad: rdf.Quad
+priv enum Change {
+    Added(rdf.Quad)
+    Removed(rdf.Quad)
+    Created(rdf.TermId)
+    Dropped(rdf.TermId)
 }
 
 /// Applies every operation of a request in order. If one fails, the store is left
@@ -46,10 +48,11 @@ pub fn apply_update(mut st: rdf.store.Store, request: Request, options: Options,
         QueryError { msg } => {
             for back in 0..journal.len() {
                 let change = journal[journal.len() - 1 - back]
-                if change.added {
-                    let _ = st.remove(change.quad)
-                } else {
-                    let _ = st.insert(change.quad)
+                match change {
+                    .Added(q) => { let _ = st.remove(q) }
+                    .Removed(q) => { let _ = st.insert(q) }
+                    .Created(g) => { let _ = st.drop_empty(g) }
+                    .Dropped(g) => { let _ = st.create_graph(g) }
                 }
             }
             fail QueryError { msg }
@@ -57,12 +60,24 @@ pub fn apply_update(mut st: rdf.store.Store, request: Request, options: Options,
     }
 }
 
+priv fn create(mut st: rdf.store.Store, mut journal: Vec<Change>, g: rdf.TermId) {
+    if st.create_graph(g) { journal.push(.Created(g)) }
+}
+
+priv fn drop_empty(mut st: rdf.store.Store, mut journal: Vec<Change>, g: rdf.TermId) {
+    if st.drop_empty(g) { journal.push(.Dropped(g)) }
+}
+
 priv fn put(mut st: rdf.store.Store, mut journal: Vec<Change>, quad: rdf.Quad) {
-    if st.insert(quad) { journal.push(Change { added: true, quad }) }
+    drop_empty(mut st, mut journal, quad.g)
+    if st.insert(quad) { journal.push(.Added(quad)) }
 }
 
 priv fn take(mut st: rdf.store.Store, mut journal: Vec<Change>, quad: rdf.Quad) {
-    if st.remove(quad) { journal.push(Change { added: false, quad }) }
+    if st.remove(quad) {
+        journal.push(.Removed(quad))
+        create(mut st, mut journal, quad.g)
+    }
 }
 
 /// The id of a named graph: `.None` when the store has no term for it, and so no such graph.
@@ -96,16 +111,39 @@ priv fn end_graph(mut st: rdf.store.Store, target: Target) -> rdf.TermId {
 
 /// `ADD`, and the shared part of `MOVE` and `COPY`: copies every triple of one graph into
 /// another, first emptying the destination when `replace`, then the source when `drain`.
-priv fn transfer(mut st: rdf.store.Store, mut journal: Vec<Change>, source: Target, target: Target, replace: bool, drain: bool) {
+priv fn transfer(mut st: rdf.store.Store, mut journal: Vec<Change>, source: Target, target: Target, replace: bool, drain: bool, silent: bool) fails { QueryError } {
     let from = end_graph(mut st, source)
+    if from != rdf.DEFAULT_GRAPH && !st.has_graph(from) {
+        if silent { return }
+        fail QueryError { msg: "the source graph does not exist" }
+    }
     let to = end_graph(mut st, target)
     // Copying a graph onto itself changes nothing, whatever the operation.
     if from == to { return }
     let quads = st.matching(rdf.store.Pattern { g: .Some(from) })
     if replace { clear_target(mut st, mut journal, target) }
+    create(mut st, mut journal, to)
     for q in quads { put(mut st, mut journal, rdf.Quad { s: q.s, p: q.p, o: q.o, g: to }) }
     if drain {
         for q in quads { take(mut st, mut journal, q) }
+        drop_empty(mut st, mut journal, from)
+    }
+}
+
+priv fn manage(mut st: rdf.store.Store, mut journal: Vec<Change>, target: Target, drop: bool, silent: bool) fails { QueryError } {
+    if target is .Named(name) {
+        let g = end_graph(mut st, target)
+        if !st.has_graph(g) {
+            if silent { return }
+            fail QueryError { msg: "the graph <$name> does not exist" }
+        }
+        clear_target(mut st, mut journal, target)
+        if drop { drop_empty(mut st, mut journal, g) }
+        return
+    }
+    clear_target(mut st, mut journal, target)
+    if drop && target != .Default {
+        for g in st.empty_graphs() { drop_empty(mut st, mut journal, g) }
     }
 }
 
@@ -129,19 +167,21 @@ priv fn apply_one(mut st: rdf.store.Store, request: Request, op: Update, options
                     found = true
                     let graph = if into.len() > 0 { st.dict.iri(into) } else { rdf.DEFAULT_GRAPH }
                     load(mut st, mut journal, doc.data, graph)
+                    create(mut st, mut journal, graph)
                 }
             }
             if !found && !silent { fail QueryError { msg: "LOAD: no document was supplied for <$source>" } }
         }
-        .Clear { target, .. } => clear_target(mut st, mut journal, target),
-        // A graph exists exactly while it holds a triple, so dropping one is clearing it.
-        .Drop { target, .. } => clear_target(mut st, mut journal, target),
+        .Clear { target, silent } => manage(mut st, mut journal, target, false, silent)?,
+        .Drop { target, silent } => manage(mut st, mut journal, target, true, silent)?,
         .Create { silent, graph } => {
-            if !silent && graph_id(st, graph) is .Some(g) && st.has_graph(g) { fail QueryError { msg: "CREATE: the graph <$graph> already exists" } }
+            let g = st.dict.iri(graph)
+            if !silent && st.has_graph(g) { fail QueryError { msg: "CREATE: the graph <$graph> already exists" } }
+            create(mut st, mut journal, g)
         }
-        .Add { source, target, .. } => transfer(mut st, mut journal, source, target, false, false),
-        .Move { source, target, .. } => transfer(mut st, mut journal, source, target, true, true),
-        .Copy { source, target, .. } => transfer(mut st, mut journal, source, target, true, false),
+        .Add { source, target, silent } => transfer(mut st, mut journal, source, target, false, false, silent)?,
+        .Move { source, target, silent } => transfer(mut st, mut journal, source, target, true, true, silent)?,
+        .Copy { source, target, silent } => transfer(mut st, mut journal, source, target, true, false, silent)?,
     }
 }
 
