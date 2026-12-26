@@ -1,1 +1,4 @@
 * text=auto eol=lf
+# Expected answers are compared byte for byte: never change their line endings.
+# SPARQL CSV results end lines with CRLF.
+demo/expected/** -text
