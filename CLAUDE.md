@@ -10,6 +10,7 @@ curl -fsSLO https://raw.githubusercontent.com/anomalyco/blood/v0.0.23/tools/inst
 sh install.sh --version 0.0.23
 export PATH="$HOME/.blood/bin:$PATH"
 git submodule update --init --depth 1   # W3C test suites in third_party/rdf-tests
+blood pkg fetch                         # the Blood packages package.lock pins; once per machine
 ```
 
 The installer drops the Blood agent skill at `~/.blood/toolchains/v0.0.23/share/skill/`
