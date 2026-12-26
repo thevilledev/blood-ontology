@@ -6,6 +6,7 @@ namespace kgmcp
 pub struct Limits {
     /// A query that produces more rows than this in all is refused; 0 for no limit.
     pub max_rows: u64 = 100000
+    pub max_work: u64 = 10000000
     /// An answer longer than this many bytes is refused rather than cut short.
     pub max_bytes: u64 = 262144
     /// What `NOW()` answers in a query.
@@ -54,7 +55,7 @@ priv fn required_text(args: std.json.Value, key: str) -> str fails { pipeline.Fa
 }
 
 priv fn limits_of(l: Limits) -> sparql.Options {
-    sparql.Options { now: l.now.clone(), union_default: true, max_rows: l.max_rows }
+    sparql.Options { now: l.now.clone(), union_default: true, max_rows: l.max_rows, max_work: l.max_work }
 }
 
 priv fn query_tool(kg: pipeline.Kg, limits: Limits, args: std.json.Value) -> str fails { pipeline.Failure } {
@@ -65,7 +66,7 @@ priv fn query_tool(kg: pipeline.Kg, limits: Limits, args: std.json.Value) -> str
     }
     let answer = kg.query(text, "query", "", limits_of(limits))?
     let format: pipeline.ResultFormat = wanted ?? if answer is .Graph(_) { .Turtle } else { .Tsv }
-    pipeline.render(answer, format, kg.prefixes)?
+    pipeline.render_limited(answer, format, kg.prefixes, limits.max_bytes)?
 }
 
 priv fn describe_tool(kg: pipeline.Kg, limits: Limits, args: std.json.Value) -> str fails { pipeline.Failure } {
@@ -82,10 +83,10 @@ priv fn describe_tool(kg: pipeline.Kg, limits: Limits, args: std.json.Value) -> 
         _ => 0,
     }
     if said == 0 && pointed == 0 { fail bad("the graph says nothing about <$target>") }
-    let out: str = if said == 0 { "# No statements have <$target> as their subject.\n" } else { pipeline.render(about, .Turtle, kg.prefixes)? }
+    let out: str = if said == 0 { "# No statements have <$target> as their subject.\n" } else { pipeline.render_limited(about, .Turtle, kg.prefixes, limits.max_bytes)? }
     if pointed > 0 {
         out.push("\n# Statements that point at <$target>, by property:\n")
-        let table = pipeline.render(pointing, .Tsv, kg.prefixes)?
+        let table = pipeline.render_limited(pointing, .Tsv, kg.prefixes, limits.max_bytes)?
         for line in table.split("\n") {
             if line.len() > 0 { out.push("# $line\n") }
         }

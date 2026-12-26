@@ -74,7 +74,9 @@ The `Accept` header chooses, with `q` values honoured. A graph is sent to the se
   inferred triples, the rules run again after every change, the pipeline's own rule files
   included. The graph of inferred triples cannot be written by hand.
 - **Limits.** `--max-rows N` refuses a query once its work passes N rows, counting
-  intermediate rows, not only the answer. There is no time limit.
+  intermediate rows, not only the answer. The [work limit](limits.md#the-http-endpoint) also bounds
+  scans and joins. See `--max-work`, `--max-inferred` and `--max-bytes` in
+  [serve options](cli.md#serve). A limit refusal returns 500 before sending results.
 - **One request at a time.** There is no authentication and no TLS, which is why the server
   binds to this machine only. Put a reverse proxy in front of it before exposing it.
 

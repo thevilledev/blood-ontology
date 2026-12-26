@@ -67,3 +67,6 @@ printf '%s\n' \
 
 `kgmcp.call(kg, limits, name, arguments)` answers one tool call and never fails; the tests
 call it directly. See [`pkg/kgmcp`](../pkg/kgmcp).
+
+Each SPARQL evaluation also has a `--max-work` budget. Startup reasoning respects
+`--max-inferred` and tighter pipeline limits. See [defaults](cli.md#mcp).

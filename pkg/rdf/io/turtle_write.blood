@@ -6,14 +6,21 @@ namespace rdf.io
 
 /// The default graph of `ds` as Turtle. Quads in named graphs are left out.
 pub fn write_turtle(ds: rdf.Dataset, prefixes: Prefixes) -> str {
+    write_turtle_limited(ds, prefixes, 0) ?? ""
+}
+
+pub fn write_turtle_limited(ds: rdf.Dataset, prefixes: Prefixes, max_bytes: u64) -> Option<str> {
     let out: str = ""
     push_prefixes(mut out, prefixes)
     let own: Vec<rdf.Quad> = []
     for q in ds.quads() {
+        if max_bytes > 0 && out.len() > max_bytes { return .None }
         if q.g == rdf.DEFAULT_GRAPH { own.push(q) }
     }
-    push_graph(mut out, ds.dict, prefixes, own, "")
-    out
+    push_graph(mut out, ds.dict, prefixes, own, "", max_bytes)
+
+    if max_bytes > 0 && out.len() > max_bytes { return .None }
+    .Some(out)
 }
 
 /// All of `ds` as TriG: the default graph first, then each named graph in a block of its own.
@@ -23,14 +30,14 @@ pub fn write_trig(ds: rdf.Dataset, prefixes: Prefixes) -> str {
     let graphs = group(ds.quads(), 3)
     // The default graph goes first and without braces, wherever it was first seen.
     for quads in graphs {
-        if quads[0].g == rdf.DEFAULT_GRAPH { push_graph(mut out, ds.dict, prefixes, quads, "") }
+        if quads[0].g == rdf.DEFAULT_GRAPH { push_graph(mut out, ds.dict, prefixes, quads, "", 0) }
     }
     for quads in graphs {
         if quads[0].g != rdf.DEFAULT_GRAPH {
             if out.len() > 0 { out.push("\n") }
             push_turtle_term(mut out, ds.dict, prefixes, quads[0].g)
             out.push(" {\n")
-            push_graph(mut out, ds.dict, prefixes, quads, "    ")
+            push_graph(mut out, ds.dict, prefixes, quads, "    ", 0)
             out.push("}\n")
         }
     }
@@ -72,7 +79,7 @@ priv fn push_prefixes(mut out: str, prefixes: Prefixes) {
 }
 
 /// Writes the statements of one graph, one block per subject, each line starting with `indent`.
-priv fn push_graph(mut out: str, d: rdf.Dictionary, prefixes: Prefixes, quads: Vec<rdf.Quad>, indent: str) {
+priv fn push_graph(mut out: str, d: rdf.Dictionary, prefixes: Prefixes, quads: Vec<rdf.Quad>, indent: str, max_bytes: u64) {
     let type_id = d.find_iri(rdf.vocab.RDF_TYPE)
     let first = true
     for of_subject in group(quads, 0) {
@@ -106,6 +113,7 @@ priv fn push_graph(mut out: str, d: rdf.Dictionary, prefixes: Prefixes, quads: V
             for j in 0..of_predicate.len() {
                 out.push(if j == 0 { " " } else { ", " })
                 push_turtle_term(mut out, d, prefixes, of_predicate[j].o)
+                if max_bytes > 0 && out.len() > max_bytes { return }
             }
         }
         out.push(" .\n")

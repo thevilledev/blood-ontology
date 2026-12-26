@@ -11,6 +11,8 @@ pub struct Options {
     pub union_default: bool = false
     /// Stop with an error once this many rows have been produced in all; 0 for no limit.
     pub max_rows: u64 = 0
+    /// Logical evaluation work per request. Zero leaves library callers unlimited.
+    pub max_work: u64 = 0
     /// Evaluate exactly as written: no join reordering and no index joins. For testing.
     pub naive: bool = false
 }
@@ -31,6 +33,7 @@ priv struct Run {
     rng: u64
     naive: bool
     max_rows: u64
+    remaining: u64
     /// Rows produced so far, for `max_rows`.
     made: u64 = 0
     /// The row an `EXISTS` is being evaluated for; empty outside one.
@@ -53,8 +56,18 @@ priv struct Run {
 
 priv fn too_many() -> QueryError { QueryError { msg: "the query produced more rows than its limit allows" } }
 
+priv fn work_left(options: Options) -> u64 {
+    if options.max_work == 0 { std.u64.MAX } else { options.max_work }
+}
+
+priv fn spend(mut remaining: u64, units: u64) fails { QueryError } {
+    if units > remaining { fail QueryError { msg: "request exceeded its work limit" } }
+    remaining -= units
+}
+
 /// Counts rows against the limit.
 priv fn charge(mut run: Run, rows: u64) fails { QueryError } {
+    spend(mut run.remaining, rows)?
     run.made += rows
     if run.max_rows > 0 && run.made > run.max_rows { fail too_many() }
 }
@@ -85,7 +98,7 @@ priv fn eval(plan: Plan, mut run: Run, st: rdf.store.Store, op: u32) -> Table fa
                 eval_leaf(plan, mut run, st, b, left)?
             } else {
                 let right = eval(plan, mut run, st, b)?
-                join(left, right)
+                join(mut run, left, right)?
             }
         }
         .LeftJoin { left, right, filter } => {
@@ -94,7 +107,7 @@ priv fn eval(plan: Plan, mut run: Run, st: rdf.store.Store, op: u32) -> Table fa
                 left_join_leaf(plan, mut run, st, l, right, filter)?
             } else {
                 let r = eval(plan, mut run, st, right)?
-                left_join(plan, mut run, st, l, r, filter)
+                left_join(plan, mut run, st, l, r, filter)?
             }
         }
         .Filter { input, conds } => {
@@ -115,7 +128,7 @@ priv fn eval(plan: Plan, mut run: Run, st: rdf.store.Store, op: u32) -> Table fa
         .Minus(a, b) => {
             let left = eval(plan, mut run, st, a)?
             let right = eval(plan, mut run, st, b)?
-            minus(left, right)
+            minus(mut run, left, right)?
         }
         .Graph { name, input } => eval_graph(plan, mut run, st, name, input)?,
         .Extend { input, var, expr } => {
@@ -139,6 +152,7 @@ priv fn eval(plan: Plan, mut run: Run, st: rdf.store.Store, op: u32) -> Table fa
         }
         .Group { input, keys, key_vars, aggs } => {
             let t = eval(plan, mut run, st, input)?
+            spend(mut run.remaining, t.rows * (keys.len() + aggs.len()))?
             group_rows(plan, mut run, st, t, keys, key_vars, aggs)
         }
         .Project { input, vars } => {
@@ -156,6 +170,7 @@ priv fn eval(plan: Plan, mut run: Run, st: rdf.store.Store, op: u32) -> Table fa
         }
         .Order { input, keys } => {
             let t = eval(plan, mut run, st, input)?
+            spend(mut run.remaining, t.rows * keys.len())?
             sort_rows(plan, mut run, st, t, keys)
         }
         .Slice { input, offset, limit } => {
@@ -302,12 +317,15 @@ priv fn bind(mut cells: Vec<u32>, start: u64, slot: Slot, id: rdf.TermId) -> boo
 
 /// The triples of the active graph that match, each once. `visit` gets subject, predicate
 /// and object.
-priv fn scan_active(run: Run, st: rdf.store.Store, s: u32, p: u32, o: u32, visit: (rdf.Quad) -> ()) {
+priv fn scan_active(run: Run, st: rdf.store.Store, s: u32, p: u32, o: u32, visit: (rdf.Quad) -> ()) -> u64 {
+    let scanned: u64 = 1
     let pattern = rdf.store.Pattern { s: pattern_term(s), p: pattern_term(p), o: pattern_term(o) }
     match run.active {
         .Named(g) => {
             pattern.g = .Some(g)
             let _ = st.scan(pattern) { q =>
+                if scanned > run.remaining { return false }
+                scanned += 1
                 visit(q)
                 true
             }
@@ -318,6 +336,8 @@ priv fn scan_active(run: Run, st: rdf.store.Store, s: u32, p: u32, o: u32, visit
                 // several graphs arrives as neighbours.
                 let last = rdf.Quad.triple(rdf.DEFAULT_GRAPH, rdf.DEFAULT_GRAPH, rdf.DEFAULT_GRAPH)
                 let _ = st.scan(pattern) { q =>
+                    if scanned > run.remaining { return false }
+                    scanned += 1
                     if q.s != last.s || q.p != last.p || q.o != last.o {
                         last = q
                         visit(q)
@@ -327,14 +347,19 @@ priv fn scan_active(run: Run, st: rdf.store.Store, s: u32, p: u32, o: u32, visit
             } else if run.default_graphs.len() == 1 {
                 pattern.g = .Some(run.default_graphs[0])
                 let _ = st.scan(pattern) { q =>
+                    if scanned > run.remaining { return false }
+                    scanned += 1
                     visit(q)
                     true
                 }
             } else {
                 let seen: Set<rdf.Quad> = Set.new()
                 for g in run.default_graphs {
+                    if scanned > run.remaining { break }
                     pattern.g = .Some(g)
                     let _ = st.scan(pattern) { q =>
+                        if scanned > run.remaining { return false }
+                        scanned += 1
                         if seen.insert(rdf.Quad.triple(q.s, q.p, q.o)) { visit(q) }
                         true
                     }
@@ -342,6 +367,7 @@ priv fn scan_active(run: Run, st: rdf.store.Store, s: u32, p: u32, o: u32, visit
             }
         }
     }
+    scanned
 }
 
 /// Extends every row of `seed` by the triple patterns, one pattern at a time.
@@ -353,7 +379,7 @@ priv fn eval_bgp(mut run: Run, st: rdf.store.Store, triples: [Triple], move seed
         let next = empty_table(current.width)
         for r in 0..current.rows {
             let row = row_of(current, r)
-            scan_active(run, st, slot_value(t.s, row), slot_value(t.p, row), slot_value(t.o, row)) { q =>
+            let scanned = scan_active(run, st, slot_value(t.s, row), slot_value(t.p, row), slot_value(t.o, row)) { q =>
                 let start = next.cells.len()
                 for v in row { next.cells.push(v) }
                 if bind(mut next.cells, start, t.s, q.s) && bind(mut next.cells, start, t.p, q.p) && bind(mut next.cells, start, t.o, q.o) {
@@ -362,6 +388,7 @@ priv fn eval_bgp(mut run: Run, st: rdf.store.Store, triples: [Triple], move seed
                     next.cells.truncate(start)
                 }
             }
+            spend(mut run.remaining, scanned)?
             if run.max_rows > 0 && run.made + next.rows > run.max_rows { fail too_many() }
         }
         current = next

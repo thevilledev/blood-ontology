@@ -201,8 +201,9 @@ test "serve prepares a read-only server unless told otherwise" {
         let refused = endpoint.answer(mut plain, endpoint.Ask { method: "POST", path: "/update", content_type: "application/sparql-update", body: "CLEAR ALL" })
         assert refused.status == 403 && plain.kg.st.len() == 3
 
-        let open = serving(["serve", "/d/data.ttl", "--reason", "--allow-update", "--max-rows", "7"])?
+        let open = serving(["serve", "/d/data.ttl", "--reason", "--allow-update", "--max-rows", "7", "--max-work", "500", "--max-bytes", "4096", "--max-inferred", "1000"])?
         assert open.settings.allow_update && open.settings.reason && open.settings.max_rows == 7
+        assert open.settings.max_work == 500 && open.settings.max_bytes == 4096 && open.settings.reasoning.max_inferred == 1000
         assert asked(mut open, "SELECT ?x WHERE { ?x a <http://e/Animal> }") == "?x\n<http://e/rex>\n"
         let done = endpoint.answer(mut open, endpoint.Ask { method: "POST", path: "/update", content_type: "application/sparql-update", body: "INSERT DATA { <http://e/tom> a <http://e/Dog> }" })
         assert done.status == 204
@@ -300,7 +301,7 @@ test "mcp keeps to its limits, and without --reason has nothing inferred" {
         let few = conversed(["mcp", "/d/data.ttl", "--max-rows", "2"], [MCP_HELLO, all.clone()])
         assert few.out.trim().split("\n")[1].contains("\"isError\":true")
         let short = conversed(["mcp", "/d/data.ttl", "--max-bytes", "20"], [MCP_HELLO, all])
-        assert short.out.trim().split("\n")[1].contains("more than the 20 this server sends")
+        assert short.out.trim().split("\n")[1].contains("20 byte limit")
         // The clock of each call, not the moment the server started.
         let clock = conversed(["mcp", "/d/data.ttl"], [MCP_HELLO, tool_call(2, "sparql_query", "{\"query\":\"SELECT (STR(NOW()) AS ?t) {}\"}")])
         assert !clock.out.contains("2026-01-02T03:04:05Z") && clock.out.contains("\"text\":\"?t\\n\\\"")

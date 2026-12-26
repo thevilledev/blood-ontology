@@ -68,15 +68,17 @@ priv fn push_merged(mut t: Table, l: [u32], r: [u32]) {
     t.rows += 1
 }
 
-priv fn join(left: Table, right: Table) -> Table {
+priv fn join(mut run: Run, left: Table, right: Table) -> Table fails { QueryError } {
     let out = empty_table(left.width)
     let p = build_probe(left, right)
     for i in 0..left.rows {
         let l = row_of(left, i)
         let j = p.heads.lookup(key_of_row(l, p.keys)) ?? NO_ROW
         while j != NO_ROW {
+            spend(mut run.remaining, 1)?
             let r = row_of(right, j)
             if agree(p, l, r) { push_merged(mut out, l, r) }
+            if run.max_rows > 0 && run.made + out.rows > run.max_rows { fail too_many() }
             j = p.chain[j]
         }
     }
@@ -85,7 +87,7 @@ priv fn join(left: Table, right: Table) -> Table {
 
 /// `OPTIONAL`: each left row joined with the right rows that agree with it and pass the
 /// condition, or kept alone when there are none.
-priv fn left_join(plan: Plan, mut run: Run, st: rdf.store.Store, left: Table, right: Table, filter: [CExpr]) -> Table {
+priv fn left_join(plan: Plan, mut run: Run, st: rdf.store.Store, left: Table, right: Table, filter: [CExpr]) -> Table fails { QueryError } {
     let out = empty_table(left.width)
     let p = build_probe(left, right)
     for i in 0..left.rows {
@@ -93,6 +95,7 @@ priv fn left_join(plan: Plan, mut run: Run, st: rdf.store.Store, left: Table, ri
         let kept: u64 = 0
         let j = p.heads.lookup(key_of_row(l, p.keys)) ?? NO_ROW
         while j != NO_ROW {
+            spend(mut run.remaining, 1)?
             let r = row_of(right, j)
             if agree(p, l, r) {
                 push_merged(mut out, l, r)
@@ -103,6 +106,7 @@ priv fn left_join(plan: Plan, mut run: Run, st: rdf.store.Store, left: Table, ri
                     out.cells.truncate(out.rows * out.width)
                 }
             }
+            if run.max_rows > 0 && run.made + out.rows > run.max_rows { fail too_many() }
             j = p.chain[j]
         }
         if kept == 0 { push_row(mut out, l) }
@@ -111,7 +115,7 @@ priv fn left_join(plan: Plan, mut run: Run, st: rdf.store.Store, left: Table, ri
 }
 
 /// `MINUS`: drops each left row that agrees with a right row sharing at least one variable.
-priv fn minus(left: Table, right: Table) -> Table {
+priv fn minus(mut run: Run, left: Table, right: Table) -> Table fails { QueryError } {
     let out = empty_table(left.width)
     let p = build_probe(left, right)
     for i in 0..left.rows {
@@ -119,6 +123,7 @@ priv fn minus(left: Table, right: Table) -> Table {
         let dropped = false
         let j = p.heads.lookup(key_of_row(l, p.keys)) ?? NO_ROW
         while j != NO_ROW && !dropped {
+            spend(mut run.remaining, 1)?
             let r = row_of(right, j)
             if agree(p, l, r) {
                 let shared = p.keys.len() > 0
@@ -127,6 +132,7 @@ priv fn minus(left: Table, right: Table) -> Table {
                 }
                 dropped = shared
             }
+            if run.max_rows > 0 && run.made + out.rows > run.max_rows { fail too_many() }
             j = p.chain[j]
         }
         if !dropped { push_row(mut out, l) }

@@ -42,6 +42,7 @@ priv fn solve(st: rdf.store.Store, q: Query, options: Options, default_graph: Op
         rng: options.seed | 1,
         naive: options.naive,
         max_rows: options.max_rows,
+        remaining: work_left(options),
         default_graphs: [rdf.DEFAULT_GRAPH],
         union_default: options.union_default,
         named_graphs: [],
@@ -98,8 +99,8 @@ pub fn run_query(st: rdf.store.Store, q: Query, options: Options) -> Results fai
             .Solutions { vars, rows }
         }
         .Ask => .Boolean(t.rows > 0),
-        .Construct => .Graph(construct(plan, mut run, st, q, t)),
-        .Describe => .Graph(describe(plan, run, st, q, t)),
+        .Construct => .Graph(construct(plan, mut run, st, q, t)?),
+        .Describe => .Graph(describe(plan, mut run, st, q, t)?),
     }
 }
 
@@ -139,12 +140,13 @@ priv fn template_value(plan: Plan, mut run: Run, st: rdf.store.Store, n: Node, r
 
 /// Fills the template once per solution. A triple with an unbound variable, a literal as
 /// subject, or anything but an IRI as predicate is left out.
-priv fn construct(plan: Plan, mut run: Run, st: rdf.store.Store, q: Query, t: Table) -> rdf.Dataset {
+priv fn construct(plan: Plan, mut run: Run, st: rdf.store.Store, q: Query, t: Table) -> rdf.Dataset fails { QueryError } {
     let ds = rdf.Dataset.new()
     for i in 0..t.rows {
         let row = row_of(t, i)
         let fresh: Map<str, u32> = Map.new()
         for tp in q.template {
+            spend(mut run.remaining, 1)?
             let s = template_value(plan, mut run, st, tp.s, row, mut fresh)
             let o = template_value(plan, mut run, st, tp.o, row, mut fresh)
             let p: u32 = match tp.p {
@@ -168,7 +170,7 @@ priv fn construct(plan: Plan, mut run: Run, st: rdf.store.Store, q: Query, t: Ta
 
 /// `DESCRIBE`: for each resource named or bound, the triples it is the subject of, followed
 /// through blank nodes (its concise bounded description).
-priv fn describe(plan: Plan, run: Run, st: rdf.store.Store, q: Query, t: Table) -> rdf.Dataset {
+priv fn describe(plan: Plan, mut run: Run, st: rdf.store.Store, q: Query, t: Table) -> rdf.Dataset fails { QueryError } {
     let ds = rdf.Dataset.new()
     let pending: Vec<u32> = []
     let targets: Vec<Node> = []
@@ -201,12 +203,13 @@ priv fn describe(plan: Plan, run: Run, st: rdf.store.Store, q: Query, t: Table) 
         for id in pending {
             // Only a term of the store can be the subject of one of its triples.
             if id < run.terms.base_len && seen.insert(id) {
-                scan_active(run, st, id, 0, 0) { quad =>
+                let scanned = scan_active(run, st, id, 0, 0) { quad =>
                     if export(run, st, mut ds, quad.s.raw) is .Some(es) && export(run, st, mut ds, quad.p.raw) is .Some(ep) && export(run, st, mut ds, quad.o.raw) is .Some(eo) {
                         let _ = ds.insert(rdf.Quad.triple(es, ep, eo))
                     }
                     if st.dict.is_blank(quad.o) { next.push(quad.o.raw) }
                 }
+                spend(mut run.remaining, scanned)?
             }
         }
         pending = next

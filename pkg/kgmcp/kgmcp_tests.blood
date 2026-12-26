@@ -59,7 +59,7 @@ test "a query that is wrong, an update, or too much is refused with the reason" 
     let all = "{\"query\":\"SELECT * WHERE { ?s ?p ?o }\"}"
     assert said(kg, Limits { max_rows: 10 }, "sparql_query", all).starts_with("ERROR: query: ")
     let long = said(kg, Limits { max_bytes: 200 }, "sparql_query", all)
-    assert long.starts_with("ERROR: the answer is ") && long.ends_with(" bytes, more than the 200 this server sends: ask for less, for example with LIMIT")
+    assert long.contains("200 byte limit")
     assert said(kg, Limits { max_bytes: 200 }, "sparql_query", "{\"query\":\"SELECT * WHERE { ?s ?p ?o } LIMIT 1\"}").starts_with("?s\t?p\t?o\n")
     // NOW() is what the limits say it is.
     assert said(kg, Limits { now: "2026-01-02T03:04:05Z" }, "sparql_query", "{\"query\":\"SELECT (YEAR(NOW()) AS ?y) {}\"}") == "?y\n2026\n"

@@ -108,8 +108,14 @@ pub enum Cmd {
         reason: bool,
         @cli.Command(long: "max-rows", last_wins: true, default: "1000000", value_name: "N", help: "Refuse a query that produces more than N rows in all (0: no limit)")
         max_rows: u64,
+        @cli.Command(long: "max-work", last_wins: true, default: "10000000", value_name: "N", help: "Logical work budget per SPARQL request (0: no limit)")
+        max_work: u64,
+        @cli.Command(long: "max-inferred", last_wins: true, default: "1000000", value_name: "N", help: "Limit inferred statements per rule run (0: no service cap)")
+        max_inferred: u64,
         @cli.Command(long: "max-body", last_wins: true, default: "8388608", value_name: "BYTES", help: "The largest request body accepted")
         max_body: u64,
+        @cli.Command(long: "max-bytes", last_wins: true, default: "8388608", value_name: "BYTES", help: "Largest query or graph response (0: no limit)")
+        max_bytes: u64,
     },
     @cli.Command(help: "Offer a graph to an AI assistant as read-only tools: Model Context Protocol on standard input and output")
     Mcp {
@@ -118,6 +124,10 @@ pub enum Cmd {
         reason: bool,
         @cli.Command(long: "max-rows", last_wins: true, default: "100000", value_name: "N", help: "Refuse a query that produces more than N rows in all (0: no limit)")
         max_rows: u64,
+        @cli.Command(long: "max-work", last_wins: true, default: "10000000", value_name: "N", help: "Logical work budget per SPARQL request (0: no limit)")
+        max_work: u64,
+        @cli.Command(long: "max-inferred", last_wins: true, default: "1000000", value_name: "N", help: "Limit inferred statements per rule run (0: no service cap)")
+        max_inferred: u64,
         @cli.Command(long: "max-bytes", last_wins: true, default: "262144", value_name: "BYTES", help: "Refuse to send an answer longer than this (0: no limit)")
         max_bytes: u64,
     },
@@ -163,14 +173,14 @@ priv fn syntax(to: Option<str>, output: Option<str>, otherwise: pipeline.Format)
 
 /// Loads what a command line names: a pipeline's graph, then the files.
 priv fn open(input: Input, mut kg: pipeline.Kg) -> Option<persist.Synced> needs { std.sys.Fs } fails { pipeline.Failure } {
-    open_into(input, "", false, mut kg)?
+    open_into(input, "", false, 0, mut kg)?
 }
 
 /// Reads the store directory, the pipeline and the files a command line names, in that
 /// order, into an empty graph. The files' default graph goes to `graph`. Gives back the
 /// store directory, when there is one, for saving to later. Only with `create` is a store
 /// directory made when there is none.
-priv fn open_into(input: Input, graph: str, create: bool, mut kg: pipeline.Kg) -> Option<persist.Synced> needs { std.sys.Fs } fails { pipeline.Failure } {
+priv fn open_into(input: Input, graph: str, create: bool, max_inferred: u64, mut kg: pipeline.Kg) -> Option<persist.Synced> needs { std.sys.Fs } fails { pipeline.Failure } {
     let disk: Option<persist.Synced> = match input.store {
         .Some(dir) => .Some(try { persist.open(dir, create, mut kg.st, mut kg.prefixes)? } catch {
             persist.Failure { msg, .. } => fail pipeline.Failure { msg },
@@ -179,6 +189,7 @@ priv fn open_into(input: Input, graph: str, create: bool, mut kg: pipeline.Kg) -
     }
     if input.pipeline is .Some(path) {
         let (config, dir) = pipeline.read_config(path)?
+        config.max_inferred = inference_cap(config.max_inferred, max_inferred)
         let _ = pipeline.build(config, dir, mut kg)?
     }
     for path in input.files {
@@ -241,7 +252,11 @@ priv fn part_named(name: str) -> pipeline.Part fails { pipeline.Failure } {
 
 /// The server a `serve` command line describes: the graph loaded, reasoned over if asked
 /// or if the pipeline says so, and the settings.
-priv fn server_of(input: Input, allow_update: bool, reason: bool, max_rows: u64) -> endpoint.Server needs { std.sys.Fs } fails { pipeline.Failure } {
+priv fn inference_cap(configured: u64, cap: u64) -> u64 {
+    if configured == 0 { cap } else if cap == 0 { configured } else { std.num.min(configured, cap) }
+}
+
+priv fn server_of(input: Input, allow_update: bool, reason: bool, max_rows: u64, max_work: u64, max_bytes: u64, max_inferred: u64) -> endpoint.Server needs { std.sys.Fs } fails { pipeline.Failure } {
     let kg = pipeline.Kg.new()
     let how = pipeline.Reasoning {}
     if input.pipeline is .Some(path) {
@@ -249,11 +264,12 @@ priv fn server_of(input: Input, allow_update: bool, reason: bool, max_rows: u64)
         let (config, dir) = pipeline.read_config(path)?
         if config.reason { how = pipeline.reasoning_of(config, dir)? }
     }
-    let disk = open(input, mut kg)?
+    how.max_inferred = inference_cap(how.max_inferred, max_inferred)
+    let disk = open_into(input, "", false, max_inferred, mut kg)?
     if (reason || has_inferences(kg)) && kg.report is .None { kg.reason(how)? }
     let reasons = kg.report is .Some(_)
     // A read-only server never writes to its store directory, so it does not hold on to it.
-    endpoint.Server { kg, settings: endpoint.Settings { allow_update, max_rows, reason: reasons, reasoning: how }, disk: if allow_update { disk } else { .None } }
+    endpoint.Server { kg, settings: endpoint.Settings { allow_update, max_rows, max_work, max_bytes, reason: reasons, reasoning: how }, disk: if allow_update { disk } else { .None } }
 }
 
 /// Runs one command, or prepares the server for `serve`. `now` is what `NOW()` answers in a
@@ -261,12 +277,12 @@ priv fn server_of(input: Input, allow_update: bool, reason: bool, max_rows: u64)
 priv fn run_command(c: Cli, now: str) -> Next needs { std.sys.Fs, std.sys.Stdio } fails { pipeline.Failure } {
     let kg = pipeline.Kg.new()
     match c.cmd {
-        .Serve { input, port, allow_update, reason, max_rows, max_body } => return .Serve { server: server_of(input, allow_update, reason, max_rows)?, port, max_body },
-        .Mcp { input, reason, max_rows, max_bytes } => {
-            let _ = open(input, mut kg)?
+        .Serve { input, port, allow_update, reason, max_rows, max_body, max_bytes, max_work, max_inferred } => return .Serve { server: server_of(input, allow_update, reason, max_rows, max_work, max_bytes, max_inferred)?, port, max_body },
+        .Mcp { input, reason, max_rows, max_bytes, max_work, max_inferred } => {
+            let _ = open_into(input, "", false, max_inferred, mut kg)?
             // Reasons are kept, so that an inference can be explained.
-            if (reason || has_inferences(kg)) && kg.report is .None { kg.reason(pipeline.Reasoning { explain: true })? }
-            return .Tools { kg, limits: kgmcp.Limits { max_rows, max_bytes, now: now.clone() } }
+            if (reason || has_inferences(kg)) && kg.report is .None { kg.reason(pipeline.Reasoning { explain: true, max_inferred })? }
+            return .Tools { kg, limits: kgmcp.Limits { max_rows, max_bytes, max_work, now: now.clone() } }
         }
         .Parse { input } => return .Exit(parse_files(input)?),
         .Load { input, graph, reason } => {
@@ -274,7 +290,7 @@ priv fn run_command(c: Cli, now: str) -> Next needs { std.sys.Fs, std.sys.Stdio 
             if graph is .Some(name) {
                 if !iri.is_writable(name) { fail pipeline.Failure { msg: "--graph `$name` is not an absolute IRI" } }
             }
-            let disk = open_into(input, graph ?? "", true, mut kg)?
+            let disk = open_into(input, graph ?? "", true, 0, mut kg)?
             if (reason || has_inferences(kg)) && kg.report is .None { kg.reason(pipeline.Reasoning {})? }
             if disk is .Some(d) { save(mut d, kg)? }
         }

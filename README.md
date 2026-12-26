@@ -151,7 +151,7 @@ Not run: the SPARQL 1.1 `service`, `protocol`, `service-description`, `http-rdf-
 - **Nothing is fetched over the network.** `LOAD` reads local files, and `SERVICE` is parsed
   but not evaluated.
 - **The HTTP endpoint is for this machine.** It binds to `127.0.0.1`, has no authentication
-  and no TLS, answers one request at a time, and bounds a query by rows, not by time.
+  and no TLS, answers one request at a time, and limits rows, logical work and response bytes.
 - **Whole numbers and decimals hold about 28 digits.** Past that an expression is an error,
   never a wrong answer.
 
