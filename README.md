@@ -1,0 +1,31 @@
+# blood-ontology
+
+An RDF, SPARQL and OWL RL pipeline and knowledge graph engine, written from first principles in
+[Blood](https://github.com/anomalyco/blood).
+
+> Blood is early pre-alpha, and so is this. The toolchain is pinned to `0.0.23`.
+
+## Status
+
+| Milestone | State |
+|---|---|
+| M0 Workspace, toolchain pin, W3C suites | done |
+| M1 RDF model, N-Triples, N-Quads | in progress |
+| M2 Turtle, TriG | planned |
+| M3 Triple store | planned |
+| M4 SPARQL 1.1 Query | planned |
+| M5 SPARQL 1.1 Update | planned |
+| M6 OWL 2 RL reasoner | planned |
+| M7 Pipeline, `bonto` CLI, demo ontology | planned |
+| M8 SPARQL HTTP endpoint | planned |
+| M9 MCP server | planned |
+| M10 Persistent store on `kv` | planned |
+
+## Build and test
+
+See [CLAUDE.md](CLAUDE.md) for the toolchain install, then:
+
+```sh
+blood test
+blood check && blood lint
+```

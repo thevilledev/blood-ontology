@@ -1,0 +1,7 @@
+/// `iri`: RFC 3987 IRI parsing and RFC 3986 section 5.2 reference resolution.
+/// Pure Blood: no capabilities and no FFI.
+Package {
+    name: "iri"
+    src: "."
+    caps: []
+}

@@ -1,0 +1,4 @@
+namespace rdf
+
+/// Probe that a sibling package resolves.
+pub fn probe(s: str) -> bool { iri.is_absolute(s) }

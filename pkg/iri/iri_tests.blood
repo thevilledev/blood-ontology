@@ -1,0 +1,9 @@
+namespace iri
+
+test "an IRI with a scheme is absolute" {
+    assert is_absolute("http://example.org/a")
+    assert is_absolute("urn:x:y")
+    assert !is_absolute("a/b")
+    assert !is_absolute("//example.org/a")
+    assert !is_absolute("1a:b")
+}

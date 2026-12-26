@@ -1,0 +1,6 @@
+/// The semantic-web stack, one package per layer. `pkg/**` matches nested packages such as
+/// `pkg/rdf/io`; `apps/*` holds the binaries.
+Workspace {
+    members: ["pkg/**"]
+    toolchain: "0.0.23"
+}

@@ -1,0 +1,8 @@
+/// `rdf`: the RDF 1.1 data model. Terms, literals, quads, a term dictionary, graphs and datasets.
+/// Pure Blood: no capabilities and no FFI.
+Package {
+    name: "rdf"
+    src: "."
+    caps: []
+    deps: [Dep { name: "iri" }]
+}

@@ -1,0 +1,45 @@
+# blood-ontology
+
+An RDF / SPARQL / OWL RL stack written from first principles in [Blood](https://github.com/anomalyco/blood)
+(pre-alpha; pinned to `0.0.23` in `workspace.blood`).
+
+## Toolchain
+
+```sh
+curl -fsSLO https://raw.githubusercontent.com/anomalyco/blood/v0.0.23/tools/install/install.sh
+sh install.sh --version 0.0.23
+export PATH="$HOME/.blood/bin:$PATH"
+git submodule update --init --depth 1   # W3C test suites in third_party/rdf-tests
+```
+
+The installer drops the Blood agent skill at `~/.blood/toolchains/v0.0.23/share/skill/`
+(`SKILL.md`, `references/{language,errors,traps}.md`). Read it before writing Blood.
+`blood guide <topic>` and `blood map --sig 'std.text.*'` answer API questions offline.
+
+## Workflow
+
+```sh
+blood test -k 'name' pkg/rdf/term_tests.blood   # inner loop
+blood test                                      # everything
+blood check && blood lint                       # finish gate, once at the end
+```
+
+Run commands from the repository root: conformance tests read fixtures by relative path.
+
+## Layout
+
+| Path | Package | Holds |
+|---|---|---|
+| `pkg/iri` | `iri` | RFC 3987 parsing, RFC 3986 reference resolution |
+| `pkg/rdf` | `rdf` | terms, literals, quads, dictionary, graphs, datasets, isomorphism |
+| `pkg/rdf/io` | `rdf.io` | N-Triples, N-Quads, Turtle, TriG |
+| `third_party/rdf-tests` | (submodule) | W3C conformance suites, pinned |
+
+## Rules
+
+- Everything semantic-web is implemented here against the W3C specs. Blood's own packages are
+  used only for plumbing (regex, decimal, HTTP, TOML, MCP framing).
+- Every package sets `caps`. Library packages take `caps: []`; only tests and apps touch the host.
+- Parsers handle untrusted input: return a typed failure with line and column, never trap.
+- Write `pub` or `priv` on every item. Tests go in a sibling `*_tests.blood`.
+- Conformance numbers in `README.md` come from the test runner, not from hand edits.

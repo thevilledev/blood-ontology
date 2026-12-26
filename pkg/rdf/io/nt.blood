@@ -1,0 +1,4 @@
+namespace rdf.io
+
+/// Probe that a nested package resolves its parent.
+pub fn probe(s: str) -> bool { rdf.probe(s) }

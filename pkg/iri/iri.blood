@@ -1,0 +1,22 @@
+/// IRIs as RDF uses them: parsed into components without normalising.
+namespace iri
+
+/// True when `s` starts with a scheme followed by `:`.
+pub fn is_absolute(s: str) -> bool {
+    scheme_len(s) > 0
+}
+
+/// The length of the scheme at the start of `s`, without the `:`; 0 when there is none.
+priv fn scheme_len(s: str) -> u64 {
+    if s.len() == 0 || !is_alpha(s.byte(0)) { return 0 }
+    for i in 1..s.len() {
+        let c = s.byte(i)
+        if c == ':' { return i }
+        if !(is_alpha(c) || is_digit(c) || c == '+' || c == '-' || c == '.') { return 0 }
+    }
+    0
+}
+
+priv fn is_alpha(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
