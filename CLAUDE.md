@@ -55,3 +55,5 @@ Run commands from the repository root: conformance tests read fixtures by relati
   is checked with `iri.is_writable` before it becomes a term; `iri.is_absolute` only looks for a scheme.
 - Write `pub` or `priv` on every item. Tests go in a sibling `*_tests.blood`.
 - Conformance numbers in `README.md` come from the test runner, not from hand edits.
+- Commit subjects follow Conventional Commits (`feat(sparql): ...`, `fix`, `ci`, `docs`, `chore`),
+  scoped by package. No session links in commits or pull requests.
