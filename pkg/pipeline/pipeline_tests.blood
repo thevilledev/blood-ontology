@@ -453,3 +453,19 @@ test "a name is read as an IRI: in brackets, bare, or with a prefix the graph de
         assert found == "refused"
     }
 }
+
+// The example in docs/architecture.md, kept here so the document cannot drift from the code.
+test "the library example in the documentation runs as written" {
+    let kg = Kg.new()
+    let data = "@prefix : <http://example.org/> .\n@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n:Dog rdfs:subClassOf :Animal .\n:rex a :Dog .\n"
+    let added = kg.load_text(data, .Turtle, "http://example.org/", "", "pets.ttl")?
+    assert added == 2
+
+    kg.reason(Reasoning { explain: true })?
+
+    let answer = kg.query("SELECT ?x WHERE { ?x a <http://example.org/Animal> }", "question", "", sparql.Options { union_default: true })?
+    assert render(answer, .Tsv, kg.prefixes)? == "?x\n<http://example.org/rex>\n"
+
+    let triple = kg.find_triple(":rex a :Animal", "")?
+    assert kg.explain(triple)? == ":rex a :Animal   [cax-sco]\n  :Dog rdfs:subClassOf :Animal   [stated]\n  :rex a :Dog   [stated]\n"
+}
