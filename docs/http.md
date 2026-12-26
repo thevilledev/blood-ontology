@@ -1,0 +1,81 @@
+# The HTTP endpoint
+
+```sh
+bonto serve -p demo/pipeline.toml          # read-only, http://127.0.0.1:3030/sparql
+bonto serve data.ttl --allow-update --reason --port 8080
+```
+
+`bonto serve` listens on `127.0.0.1` only and holds the graph in memory. Nothing is written
+back to the files it was loaded from; use a [store directory](store.md) to keep changes.
+
+## Routes
+
+| Request | Does |
+|---|---|
+| `GET /sparql?query=...` | answers a query ([SPARQL 1.1 Protocol](https://www.w3.org/TR/sparql11-protocol/)) |
+| `POST /sparql` with a form, or an `application/sparql-query` body | the same |
+| `GET /sparql` without a query | describes the service in Turtle |
+| `POST /update` with a form, or an `application/sparql-update` body | applies an update |
+| `GET /data?default`, `GET /data?graph=IRI` | reads one graph ([Graph Store Protocol](https://www.w3.org/TR/sparql11-http-rdf-update/)) |
+| `PUT /data?...` | replaces one graph with the body |
+| `POST /data?...` | adds the body to one graph |
+| `DELETE /data?...` | deletes one graph |
+
+## Examples
+
+```sh
+# A query, answered as CSV
+curl -G http://127.0.0.1:3030/sparql -H 'Accept: text/csv' \
+     --data-urlencode 'query=SELECT (COUNT(*) AS ?n) WHERE { ?s ?p ?o }'
+
+# An update (the server needs --allow-update)
+curl http://127.0.0.1:3030/update -H 'Content-Type: application/sparql-update' \
+     --data-binary 'INSERT DATA { <http://example.org/a> a <http://example.org/B> }'
+
+# Replace one named graph with a Turtle file
+curl -X PUT 'http://127.0.0.1:3030/data?graph=http://example.org/g' \
+     -H 'Content-Type: text/turtle' --data-binary @more.ttl
+```
+
+## Content types
+
+| Answer | `Accept` | Default |
+|---|---|---|
+| a table or a truth value | `application/sparql-results+json`, `application/sparql-results+xml`, `text/csv`, `text/tab-separated-values` | JSON |
+| a graph | `text/turtle`, `application/n-triples` | Turtle |
+
+The `Accept` header chooses, with `q` values honoured. A graph is sent to the server as
+`text/turtle`, `application/n-triples` or `application/rdf+xml`.
+
+## Status codes
+
+| Status | Means |
+|---|---|
+| 200 | answered |
+| 201, 204 | a graph was made; a change was applied |
+| 400 | a malformed request or query, with `line:column: reason` as the body |
+| 403 | the server is read-only |
+| 404 | no such graph, or no such path |
+| 405, 406, 415 | a wrong method, `Accept` or `Content-Type` |
+| 413 | the body is larger than `--max-body` |
+| 500 | a well-formed request that was refused, such as a query over the row limit, or a change that could not be saved |
+
+## Behaviour worth knowing
+
+- **The dataset.** `default-graph-uri` and `named-graph-uri` parameters replace the query's
+  own `FROM`. Without either, a query sees every graph.
+- **Updates.** A request applies whole or not at all. `LOAD` fetches nothing. The protocol's
+  `using-graph-uri` parameters are refused: write `USING` in the update.
+- **Reasoning.** With `--reason`, over a pipeline that reasons, or over a store that holds
+  inferred triples, the rules run again after every change, the pipeline's own rule files
+  included. The graph of inferred triples cannot be written by hand.
+- **Limits.** `--max-rows N` refuses a query once its work passes N rows, counting
+  intermediate rows, not only the answer. There is no time limit.
+- **One request at a time.** There is no authentication and no TLS, which is why the server
+  binds to this machine only. Put a reverse proxy in front of it before exposing it.
+
+## In Blood code
+
+The protocol is a plain function, `endpoint.answer(mut server, ask) -> Reply`, with no HTTP
+machinery in it; the tests call it directly. `endpoint.Sparql` is the `http.App` layer around
+it. See [`pkg/endpoint`](../pkg/endpoint).

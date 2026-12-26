@@ -1,0 +1,58 @@
+# The store directory
+
+A store directory keeps a graph on disk between commands.
+
+```sh
+bonto load --store kg demo/ontology.ttl demo/data.ttl --reason   # make the store, infer, keep both
+bonto query --store kg -e 'SELECT (COUNT(*) AS ?n) WHERE { ?s ?p ?o }'
+bonto update --store kg -e 'INSERT DATA { <http://example.org/a> a <http://example.org/B> }'
+bonto serve --store kg --allow-update                            # every change is saved before the reply
+```
+
+It is a durable copy of the graph, not a query engine. A command reads the whole store into
+memory, works there, and writes back what changed. The graph has to fit in memory.
+
+## Who writes
+
+| Command | Writes to the store |
+|---|---|
+| `load` | yes; the only command that makes a store, and only in a missing or empty directory |
+| `update` | yes |
+| `serve --allow-update` | yes, after each change and before the reply |
+| everything else, and `serve` without `--allow-update` | no |
+
+Files named next to `--store` on a command that only reads are read on top of the stored
+graph and not kept.
+
+## What you can rely on
+
+- **A save is atomic.** It is one batch, synced to disk. After a crash or a power cut the
+  store holds the graph from before the change or from after it, never part of one. The
+  tests fail a simulated disk at every write of a save to check this.
+- **Inferences stay current.** A store that holds inferred triples has the rules run again by
+  every command that changes it, without `--reason`. The reasons behind them are not stored;
+  `explain` works them out again.
+- **A store is never overwritten blindly.** A process that finds the store changed under it
+  refuses to save and says so. Start it again to pick up the changes.
+- **Nothing else is turned into a store.** A directory that holds other files is refused.
+
+## What to avoid
+
+Two processes writing to one store. The second one to save is refused, and a server in that
+position answers `500` to each change until it is restarted. Reading while another process
+writes is fine.
+
+## What is inside
+
+One `kv` database (Blood's log-structured key-value engine): the statements, a dictionary of
+their terms, the prefixes, and a format marker with a generation number. The files are
+`kv`'s own (`CURRENT`, `MANIFEST-*`, `wal-*.log`, `LOCK`); do not edit them.
+
+A term stays in the dictionary after its last statement is removed. To compact a store,
+write it out and load it into a new one (TriG keeps the graphs and the prefixes):
+
+```sh
+bonto convert --store kg --to trig -o kg.trig && bonto load --store kg2 kg.trig
+```
+
+The layout is described at the top of [`pkg/persist/persist.blood`](../pkg/persist/persist.blood).

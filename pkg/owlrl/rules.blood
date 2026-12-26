@@ -59,7 +59,7 @@ priv const XSD: str = "http://www.w3.org/2001/XMLSchema#"
 
 /// The OWL 2 RL/RDF rules that are plain patterns, one per line, named as in the tables of
 /// the OWL 2 Profiles recommendation, section 4.3. The rules over lists are built in
-/// `lists.blood`; the ones not here at all are listed in the README.
+/// `lists.blood`; the ones not here at all are listed in `docs/reasoner.md`.
 priv const RULES: [str; 57] = [
     // Table 4: equality. eq-ref is left out: `x owl:sameAs x` is not written down for every
     // term, only for one that is the same as another.

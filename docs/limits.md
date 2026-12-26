@@ -1,0 +1,52 @@
+# Known limits
+
+What is not supported, and where behaviour differs from the specifications. For the
+reasoner's departures from the OWL 2 RL rule tables, see
+[reasoner.md](reasoner.md#where-it-departs-from-the-rule-tables).
+
+## Scale
+
+- **The graph is held in memory.** Every command reads its whole graph first.
+- **The store directory is persistence, not scale.** Each save compares the whole graph with
+  what was last written. A term stays on disk after its last statement is removed
+  ([compacting a store](store.md#what-is-inside)).
+
+## SPARQL
+
+- **`SERVICE` is parsed but not evaluated.** `SERVICE SILENT` contributes nothing and plain
+  `SERVICE` is an error.
+- **`LOAD` fetches nothing.** The engine opens no files and no connections itself; it reads
+  only documents its caller hands it. `bonto` and pipelines hand it local files named by
+  `file:` IRI. The HTTP endpoint and the MCP server hand it none.
+- **`xsd:integer` and `xsd:decimal` values are 96-bit decimals**, about 28 digits. Arithmetic
+  past that is an expression error, not a wrong answer.
+- **`REGEX` and `REPLACE` use the syntax of Blood's `regex` package**, which is close to but
+  not the same as XPath's. The flags `i`, `s`, `m`, `x` and `q` are supported.
+- **Nesting is capped at 256.** A query may nest 256 levels deep, counting chained
+  operators, and its plan may be 256 operators deep. Longer ones are refused with an error
+  rather than risk the stack.
+- **A graph exists exactly while it holds a triple.** `CREATE` of a new graph does nothing,
+  and `DROP`, `CLEAR`, `COPY`, `MOVE` and `ADD` of a graph with no triples succeed without
+  `SILENT`.
+- **`DESCRIBE` gives the concise bounded description** of each resource: its own statements,
+  following blank nodes.
+- **`NOW()` and `RAND()` come from the caller.** A pipeline fixes the time so that a run can
+  be repeated; `bonto query` reads the clock.
+
+## RDF syntaxes
+
+- **RDF/XML is read, not written.**
+- **The Turtle writer does not fold** collections into `( )` or blank nodes into `[ ]`.
+- **RDF 1.1 only.** No RDF 1.2 triple terms, no JSON-LD.
+
+## The HTTP endpoint
+
+- **One request at a time, and no time limit on a query.** The row limit is what bounds the
+  work.
+- **No authentication and no TLS**, which is why it binds to this machine only.
+- **`using-graph-uri` and `using-named-graph-uri` are refused**: write `USING` in the update.
+
+## Not built
+
+SHACL, JSON-LD, federation, incremental retraction of inferences (a change runs the rules
+again from the stated triples), and query access for more than one process at a time.
