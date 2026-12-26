@@ -18,6 +18,8 @@ Check [memory requirements](capacity.md) and rehearse [rollback](store.md#offlin
 before switching stores. The store format is bonto-store-1. Keep the previous binary
 and matching offline backup until the new installation passes your workload checks.
 
+For a managed local service see the [systemd installation and rollback guide](service.md).
+
 ## Building
 
 Use a clean checkout with the pinned W3C submodule and Blood 0.0.23. The compiler
