@@ -150,12 +150,14 @@ test "a server that reasons keeps what is inferred in step with each change" {
     assert send(mut s, "PUT", "/data", inferred, "text/turtle", "").status == 403
     assert get(mut s, "/data", inferred, "").status == 200
 
-    // When the rules cannot finish, the change stands and nothing is left inferred.
+    // When the rules cannot finish, the prior closure survives.
     s.settings.reasoning.max_inferred = 3
     let stuck = send(mut s, "POST", "/update", "", "application/sparql-update", "INSERT DATA { <http://e/x> a <http://e/Dog> }")
-    assert stuck.status == 500 && stuck.body.starts_with("the change was made, but the rules did not finish")
-    assert get(mut s, "/sparql", q, "text/tab-separated-values").body == "?x\n"
-    assert get(mut s, "/sparql", "query=${enc("ASK { <http://e/x> a <http://e/Dog> }")}", "").body.contains("true")
+    assert stuck.status == 500 && stuck.body.starts_with("the change was rejected")
+    assert get(mut s, "/sparql", q, "text/tab-separated-values").body == "?x\n<http://e/fido>\n<http://e/rex>\n"
+    assert get(mut s, "/sparql", "query=${enc("ASK { <http://e/x> a <http://e/Dog> }")}", "").body.contains("false")
+    assert send(mut s, "PUT", "/data", "default", "text/turtle", "<http://e/x> a <http://e/Dog> .").status == 500
+    assert get(mut s, "/sparql", q, "text/tab-separated-values").body == "?x\n<http://e/fido>\n<http://e/rex>\n"
 }
 
 test "whole graphs are read, replaced, added to and deleted" {
@@ -379,12 +381,50 @@ test "a server does not save over a store another process changed" {
         let other = stored("/s/kg", false)?
         assert settled(mut other, "POST", "/update", "", "application/sparql-update", "INSERT DATA { <http://e/a> <http://e/p> 2 }").status == 204
         let refused = settled(mut s, "POST", "/update", "", "application/sparql-update", "INSERT DATA { <http://e/a> <http://e/p> 3 }")
-        assert refused == Reply { status: 500, body: "the change was made but could not be saved: /s/kg: the store was changed by another process since it was opened; nothing was saved\n" }
-        // The change is still owed to the disk, and the store holds what the other process wrote.
-        assert s.dirty && on_disk("/s/kg", "<http://e/a> <http://e/p> ?o")? == "n\r\n2\r\n"
+        assert refused.status == 409
+        assert settled(mut s, "GET", "/sparql", "query=ASK%7B%7D", "", "").status == 503
+        assert settled(mut s, "PUT", "/data", "default", "text/turtle", "").status == 503
+        assert !s.dirty && on_disk("/s/kg", "<http://e/a> <http://e/p> ?o")? == "n\r\n2\r\n"
         // A server without a store directory has nothing to write.
         let plain = server(true, false)?
         assert settled(mut plain, "POST", "/update", "", "application/sparql-update", "INSERT DATA { <http://e/a> <http://e/p> 1 }").status == 204
         assert !plain.dirty
+    }
+}
+
+priv fn interrupted_save(cut: u64, graph: bool) -> bool needs { std.sim.Disk } fails { pipeline.Failure, persist.Failure } {
+    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: cut, space: 0 })
+    provide { std.sys.SimFs } {
+        let s = try { stored("/s/kg", false)? } catch {
+            persist.Failure { .. } => return false,
+            _ => ?,
+        }
+        let reply = if graph {
+            settled(mut s, "PUT", "/data", "default", "text/turtle", "<http://e/a> <http://e/p> 1, 2 .")
+        } else {
+            settled(mut s, "POST", "/update", "", "application/sparql-update", "INSERT DATA { <http://e/a> <http://e/p> 1, 2 }")
+        }
+        if reply.status != 503 {
+            assert reply.status == 204 || reply.status == 201
+            return false
+        }
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+        assert s.kg.st.is_empty() && !s.dirty
+        assert settled(mut s, "GET", "/sparql", "query=ASK%7B%7D", "", "").status == 503
+        assert settled(mut s, "DELETE", "/data", "default", "", "").status == 503
+        let recovered = stored("/s/kg", false)?
+        assert recovered.kg.st.len() == 0 || recovered.kg.st.len() == 2
+        true
+    }
+}
+
+test "a storage error blocks reads and writes until reopening a complete generation" {
+    for graph in [true, false] {
+        let failures: u64 = 0
+        for cut in 1..50 {
+            let stopped = provide { std.sim.SimDisk } { interrupted_save(cut, graph)? }
+            if stopped { failures += 1 }
+        }
+        assert failures > 0
     }
 }

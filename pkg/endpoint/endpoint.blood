@@ -26,6 +26,8 @@ pub struct Server {
     pub disk: Option<persist.Synced> = .None
     /// A change was made that `settle` has yet to write to the store directory.
     pub dirty: bool = false
+    pub previous: Option<pipeline.Kg> = .None
+    pub unavailable: bool = false
 }
 
 /// One request. Only what the protocols look at.
@@ -278,9 +280,7 @@ priv fn after_change(mut s: Server) -> Option<Reply> {
         .None
     } catch {
         pipeline.Failure { msg } => {
-            // The change stands, but nothing inferred can be trusted: drop it all.
-            s.kg.forget()
-            .Some(refuse(500, "the change was made, but the rules did not finish and nothing is inferred now: $msg"))
+            .Some(refuse(500, "the change was rejected because the rules did not finish: $msg"))
         }
     }
 }
@@ -392,7 +392,27 @@ GET  /data?graph=<IRI>      read a named graph; PUT, POST and DELETE write one
 /// Answers one request. Never fails and never traps: whatever is wrong with a request comes
 /// back as a reply with a 4xx or 5xx status and a line of text saying what.
 pub fn answer(mut s: Server, a: Ask) -> Reply {
+    if s.unavailable { return refuse(503, "restart the server and verify the store before retrying") }
+    if s.disk.is_some() && s.dirty { return refuse(503, "settle the previous change first") }
     if a.path == "/sparql" { return query_request(s, a) }
+    let writes = a.path == "/update" || (a.path == "/data" && a.method != "GET")
+    if !writes || !s.settings.allow_update || (!s.settings.reason && s.disk.is_none()) {
+        return dispatch(mut s, a)
+    }
+
+    // The HTTP lock spans answer and settle. Keep the old graph until both succeed.
+    let before = s.kg.clone()
+    let reply = dispatch(mut s, a)
+    if reply.status >= 400 {
+        s.kg = before
+        s.dirty = false
+    } else if s.disk.is_some() && s.dirty {
+        s.previous = .Some(before)
+    }
+    reply
+}
+
+priv fn dispatch(mut s: Server, a: Ask) -> Reply {
     if a.path == "/update" { return update_request(mut s, a) }
     if a.path == "/data" { return graph_request(mut s, a) }
     if a.path == "/" || a.path == "" {
@@ -402,9 +422,8 @@ pub fn answer(mut s: Server, a: Ask) -> Reply {
     refuse(404, "there is nothing at ${a.path}: try /sparql, /update or /data")
 }
 
-/// Writes a change `answer` made to the server's store directory, if it has one. When that
-/// fails the reply says so in place of what `answer` gave: the change stands in memory, is
-/// not on disk, and is written with the next change that saves.
+/// Finish the pending request before releasing the server lock. A failed close may
+/// follow a successful write, so only reopening the store can establish its state.
 pub fn settle(mut s: Server, move reply: Reply) -> Reply needs { std.sys.Fs } {
     if !s.dirty { return reply }
     let held: Option<persist.Synced> = std.mem.replace<Option<persist.Synced>>(mut s.disk, .None)
@@ -412,13 +431,17 @@ pub fn settle(mut s: Server, move reply: Reply) -> Reply needs { std.sys.Fs } {
         s.dirty = false
         return reply
     }
+    let previous = std.mem.replace<Option<pipeline.Kg>>(mut s.previous, .None)
+    s.dirty = false
     let saved = try disk.save(s.kg.st, s.kg.prefixes)
     s.disk = .Some(disk)
     match saved {
-        .Ok(_) => {
-            s.dirty = false
-            reply
-        }
-        .Err(e) => refuse(500, "the change was made but could not be saved: ${e.msg}"),
+        .Ok(_) => reply,
+        .Err(e) => {
+            if previous is .Some(before) { s.kg = before }
+            s.unavailable = true
+            if e.conflict { return refuse(409, "restart to reload the store: ${e.msg}") }
+            refuse(503, "save outcome unknown; restart and verify the store before retrying: ${e.msg}")
+        },
     }
 }

@@ -38,9 +38,12 @@ graph and not kept.
 
 ## What to avoid
 
-Two processes writing to one store. The second one to save is refused, and a server in that
-position answers `500` to each change until it is restarted. Reading while another process
-writes is fine.
+Use one writer. A generation conflict rejects the change with HTTP 409. Other save
+errors return 503 because the batch may have committed before a close failed. In either
+case the server refuses subsequent requests with 503. Stop it, resolve any storage
+problem, reopen the store with `bonto query --store DIR` and check the affected statements
+before deciding whether to repeat the operation. Restart to serve the recovered state.
+A separate reader sees the snapshot it loaded at startup.
 
 ## What is inside
 
