@@ -30,6 +30,7 @@ pub struct Server {
     /// A change was made that `settle` has yet to write to the store directory.
     pub dirty: bool = false
     pub previous: Option<pipeline.Kg> = .None
+    pub staged_quads: u64 = 0
     pub unavailable: bool = false
 }
 
@@ -395,6 +396,7 @@ GET  /data?graph=<IRI>      read a named graph; PUT, POST and DELETE write one
 /// Answers one request. Never fails and never traps: whatever is wrong with a request comes
 /// back as a reply with a 4xx or 5xx status and a line of text saying what.
 pub fn answer(mut s: Server, a: Ask) -> Reply {
+    s.staged_quads = 0
     if s.unavailable { return refuse(503, "restart the server and verify the store before retrying") }
     if s.disk.is_some() && s.dirty { return refuse(503, "settle the previous change first") }
     if a.path == "/sparql" { return bounded(s, query_request(s, a)) }
@@ -408,6 +410,7 @@ pub fn answer(mut s: Server, a: Ask) -> Reply {
     }
 
     // The HTTP lock spans answer and settle. Keep the old graph until both succeed.
+    s.staged_quads = s.kg.st.len()
     let before = s.kg.clone()
     let reply = dispatch(mut s, a)
     if reply.status >= 400 {

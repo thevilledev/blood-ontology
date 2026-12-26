@@ -30,6 +30,9 @@ pub struct Synced {
     /// Counts the saves the directory has seen. A save is refused when the directory has
     /// moved on, which means another process wrote to it.
     priv generation: u64
+    /// Quad records sorted and inspected in the most recent save attempt.
+    pub sorted_quads: u64 = 0
+    pub inspected_quads: u64 = 0
     /// The statements on disk, sorted.
     priv quads: Vec<rdf.Quad>
     /// The number on disk of each term in memory, by its id; 0 for a term not on disk.
@@ -267,6 +270,8 @@ priv fn number_of(s: Synced, st: rdf.store.Store, id: rdf.TermId, mut fresh: std
 /// Writes what changed in `st` and `prefixes` since the last save or open, all of it or
 /// none. Nothing is written when nothing changed.
 pub fn Synced.save(mut s: Synced, st: rdf.store.Store, prefixes: rdf.io.Prefixes) -> Saved needs { std.sys.Fs } fails { Failure } {
+    s.sorted_quads = st.len()
+    s.inspected_quads = 0
     let now = sorted(st)
     let batch = kv.WriteBatch.new()
     let fresh: std.Map<u32, u32> = std.Map.new()
@@ -277,6 +282,7 @@ pub fn Synced.save(mut s: Synced, st: rdf.store.Store, prefixes: rdf.io.Prefixes
     let i: u64 = 0
     let j: u64 = 0
     while i < s.quads.len() || j < now.len() {
+        s.inspected_quads += 1
         let order: std.Ordering = if i >= s.quads.len() { .Greater } else if j >= now.len() { .Less } else { quad_order(s.quads[i], now[j]) }
         match order {
             .Equal => {

@@ -68,6 +68,13 @@ def measure(binary, folder, count, runs):
         result["update"] = timings(updates)
         status = Path(f"/proc/{proc.pid}/status").read_text()
         result["server_peak_kib"] = int(status.split("VmHWM:")[1].split()[0])
+    saves = [dict(field.split("=") for field in line.split()[1:])
+             for line in (folder / "log").read_text().splitlines() if line.startswith("bonto.save ")]
+    assert len(saves) == 2 * runs
+    for field in ("staged_quads", "sorted_quads", "inspected_quads"):
+        result[field] = max(int(save[field]) for save in saves)
+        assert result[field] == count + 1, (field, result)
+    result["save"] = timings([int(save["save_ms"]) for save in saves])
     result["final_bytes"] = size(store)
     restored = folder / "restored"
     start = time.monotonic()
