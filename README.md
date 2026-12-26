@@ -12,7 +12,7 @@ An RDF, SPARQL and OWL RL pipeline and knowledge graph engine, written from firs
 | M0 Workspace, toolchain pin, W3C suites | done |
 | M1 RDF model, N-Triples, N-Quads, isomorphism | done |
 | M2 Turtle, TriG | done |
-| M3 Triple store | planned |
+| M3 Indexed quad store | done |
 | M4 SPARQL 1.1 Query | planned |
 | M5 SPARQL 1.1 Update | planned |
 | M6 OWL 2 RL reasoner | planned |

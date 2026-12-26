@@ -1,0 +1,370 @@
+/// The quad store. Every quad is held in four sorted indexes, so any pattern with a bound
+/// position is a range scan over one of them rather than a pass over everything.
+namespace rdf.store
+
+/// Which quads to visit. A `.Some` position must equal that term; `.None` matches any term.
+/// For `g`, `.Some(rdf.DEFAULT_GRAPH)` is the default graph and `.None` is every graph, the
+/// default graph included.
+@derive(Copy, Eq, Show)
+pub struct Pattern {
+    pub s: Option<rdf.TermId> = .None
+    pub p: Option<rdf.TermId> = .None
+    pub o: Option<rdf.TermId> = .None
+    pub g: Option<rdf.TermId> = .None
+}
+
+/// An in-memory quad store and the dictionary its ids come from.
+pub struct Store {
+    pub dict: rdf.Dictionary
+    priv spog: std.BTreeSet<Key>
+    priv posg: std.BTreeSet<Key>
+    priv ospg: std.BTreeSet<Key>
+    priv gspo: std.BTreeSet<Key>
+    /// How many quads use each predicate, and how many each named graph holds. An entry is
+    /// removed when its count reaches zero, so a named graph exists exactly while it has quads.
+    priv by_predicate: Map<u32, u64>
+    priv by_graph: Map<u32, u64>
+}
+
+/// A quad with its four ids in the order of one index.
+@derive(Copy, Eq, Ord, Show)
+priv struct Key {
+    a: u32
+    b: u32
+    c: u32
+    d: u32
+}
+
+@derive(Copy, Eq)
+priv enum Order {
+    Spog
+    Posg
+    Ospg
+    Gspo
+}
+
+/// Raised inside an index walk to end it early.
+@derive(Copy)
+priv struct Stop {}
+
+priv const MAX_ID: u32 = 4_294_967_295
+
+/// An empty store with a fresh `rdf.Dictionary.new()`.
+pub fn Store.new() -> Store {
+    Store.with_dictionary(rdf.Dictionary.new())
+}
+
+/// An empty store over a dictionary the caller built, for example a seeded one.
+pub fn Store.with_dictionary(move dict: rdf.Dictionary) -> Store {
+    Store {
+        dict,
+        spog: std.BTreeSet.new(),
+        posg: std.BTreeSet.new(),
+        ospg: std.BTreeSet.new(),
+        gspo: std.BTreeSet.new(),
+        by_predicate: Map.new(),
+        by_graph: Map.new(),
+    }
+}
+
+/// How many quads the store holds.
+pub fn Store.len(st: Store) -> u64 { st.spog.len() }
+
+/// True when the store holds no quads.
+pub fn Store.is_empty(st: Store) -> bool { st.spog.len() == 0 }
+
+/// True when the store holds this quad.
+pub fn Store.contains(st: Store, q: rdf.Quad) -> bool { st.spog.contains(key_of(.Spog, q)) }
+
+/// Adds a quad. False when it was already there.
+pub fn Store.insert(mut st: Store, q: rdf.Quad) -> bool {
+    if !st.spog.insert(key_of(.Spog, q)) { return false }
+    let _ = st.posg.insert(key_of(.Posg, q))
+    let _ = st.ospg.insert(key_of(.Ospg, q))
+    let _ = st.gspo.insert(key_of(.Gspo, q))
+    bump(mut st.by_predicate, q.p.raw)
+    if q.g != rdf.DEFAULT_GRAPH { bump(mut st.by_graph, q.g.raw) }
+    true
+}
+
+/// Removes a quad. False when it was not there.
+pub fn Store.remove(mut st: Store, q: rdf.Quad) -> bool {
+    if !st.spog.remove(key_of(.Spog, q)) { return false }
+    let _ = st.posg.remove(key_of(.Posg, q))
+    let _ = st.ospg.remove(key_of(.Ospg, q))
+    let _ = st.gspo.remove(key_of(.Gspo, q))
+    drop_one(mut st.by_predicate, q.p.raw)
+    if q.g != rdf.DEFAULT_GRAPH { drop_one(mut st.by_graph, q.g.raw) }
+    true
+}
+
+/// Calls `visit` on each quad that matches `pattern`, in the order of the index used, until
+/// `visit` returns false. Returns false when it stopped early and true when it saw them all.
+pub fn Store.scan(st: Store, pattern: Pattern, visit: (rdf.Quad) -> bool) -> bool {
+    let plan = plan_of(pattern)
+    try {
+        index(st, plan.order).for_each_range(.Included(plan.low), .Included(plan.high), { k =>
+            let q = quad_of(plan.order, k)
+            if plan.exact || matches(pattern, q) {
+                if !visit(q) { fail Stop {} }
+            }
+        })
+        true
+    } catch {
+        Stop { .. } => false,
+    }
+}
+
+/// The matching quads as a list, in index order.
+pub fn Store.matching(st: Store, pattern: Pattern) -> Vec<rdf.Quad> {
+    let out: Vec<rdf.Quad> = []
+    let _ = st.scan(pattern) { q =>
+        out.push(q)
+        true
+    }
+    out
+}
+
+/// How many quads match `pattern`, counting no further than `cap`. A result below `cap` is
+/// exact; `cap` itself means "at least this many". Join ordering asks this with a small cap.
+pub fn Store.count_up_to(st: Store, pattern: Pattern, cap: u64) -> u64 {
+    if cap == 0 { return 0 }
+    // A predicate alone is the one case answered without walking an index.
+    if pattern.s.is_none() && pattern.o.is_none() && pattern.g.is_none() {
+        if pattern.p is .Some(p) { return std.num.min(st.by_predicate.lookup(p.raw) ?? 0, cap) }
+        return std.num.min(st.len(), cap)
+    }
+    let n: u64 = 0
+    let _ = st.scan(pattern) { _ =>
+        n += 1
+        n < cap
+    }
+    n
+}
+
+/// How many quads use this predicate, in any graph.
+pub fn Store.predicate_count(st: Store, p: rdf.TermId) -> u64 { st.by_predicate.lookup(p.raw) ?? 0 }
+
+/// The named graphs that hold at least one quad, in the order they first got one.
+pub fn Store.graphs(st: Store) -> Vec<rdf.TermId> {
+    let out: Vec<rdf.TermId> = Vec.with_capacity(st.by_graph.len())
+    for raw in st.by_graph.keys_view() { out.push(rdf.TermId { raw }) }
+    out
+}
+
+/// True when this named graph holds at least one quad.
+pub fn Store.has_graph(st: Store, g: rdf.TermId) -> bool { st.by_graph.contains(g.raw) }
+
+/// Removes every quad of one graph and returns how many there were. Pass
+/// `rdf.DEFAULT_GRAPH` for the default graph.
+pub fn Store.clear_graph(mut st: Store, g: rdf.TermId) -> u64 {
+    let doomed = st.matching(Pattern { g: .Some(g) })
+    for q in doomed {
+        let _ = st.remove(q)
+    }
+    doomed.len()
+}
+
+/// Removes every quad. The dictionary keeps its terms: ids stay valid.
+pub fn Store.clear(mut st: Store) {
+    st.spog.clear()
+    st.posg.clear()
+    st.ospg.clear()
+    st.gspo.clear()
+    st.by_predicate = Map.new()
+    st.by_graph = Map.new()
+}
+
+/// Adds every quad of `ds`, re-interning its terms in this store's dictionary, and returns
+/// how many were new. The blank nodes of `ds` stay apart from blank nodes already here.
+pub fn Store.add_dataset(mut st: Store, ds: rdf.Dataset) -> u64 {
+    let scope = rdf.BlankScope.new()
+    // Each term of `ds` is translated once; MAX_ID marks one not yet seen.
+    let image: Vec<u32> = Vec.filled(ds.dict.len(), MAX_ID)
+    let added: u64 = 0
+    for q in ds.quads() {
+        let moved = rdf.Quad {
+            s: adopt(mut st.dict, ds.dict, q.s, mut image, mut scope),
+            p: adopt(mut st.dict, ds.dict, q.p, mut image, mut scope),
+            o: adopt(mut st.dict, ds.dict, q.o, mut image, mut scope),
+            g: adopt(mut st.dict, ds.dict, q.g, mut image, mut scope),
+        }
+        if st.insert(moved) { added += 1 }
+    }
+    added
+}
+
+/// All quads as N-Quads, sorted by graph, subject, predicate and object id, the default graph
+/// first. Loading this text into an empty store gives an isomorphic store.
+pub fn Store.to_nquads(st: Store) -> str {
+    let out: str = ""
+    let _ = st.scan(Pattern { g: .Some(rdf.DEFAULT_GRAPH) }) { q =>
+        push_statement(mut out, st.dict, q)
+        true
+    }
+    for g in st.graphs() {
+        let _ = st.scan(Pattern { g: .Some(g) }) { q =>
+            push_statement(mut out, st.dict, q)
+            true
+        }
+    }
+    out
+}
+
+priv fn push_statement(mut out: str, d: rdf.Dictionary, q: rdf.Quad) {
+    rdf.io.push_term(mut out, d, q.s)
+    out.push(" ")
+    rdf.io.push_term(mut out, d, q.p)
+    out.push(" ")
+    rdf.io.push_term(mut out, d, q.o)
+    if q.g != rdf.DEFAULT_GRAPH {
+        out.push(" ")
+        rdf.io.push_term(mut out, d, q.g)
+    }
+    out.push(" .\n")
+}
+
+/// The id in `into` of term `id` of `from`.
+priv fn adopt(mut into: rdf.Dictionary, from: rdf.Dictionary, id: rdf.TermId, mut image: Vec<u32>, mut scope: rdf.BlankScope) -> rdf.TermId {
+    let i = id.raw.to_u64()
+    if image[i] != MAX_ID { return rdf.TermId { raw: image[i] } }
+    let moved = match from.kind(id) {
+        .DefaultGraph => rdf.DEFAULT_GRAPH,
+        .Iri => into.iri(from.value(id)),
+        .Blank => {
+            let label = from.value(id).to_owned()
+            scope.node(mut into, label)
+        }
+        .Literal => {
+            let lang: view str = from.lang(id)
+            if lang.len() > 0 {
+                into.lang_string(from.value(id), lang)
+            } else {
+                into.typed(from.value(id), from.datatype(id))
+            }
+        }
+    }
+    image[i] = moved.raw
+    moved
+}
+
+priv fn bump(mut counts: Map<u32, u64>, key: u32) {
+    let now = (counts.lookup(key) ?? 0) + 1
+    counts.insert(key, now)
+}
+
+priv fn drop_one(mut counts: Map<u32, u64>, key: u32) {
+    let now = counts.lookup(key) ?? 0
+    if now <= 1 {
+        let _ = counts.shift_remove(key)
+    } else {
+        counts.insert(key, now - 1)
+    }
+}
+
+priv fn key_of(order: Order, q: rdf.Quad) -> Key {
+    match order {
+        .Spog => Key { a: q.s.raw, b: q.p.raw, c: q.o.raw, d: q.g.raw },
+        .Posg => Key { a: q.p.raw, b: q.o.raw, c: q.s.raw, d: q.g.raw },
+        .Ospg => Key { a: q.o.raw, b: q.s.raw, c: q.p.raw, d: q.g.raw },
+        .Gspo => Key { a: q.g.raw, b: q.s.raw, c: q.p.raw, d: q.o.raw },
+    }
+}
+
+priv fn quad_of(order: Order, k: Key) -> rdf.Quad {
+    match order {
+        .Spog => rdf.Quad { s: term(k.a), p: term(k.b), o: term(k.c), g: term(k.d) },
+        .Posg => rdf.Quad { p: term(k.a), o: term(k.b), s: term(k.c), g: term(k.d) },
+        .Ospg => rdf.Quad { o: term(k.a), s: term(k.b), p: term(k.c), g: term(k.d) },
+        .Gspo => rdf.Quad { g: term(k.a), s: term(k.b), p: term(k.c), o: term(k.d) },
+    }
+}
+
+priv fn term(raw: u32) -> rdf.TermId { rdf.TermId { raw } }
+
+priv fn index(st: Store, order: Order) -> view std.BTreeSet<Key> {
+    match order {
+        .Spog => st.spog,
+        .Posg => st.posg,
+        .Ospg => st.ospg,
+        .Gspo => st.gspo,
+    }
+}
+
+priv fn matches(pattern: Pattern, q: rdf.Quad) -> bool {
+    (pattern.s ?? q.s) == q.s && (pattern.p ?? q.p) == q.p && (pattern.o ?? q.o) == q.o && (pattern.g ?? q.g) == q.g
+}
+
+/// The index to walk for a pattern and the key range to walk in it.
+@derive(Copy)
+priv struct Plan {
+    order: Order
+    low: Key
+    high: Key
+    /// True when the range holds matching quads only, so no quad needs a second look.
+    exact: bool
+}
+
+/// Picks the index whose leading positions cover the most bound positions of the pattern.
+priv fn plan_of(pattern: Pattern) -> Plan {
+    let s = pattern.s.is_some()
+    let p = pattern.p.is_some()
+    let o = pattern.o.is_some()
+    let g = pattern.g.is_some()
+    let bound: u64 = count_true(s) + count_true(p) + count_true(o) + count_true(g)
+    let order = Order.Spog
+    let prefix: u64 = 0
+    if s && g {
+        order = .Gspo
+        prefix = if !p { 2 } else { if o { 4 } else { 3 } }
+    } else {
+        if s {
+            if p {
+                prefix = if o { 3 } else { 2 }
+            } else {
+                if o {
+                    order = .Ospg
+                    prefix = 2
+                } else {
+                    prefix = 1
+                }
+            }
+        } else {
+            if p {
+                order = .Posg
+                prefix = if o { 2 } else { 1 }
+            } else {
+                if o {
+                    order = .Ospg
+                    prefix = 1
+                } else {
+                    if g {
+                        order = .Gspo
+                        prefix = 1
+                    }
+                }
+            }
+        }
+    }
+    let wanted = key_of(order, rdf.Quad {
+        s: pattern.s ?? rdf.DEFAULT_GRAPH,
+        p: pattern.p ?? rdf.DEFAULT_GRAPH,
+        o: pattern.o ?? rdf.DEFAULT_GRAPH,
+        g: pattern.g ?? rdf.DEFAULT_GRAPH,
+    })
+    let low = Key {
+        a: if prefix > 0 { wanted.a } else { 0 },
+        b: if prefix > 1 { wanted.b } else { 0 },
+        c: if prefix > 2 { wanted.c } else { 0 },
+        d: if prefix > 3 { wanted.d } else { 0 },
+    }
+    let high = Key {
+        a: if prefix > 0 { wanted.a } else { MAX_ID },
+        b: if prefix > 1 { wanted.b } else { MAX_ID },
+        c: if prefix > 2 { wanted.c } else { MAX_ID },
+        d: if prefix > 3 { wanted.d } else { MAX_ID },
+    }
+    Plan { order, low, high, exact: prefix == bound }
+}
+
+priv fn count_true(b: bool) -> u64 { if b { 1 } else { 0 } }
