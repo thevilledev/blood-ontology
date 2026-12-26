@@ -80,3 +80,16 @@ Run `python3 scripts/recovery.py --previous /path/to/old/bonto --bonto ./bonto` 
 exercise this procedure with disposable data. The check also exports TriG, reloads it
 and verifies a blank node shared across graphs, prefix-based explanations and
 retraction after deleting a premise. Keep external rule files separately.
+
+## In-memory edits
+
+`Store.begin_edit()` starts a private write under the caller's exclusive lock.
+It returns false for nested edits. Use `commit_edit()` to keep the changes or
+`rollback_edit()` to restore the indexes and dictionary. Term IDs created inside
+an aborted edit expire with it. Keep the dictionary attached throughout an edit.
+`snapshot()` copies the last committed state, even during an edit. Readers can
+retain that independent copy after releasing the lock. Each explicit snapshot
+costs memory proportional to the store.
+
+Ordinary durable HTTP changes hold the lock through save and use this undo log.
+Reasoning writes also replace the previous report and retain a full rollback copy.

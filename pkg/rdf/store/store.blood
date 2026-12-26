@@ -16,6 +16,8 @@ pub struct Pattern {
 /// An in-memory quad store and the dictionary its ids come from.
 pub struct Store {
     pub dict: rdf.Dictionary
+    priv mark: Option<rdf.DictionaryMark> = .None
+    priv changes: Map<rdf.Quad, bool>
     priv spog: std.BTreeSet<Key>
     priv posg: std.BTreeSet<Key>
     priv ospg: std.BTreeSet<Key>
@@ -58,6 +60,7 @@ pub fn Store.new() -> Store {
 pub fn Store.with_dictionary(move dict: rdf.Dictionary) -> Store {
     Store {
         dict,
+        changes: Map.new(),
         spog: std.BTreeSet.new(),
         posg: std.BTreeSet.new(),
         ospg: std.BTreeSet.new(),
@@ -82,6 +85,7 @@ pub fn Store.insert(mut st: Store, q: rdf.Quad) -> bool {
     let _ = st.posg.insert(key_of(.Posg, q))
     let _ = st.ospg.insert(key_of(.Ospg, q))
     let _ = st.gspo.insert(key_of(.Gspo, q))
+    track(mut st, q, true)
     bump(mut st.by_predicate, q.p.raw)
     if q.g != rdf.DEFAULT_GRAPH { bump(mut st.by_graph, q.g.raw) }
     true
@@ -93,6 +97,7 @@ pub fn Store.remove(mut st: Store, q: rdf.Quad) -> bool {
     let _ = st.posg.remove(key_of(.Posg, q))
     let _ = st.ospg.remove(key_of(.Ospg, q))
     let _ = st.gspo.remove(key_of(.Gspo, q))
+    track(mut st, q, false)
     drop_one(mut st.by_predicate, q.p.raw)
     if q.g != rdf.DEFAULT_GRAPH { drop_one(mut st.by_graph, q.g.raw) }
     true
@@ -167,6 +172,9 @@ pub fn Store.clear_graph(mut st: Store, g: rdf.TermId) -> u64 {
 
 /// Removes every quad. The dictionary keeps its terms: ids stay valid.
 pub fn Store.clear(mut st: Store) {
+    if st.mark.is_some() {
+        for q in st.matching(Pattern {}) { track(mut st, q, false) }
+    }
     st.spog.clear()
     st.posg.clear()
     st.ospg.clear()

@@ -265,3 +265,23 @@ pub fn BlankScope.node(mut scope: BlankScope, mut d: Dictionary, label: str) -> 
     scope.labels.insert(label.clone(), id)
     id
 }
+
+/// A suffix boundary for undoing terms interned by a private write transaction.
+@derive(Copy)
+pub struct DictionaryMark {
+    priv count: u64
+    priv fresh: u64
+}
+
+pub fn Dictionary.mark(d: Dictionary) -> DictionaryMark {
+    DictionaryMark { count: d.keys.len(), fresh: d.fresh }
+}
+
+/// Only use with a mark from this dictionary, after undoing every use of newer IDs.
+pub fn Dictionary.rewind(mut d: Dictionary, mark: DictionaryMark) {
+    while d.keys.len() > mark.count {
+        let key = d.keys.keys_view()[d.keys.len() - 1].clone()
+        let _ = d.keys.remove(key)
+    }
+    d.fresh = mark.fresh
+}

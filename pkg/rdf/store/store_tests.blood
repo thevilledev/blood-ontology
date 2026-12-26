@@ -212,3 +212,24 @@ test "the four indexes always hold the same quads" {
         same && found && per_predicate == n && per_graph == n
     }
 }
+
+test "private edits expose a stable committed snapshot and cancel opposite changes" {
+    let st = sample()
+    let before = st.snapshot()
+    assert st.begin_edit() && !st.begin_edit()
+    let q = quad(1, 2, 3, 0)
+    assert st.remove(q) && st.insert(q) && st.changed_quads() == 0
+    assert st.remove(q)
+    let during = st.snapshot()
+    assert during.contains(q) && st.changed_quads() == 1
+    st.commit_edit()
+    assert !st.snapshot().contains(q) && during.contains(q) && before.contains(q)
+    assert st.begin_edit()
+    let blank = st.dict.fresh_blank()
+    let _ = st.dict.iri("urn:temporary")
+    st.clear()
+    st.rollback_edit()
+    assert st.len() == 6 && !st.contains(q) && st.graphs().len() == 2
+    assert st.dict.find_iri("urn:temporary").is_none()
+    assert st.dict.fresh_blank() == blank
+}
