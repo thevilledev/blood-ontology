@@ -97,11 +97,15 @@ priv fn read_file(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError
     std.sys.Fs.read_text(std.path.join(ROOT, path))?
 }
 
-/// True when the query file parses.
-priv fn query_parses(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+/// True when the file parses: as an update request when `update`, else as a query.
+priv fn query_parses(path: str, update: bool) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     let text = read_file(path)?
     try {
-        let _ = parse_query(text, "$ROOT_IRI$path")?
+        if update {
+            let _ = parse_update(text, "$ROOT_IRI$path")?
+        } else {
+            let _ = parse_query(text, "$ROOT_IRI$path")?
+        }
         true
     } catch {
         rdf.io.SyntaxError { .. } => false,
@@ -115,11 +119,12 @@ priv fn syntax_failures(dirs: [str]) -> (Vec<str>, u64) needs { std.sys.Fs } fai
     let ran: u64 = 0
     for dir in dirs {
         for t in load_cases(dir)? {
-            let positive = t.kind.starts_with("PositiveSyntaxTest")
-            let negative = t.kind.starts_with("NegativeSyntaxTest")
+            let update = t.kind.contains("UpdateSyntaxTest")
+            let positive = t.kind.starts_with("PositiveSyntaxTest") || t.kind.starts_with("PositiveUpdateSyntaxTest")
+            let negative = t.kind.starts_with("NegativeSyntaxTest") || t.kind.starts_with("NegativeUpdateSyntaxTest")
             if positive || negative {
                 ran += 1
-                if query_parses(t.query)? != positive { wrong.push("$dir/${t.name}") }
+                if query_parses(t.query, update)? != positive { wrong.push("$dir/${t.name}") }
             }
         }
     }
@@ -150,5 +155,14 @@ test "W3C SPARQL 1.1 federation syntax suite" {
         let (wrong, ran) = syntax_failures(["sparql11/syntax-fed"])?
         assert std.text.join(wrong, " ") == ""
         assert ran == 3
+    }
+}
+
+@tag("w3c")
+test "W3C SPARQL 1.1 update syntax suites" {
+    provide { std.sys.Host } {
+        let (wrong, ran) = syntax_failures(["sparql11/syntax-update-1", "sparql11/syntax-update-2"])?
+        assert std.text.join(wrong, " ") == ""
+        assert ran == 55
     }
 }

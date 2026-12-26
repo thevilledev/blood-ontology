@@ -14,7 +14,7 @@ An RDF, SPARQL and OWL RL pipeline and knowledge graph engine, written from firs
 | M2 Turtle, TriG | done |
 | M3 Indexed quad store | done |
 | M4 SPARQL 1.1 Query, result formats, RDF/XML reader | done |
-| M5 SPARQL 1.1 Update | planned |
+| M5 SPARQL 1.1 Update | done |
 | M6 OWL 2 RL reasoner | planned |
 | M7 Pipeline, `bonto` CLI, demo ontology | planned |
 | M8 SPARQL HTTP endpoint | planned |
@@ -38,12 +38,14 @@ Run them with `blood test --tag w3c`.
 | SPARQL 1.1 federation syntax | 3 | 3 |
 | SPARQL 1.0 query evaluation (23 directories) | 255 | 255 |
 | SPARQL 1.1 query evaluation and result formats (14 directories) | 258 | 258 |
+| SPARQL 1.1 update syntax | 55 | 55 |
+| SPARQL 1.1 update evaluation (11 directories) | 94 | 94 |
 
 The two evaluation rows run a second time with every optimization switched off, and a
 randomized test checks that the optimizer never changes an answer.
 
 Not run: the SPARQL 1.1 `entailment`, `service`, `protocol`, `service-description`,
-`http-rdf-update` and `graph-store-protocol` directories, and the update suites (M5).
+`http-rdf-update` and `graph-store-protocol` directories.
 
 ## Known limits
 
@@ -55,6 +57,10 @@ Not run: the SPARQL 1.1 `entailment`, `service`, `protocol`, `service-descriptio
   `SERVICE` is an error.
 - A query may nest 256 levels deep, counting chained operators, and its plan may be 256
   operators deep. Longer ones are refused with an error.
+- A graph exists exactly while it holds a triple. `CREATE` of a new graph does nothing, and
+  `DROP`, `CLEAR`, `COPY`, `MOVE` and `ADD` of a graph with no triples succeed without `SILENT`.
+- `LOAD` reads only documents the caller hands to the engine; the engine opens no files and
+  no connections itself.
 - The Turtle writer does not fold collections or blank nodes into `( )` and `[ ]`.
 
 ## Build and test

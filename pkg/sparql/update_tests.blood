@@ -1,0 +1,284 @@
+namespace sparql
+
+priv const UPDATE_PREFIX: str = "PREFIX : <http://example.org/>\n"
+
+/// Applies a request to the store and says how it went.
+priv fn change(mut st: rdf.store.Store, text: str, documents: [Loaded]) -> str {
+    try {
+        update(mut st, "$UPDATE_PREFIX$text", "http://example.org/", Options {}, documents)?
+        "ok"
+    } catch {
+        rdf.io.SyntaxError { msg, .. } => "syntax: $msg",
+        QueryError { msg } => "error: $msg",
+    }
+}
+
+/// The store as sorted N-Quads lines, with `http://example.org/` cut from the IRIs.
+priv fn dump(st: rdf.store.Store) -> str {
+    let lines: Vec<str> = []
+    for line in std.text.lines(st.to_nquads()) {
+        if line.len() > 0 { lines.push(line.replace("http://example.org/", "")) }
+    }
+    lines.sort_by { a, b => std.text.cmp(a, b) }
+    std.text.join(lines, "\n")
+}
+
+/// How many rows a `SELECT` has; a failure counts as an impossible 99.
+priv fn row_count(st: rdf.store.Store, text: str) -> u64 {
+    try {
+        match query(st, text, "", Options {})? {
+            .Solutions { rows, .. } => rows.len(),
+            _ => 0,
+        }
+    } catch {
+        rdf.io.SyntaxError { .. } => 99,
+        QueryError { .. } => 99,
+    }
+}
+
+test "data is inserted into and deleted from the default and named graphs" {
+    let st = rdf.store.Store.new()
+    assert change(mut st, "INSERT DATA { :a :p 1 . GRAPH :g { :a :p 2 } }", []) == "ok"
+    assert dump(st) == "<a> <p> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<a> <p> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> <g> ."
+    assert change(mut st, "DELETE DATA { :a :p 1 . :never :seen :before }", []) == "ok"
+    assert dump(st) == "<a> <p> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> <g> ."
+    assert change(mut st, "DELETE DATA { GRAPH :g { :a :p 2 } }", []) == "ok"
+    assert st.is_empty()
+    assert st.graphs().len() == 0
+}
+
+test "a template's blank node is a new node for every solution" {
+    let st = rdf.store.Store.new()
+    assert change(mut st, "INSERT DATA { :a :p :x . :b :p :y }", []) == "ok"
+    assert change(mut st, "INSERT { ?s :made _:n . _:n :from ?o } WHERE { ?s :p ?o }", []) == "ok"
+    let nodes = row_count(st, "SELECT DISTINCT ?n { ?s <http://example.org/made> ?n }")
+    assert nodes == 2
+    // Within one solution the label names one node.
+    let linked = row_count(st, "SELECT * { ?s <http://example.org/made> ?n . ?n <http://example.org/from> ?o . ?s <http://example.org/p> ?o }")
+    assert linked == 2
+}
+
+test "an operation sees the store as it was before it wrote anything" {
+    let st = rdf.store.Store.new()
+    assert change(mut st, "INSERT DATA { :a :next :b . :b :next :c }", []) == "ok"
+    // Each solution adds one more link; the new links must not be matched in turn.
+    assert change(mut st, "INSERT { ?x :reach ?z } WHERE { ?x :next ?y . ?y :next ?z }", []) == "ok"
+    assert change(mut st, "DELETE { ?x :next ?y } INSERT { ?y :next ?x } WHERE { ?x :next ?y }", []) == "ok"
+    assert dump(st) == "<a> <reach> <c> .\n<b> <next> <a> .\n<c> <next> <b> ."
+    // Deleting comes before inserting: a quad in both templates is there afterwards.
+    assert change(mut st, "DELETE { ?x :next ?y } INSERT { ?x :next ?y } WHERE { ?x :next ?y }", []) == "ok"
+    assert dump(st) == "<a> <reach> <c> .\n<b> <next> <a> .\n<c> <next> <b> ."
+}
+
+test "WITH names the graph to match and to change, and USING overrides the matching" {
+    let st = rdf.store.Store.new()
+    assert change(mut st, "INSERT DATA { :d :p 0 . GRAPH :g { :a :p 1 } GRAPH :h { :b :p 2 } }", []) == "ok"
+    assert change(mut st, "WITH :g DELETE { ?s :p ?o } INSERT { ?s :q ?o } WHERE { ?s :p ?o }", []) == "ok"
+    assert dump(st).contains("<a> <q> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> <g> .")
+    assert !dump(st).contains("<a> <p>")
+    assert dump(st).contains("<d> <p>")
+    // Matched in :h, written to :g.
+    assert change(mut st, "WITH :g INSERT { ?s :seen ?o } USING :h WHERE { ?s :p ?o }", []) == "ok"
+    assert dump(st).contains("<b> <seen> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> <g> .")
+    // A template quad with an unbound variable or a literal subject is left out.
+    assert change(mut st, "INSERT { ?o :back ?s . ?s :maybe ?none } WHERE { ?s :p ?o }", []) == "ok"
+    assert !dump(st).contains("back")
+    assert !dump(st).contains("maybe")
+}
+
+test "graph management moves whole graphs" {
+    let st = rdf.store.Store.new()
+    assert change(mut st, "INSERT DATA { :d :p :d . GRAPH :g { :a :p :a } GRAPH :h { :b :p :b } }", []) == "ok"
+    assert change(mut st, "ADD :g TO :h", []) == "ok"
+    assert dump(st) == "<a> <p> <a> <g> .\n<a> <p> <a> <h> .\n<b> <p> <b> <h> .\n<d> <p> <d> ."
+    assert change(mut st, "COPY DEFAULT TO :h", []) == "ok"
+    assert dump(st) == "<a> <p> <a> <g> .\n<d> <p> <d> .\n<d> <p> <d> <h> ."
+    assert change(mut st, "MOVE :g TO DEFAULT", []) == "ok"
+    assert dump(st) == "<a> <p> <a> .\n<d> <p> <d> <h> ."
+    // Onto itself, each of them changes nothing.
+    assert change(mut st, "MOVE :h TO :h ; COPY :h TO :h ; ADD DEFAULT TO DEFAULT", []) == "ok"
+    assert dump(st) == "<a> <p> <a> .\n<d> <p> <d> <h> ."
+    assert change(mut st, "CLEAR DEFAULT", []) == "ok"
+    assert dump(st) == "<d> <p> <d> <h> ."
+    assert change(mut st, "CREATE GRAPH :h", []) == "error: CREATE: the graph <http://example.org/h> already exists"
+    assert change(mut st, "CREATE SILENT GRAPH :h ; CREATE GRAPH :new", []) == "ok"
+    assert change(mut st, "DROP ALL", []) == "ok"
+    assert st.is_empty()
+}
+
+test "a request that fails changes nothing" {
+    let st = rdf.store.Store.new()
+    assert change(mut st, "INSERT DATA { :a :p :b . :b :p :c . GRAPH :g { :x :p :y } }", []) == "ok"
+    let before = dump(st)
+    let request = "INSERT DATA { :new :p :thing } ; DELETE WHERE { :a ?p ?o } ; MOVE :g TO :h ; CLEAR DEFAULT ; INSERT { ?s :q ?o } WHERE { GRAPH :h { ?s :p ?o } } ; LOAD <http://example.org/missing>"
+    assert change(mut st, request, []) == "error: LOAD: no document was supplied for <http://example.org/missing>"
+    assert dump(st) == before
+    // An error while matching undoes the earlier operations too.
+    assert change(mut st, "DROP ALL ; INSERT { :s :p ?x } WHERE { SERVICE <http://example.org/far> { ?x ?y ?z } }", []).starts_with("error: ")
+    assert dump(st) == before
+    // With the failing operation silenced, the same request goes through.
+    assert change(mut st, "$request ; DROP SILENT GRAPH :nowhere".replace("LOAD <", "LOAD SILENT <"), []) == "ok"
+    assert dump(st) == "<x> <p> <y> <h> .\n<x> <q> <y> ."
+}
+
+test "LOAD reads only the documents it is given" {
+    let doc = rdf.Dataset.new()
+    let parsed = try {
+        let _ = rdf.io.parse_turtle("@prefix : <http://example.org/> . :a :p _:n . _:n :p :a .", "", mut doc)?
+        true
+    } catch {
+        rdf.io.SyntaxError { .. } => false,
+    }
+    assert parsed
+    let request = try { parse_update("LOAD <http://example.org/doc> ; LOAD SILENT <file:///etc/passwd> INTO GRAPH <http://example.org/g>", "")? } catch {
+        rdf.io.SyntaxError { .. } => Request {},
+    }
+    assert std.text.join(load_sources(request), " ") == "http://example.org/doc file:///etc/passwd"
+    let st = rdf.store.Store.new()
+    let documents: Vec<Loaded> = [Loaded { iri: "http://example.org/doc", data: doc }]
+    assert change(mut st, "LOAD <http://example.org/doc> ; LOAD <http://example.org/doc> INTO GRAPH :g", documents) == "ok"
+    assert st.len() == 4
+    // Each load keeps the document's blank nodes apart from every other node.
+    let distinct = row_count(st, "SELECT DISTINCT ?n { { ?s ?p ?n } UNION { GRAPH ?g { ?s ?p ?n } } FILTER isBlank(?n) }")
+    assert distinct == 2
+    assert change(mut st, "LOAD <file:///etc/passwd>", documents) == "error: LOAD: no document was supplied for <file:///etc/passwd>"
+    assert st.len() == 4
+}
+
+test "requests the grammar forbids are refused" {
+    let st = rdf.store.Store.new()
+    assert change(mut st, "INSERT DATA { ?s :p :o }", []) == "syntax: data cannot hold a variable"
+    assert change(mut st, "DELETE DATA { _:b :p :o }", []) == "syntax: a blank node is not allowed here"
+    assert change(mut st, "DELETE { _:b :p :o } WHERE { ?s ?p ?o }", []) == "syntax: a blank node is not allowed here"
+    assert change(mut st, "DELETE WHERE { _:b :p :o }", []) == "syntax: a blank node is not allowed here"
+    assert change(mut st, "INSERT DATA { _:b :p :o } ; INSERT DATA { _:b :p :o }", []) == "syntax: a blank node label is used in two operations"
+    assert change(mut st, "INSERT DATA { :s :p :o } SELECT", []) == "syntax: unexpected text after the update"
+    assert change(mut st, "", []) == "ok"
+    assert st.is_empty()
+}
+
+test "very long requests are answered or refused, never a crash" {
+    let st = rdf.store.Store.new()
+    let many: str = ""
+    for i in 0..20000u64 { many.push("INSERT DATA { :s :p $i } ;\n") }
+    assert change(mut st, many, []) == "ok"
+    assert st.len() == 20000
+    assert change(mut st, "DELETE { ?s ?p ?o } WHERE { ?s ?p ?o ${repeated(30000, " OPTIONAL { ?a ?b ?c }")} }", []) == "error: the query is too long a chain of patterns or operators"
+    assert change(mut st, "DELETE { ?s ?p ?o } WHERE { ?s ?p ?o FILTER(1${repeated(30000, "+1")} > 0) }", []) == "syntax: query nests too deeply"
+    assert change(mut st, "INSERT DATA { :s :p ${repeated(30000, "[ :p ")} 1 ${repeated(30000, "] ")} }", []) == "syntax: query nests too deeply"
+    assert st.len() == 20000
+    assert change(mut st, "CLEAR ALL", []) == "ok"
+    assert st.is_empty()
+}
+
+// ---- Against a model ----
+
+priv const MODEL_GRAPHS: u64 = 3
+priv const MODEL_TRIPLES: u64 = 4
+
+priv fn model_graph(g: u64) -> str { if g == 0 { "DEFAULT" } else { "<http://example.org/g$g>" } }
+
+/// The store as the model sees it: for each graph, which of the few possible triples it holds.
+priv fn observed(st: rdf.store.Store) -> Vec<bool> {
+    let out: Vec<bool> = Vec.filled(MODEL_GRAPHS * MODEL_TRIPLES, false)
+    for g in 0..MODEL_GRAPHS {
+        for i in 0..MODEL_TRIPLES {
+            let graph: Option<rdf.TermId> = if g == 0 { .Some(rdf.DEFAULT_GRAPH) } else { st.dict.find_iri("http://example.org/g$g") }
+            let s = st.dict.find_iri("http://example.org/s$i")
+            let p = st.dict.find_iri("http://example.org/p")
+            if graph is .Some(gid) && s is .Some(sid) && p is .Some(pid) { out[g * MODEL_TRIPLES + i] = st.contains(rdf.Quad { s: sid, p: pid, o: sid, g: gid }) }
+        }
+    }
+    out
+}
+
+test "random requests leave the store as a simple model predicts" {
+    verify.property(seed: 23, trials: 300) { mut t =>
+        let st = rdf.store.Store.new()
+        let model: Vec<bool> = Vec.filled(MODEL_GRAPHS * MODEL_TRIPLES, false)
+        let steps = 1 + t.pick(12)
+        let held = true
+        for _ in 0..steps {
+            let g = t.pick(MODEL_GRAPHS)
+            let h = t.pick(MODEL_GRAPHS)
+            let i = t.pick(MODEL_TRIPLES)
+            let triple = ":s$i :p :s$i"
+            let block = if g == 0 { "{ $triple }" } else { "{ GRAPH :g$g { $triple } }" }
+            let text: str = ""
+            match t.pick(9) {
+                0 => {
+                    text = "INSERT DATA $block"
+                    model[g * MODEL_TRIPLES + i] = true
+                }
+                1 => {
+                    text = "DELETE DATA $block"
+                    model[g * MODEL_TRIPLES + i] = false
+                }
+                2 => {
+                    text = "DELETE WHERE $block"
+                    model[g * MODEL_TRIPLES + i] = false
+                }
+                3 => {
+                    text = "CLEAR ${if g == 0 { "DEFAULT" } else { "GRAPH :g$g" }}"
+                    for k in 0..MODEL_TRIPLES { model[g * MODEL_TRIPLES + k] = false }
+                }
+                4 => {
+                    text = "ADD ${model_graph(g)} TO ${model_graph(h)}"
+                    for k in 0..MODEL_TRIPLES {
+                        if model[g * MODEL_TRIPLES + k] { model[h * MODEL_TRIPLES + k] = true }
+                    }
+                }
+                5 => {
+                    text = "COPY ${model_graph(g)} TO ${model_graph(h)}"
+                    for k in 0..MODEL_TRIPLES { model[h * MODEL_TRIPLES + k] = model[g * MODEL_TRIPLES + k] }
+                }
+                6 => {
+                    text = "MOVE ${model_graph(g)} TO ${model_graph(h)}"
+                    if g != h {
+                        for k in 0..MODEL_TRIPLES {
+                            model[h * MODEL_TRIPLES + k] = model[g * MODEL_TRIPLES + k]
+                            model[g * MODEL_TRIPLES + k] = false
+                        }
+                    }
+                }
+                7 => {
+                    // Copy every triple of one graph into another by pattern.
+                    let from = if g == 0 { "{ ?s ?p ?o }" } else { "{ GRAPH :g$g { ?s ?p ?o } }" }
+                    let to = if h == 0 { "{ ?s ?p ?o }" } else { "{ GRAPH :g$h { ?s ?p ?o } }" }
+                    text = "INSERT $to WHERE $from"
+                    for k in 0..MODEL_TRIPLES {
+                        if model[g * MODEL_TRIPLES + k] { model[h * MODEL_TRIPLES + k] = true }
+                    }
+                }
+                _ => {
+                    // A request whose last operation fails: nothing of it may stay.
+                    text = "INSERT DATA $block ; DROP ALL ; LOAD <http://example.org/missing>"
+                }
+            }
+            let out = change(mut st, text, [])
+            if (out == "ok") == text.ends_with("missing>") { held = false }
+            if observed(st) != model { held = false }
+        }
+        held
+    }
+}
+
+test "arbitrary update text parses and applies, or fails cleanly" (seed: u64, mut random: std.Tape) {
+    let pieces: Vec<str> = [
+        "INSERT", "DELETE", "DATA", "WHERE", "WITH", "USING", "NAMED", "GRAPH", "LOAD", "SILENT", "INTO", "CLEAR", "DROP", "CREATE", "ADD", "MOVE", "COPY", "TO",
+        "DEFAULT", "ALL", "{", "}", "(", ")", ";", ".", ",", "?a", "?b", ":s", ":p", ":g", "<http://example.org/x>", "_:b", "[", "]", "1", "\"x\"", "a", "FILTER",
+        "OPTIONAL", "UNION", "BIND", "AS", "=", "+", "!", "EXISTS", "SELECT", "*", "#", "\n", "PREFIX", "BASE",
+    ]
+    let st = rdf.store.Store.new()
+    let seeded = change(mut st, "INSERT DATA { :s :p :s . :s :p 1 . GRAPH :g { :s :p :g } }", [])
+    assert seeded == "ok"
+    let text: str = ""
+    let count = random.pick(40)
+    for _ in 0..count {
+        text.push(pieces[random.pick(pieces.len())])
+        text.push(" ")
+    }
+    let before = dump(st)
+    let out = change(mut st, text, [])
+    if out != "ok" { assert dump(st) == before }
+}

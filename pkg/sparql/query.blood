@@ -19,8 +19,16 @@ pub fn query(st: rdf.store.Store, text: str, base: str, options: Options) -> Res
     run_query(st, q, options)?
 }
 
-/// Runs a parsed query.
-pub fn run_query(st: rdf.store.Store, q: Query, options: Options) -> Results fails { QueryError } {
+/// A query's solutions, with what is needed to read them.
+priv struct Solved {
+    plan: Plan
+    run: Run
+    table: Table
+}
+
+/// Translates and evaluates a query up to its solutions. `default_graph`, when given, is the
+/// default graph for a query that names no dataset of its own (the `WITH` of an update).
+priv fn solve(st: rdf.store.Store, q: Query, options: Options, default_graph: Option<rdf.TermId>) -> Solved fails { QueryError } {
     let terms = terms_over(st.dict)
     let tr = new_translator()
     let root = translate_query(mut tr, mut terms, st.dict, q, false)?
@@ -52,8 +60,21 @@ pub fn run_query(st: rdf.store.Store, q: Query, options: Options) -> Results fai
         }
     } else {
         run.named_graphs = st.graphs()
+        if default_graph is .Some(g) {
+            run.union_default = false
+            run.default_graphs = [g]
+        }
     }
-    let t = eval(plan, mut run, st, plan.root)?
+    let table = eval(plan, mut run, st, plan.root)?
+    Solved { plan, run, table }
+}
+
+/// Runs a parsed query.
+pub fn run_query(st: rdf.store.Store, q: Query, options: Options) -> Results fails { QueryError } {
+    let solved = solve(st, q, options, .None)?
+    let plan = solved.plan
+    let run = solved.run
+    let t = solved.table
     match q.form {
         .Select => {
             let scope = names()
