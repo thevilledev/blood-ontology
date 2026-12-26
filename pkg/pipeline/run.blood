@@ -145,13 +145,19 @@ priv fn load_stage(config: Config, dir: str, mut kg: Kg, mut o: Outcome) needs {
     o.stated = kg.stated()
 }
 
-/// Runs the rules, the pipeline's own rule files included, keeping how each triple came about.
-priv fn reason_stage(config: Config, dir: str, mut kg: Kg, mut o: Outcome) needs { std.sys.Fs } fails { Failure } {
+/// How a pipeline runs the rules: its limit and the rules of its rule files, keeping how each
+/// triple came about. Paths are relative to `dir`.
+pub fn reasoning_of(config: Config, dir: str) -> Reasoning needs { std.sys.Fs } fails { Failure } {
     let how = Reasoning { max_inferred: config.max_inferred, explain: true }
     for file in config.rule_files {
         for rule in rules_of(read_file(std.path.join(dir, file))?) { how.rules.push(rule.clone()) }
     }
-    kg.reason(how)?
+    how
+}
+
+/// Runs the rules, the pipeline's own rule files included.
+priv fn reason_stage(config: Config, dir: str, mut kg: Kg, mut o: Outcome) needs { std.sys.Fs } fails { Failure } {
+    kg.reason(reasoning_of(config, dir)?)?
     o.reasoned = true
     if kg.report is .Some(report) {
         o.inferred = report.inferred

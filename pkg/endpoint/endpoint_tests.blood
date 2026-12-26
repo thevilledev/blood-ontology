@@ -1,0 +1,312 @@
+/// The protocols, first as plain values and then through the HTTP layer without a socket.
+namespace endpoint
+
+priv const DATA: str = "@prefix : <http://e/> . @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+:Dog rdfs:subClassOf :Animal . :rex a :Dog ; :name \"Rex\" .
+"
+
+priv fn server(allow_update: bool, reason: bool) -> Server fails { pipeline.Failure } {
+    let kg = pipeline.Kg.new()
+    let _ = kg.load_text(DATA, .Turtle, "", "", "data")?
+    let _ = kg.load_text("<http://e/tom> a <http://e/Cat> .", .Turtle, "", "http://e/g/cats", "cats")?
+    if reason { kg.reason(pipeline.Reasoning {})? }
+    Server { kg, settings: Settings { allow_update, reason, reasoning: pipeline.Reasoning {} } }
+}
+
+/// A query string value, escaped.
+priv fn enc(text: str) -> str {
+    let out: str = ""
+    std.url.encode_component(mut out, text)
+    out
+}
+
+priv fn get(mut s: Server, path: str, query: str, accept: str) -> Reply {
+    answer(mut s, Ask { method: "GET", path: path.clone(), query: query.clone(), accept: accept.clone() })
+}
+
+priv fn send(mut s: Server, method: str, path: str, query: str, content_type: str, body: str) -> Reply {
+    answer(mut s, Ask { method: method.clone(), path: path.clone(), query: query.clone(), content_type: content_type.clone(), body: body.clone() })
+}
+
+priv const ANIMALS: str = "SELECT ?x WHERE { ?x a <http://e/Animal> }"
+
+test "a query by GET is answered in the form the Accept header asks for" {
+    let s = server(false, true)?
+    let q = "query=${enc(ANIMALS)}"
+    let json = get(mut s, "/sparql", q, "")
+    assert json.status == 200 && json.content_type == "application/sparql-results+json"
+    assert json.body == "{\"head\":{\"vars\":[\"x\"]},\"results\":{\"bindings\":[\n{\"x\":{\"type\":\"uri\",\"value\":\"http://e/rex\"}}\n]}}\n"
+    let tsv = get(mut s, "/sparql", q, "text/tab-separated-values")
+    assert tsv.status == 200 && tsv.content_type == "text/tab-separated-values; charset=utf-8" && tsv.body == "?x\n<http://e/rex>\n"
+    let csv = get(mut s, "/sparql", q, "text/csv;q=0.9, application/sparql-results+xml;q=0.2")
+    assert csv.content_type == "text/csv; charset=utf-8" && csv.body == "x\r\nhttp://e/rex\r\n"
+    let xml = get(mut s, "/sparql", q, "application/sparql-results+xml")
+    assert xml.content_type == "application/sparql-results+xml" && xml.body.contains("<uri>http://e/rex</uri>")
+    assert get(mut s, "/sparql", q, "*/*").content_type == "application/sparql-results+json"
+    assert get(mut s, "/sparql", q, "application/json").content_type == "application/sparql-results+json"
+    let none = get(mut s, "/sparql", q, "image/png")
+    assert none.status == 406 && none.body.starts_with("the answer is a table")
+
+    let ask = get(mut s, "/sparql", "query=${enc("ASK { <http://e/rex> a <http://e/Animal> }")}", "")
+    assert ask.body == "{\"head\":{},\"boolean\":true}\n"
+    let graph = get(mut s, "/sparql", "query=${enc("CONSTRUCT WHERE { ?x <http://e/name> ?n }")}", "")
+    assert graph.status == 200 && graph.content_type == "text/turtle; charset=utf-8" && graph.body.contains(":rex :name \"Rex\" .")
+    let nt = get(mut s, "/sparql", "query=${enc("CONSTRUCT WHERE { ?x <http://e/name> ?n }")}", "application/n-triples, text/turtle;q=0.5")
+    assert nt.content_type == "application/n-triples" && nt.body == "<http://e/rex> <http://e/name> \"Rex\" .\n"
+    assert get(mut s, "/sparql", "query=${enc("CONSTRUCT WHERE { ?x <http://e/name> ?n }")}", "application/sparql-results+json").status == 406
+}
+
+test "a query by POST comes as a form or as the body itself" {
+    let s = server(false, false)?
+    let form = send(mut s, "POST", "/sparql", "", "application/x-www-form-urlencoded; charset=UTF-8", "query=${enc("ASK { ?s ?p ?o }")}")
+    assert form.status == 200 && form.body == "{\"head\":{},\"boolean\":true}\n"
+    let direct = send(mut s, "POST", "/sparql", "", "application/sparql-query", "ASK { ?s ?p ?o }")
+    assert direct.status == 200 && direct.body == form.body
+    assert send(mut s, "POST", "/sparql", "", "text/plain", "ASK { ?s ?p ?o }").status == 415
+    assert send(mut s, "POST", "/sparql", "", "", "ASK { ?s ?p ?o }").status == 415
+    assert send(mut s, "POST", "/sparql", "query=ASK%7B%7D", "application/sparql-query", "ASK { ?s ?p ?o }").status == 400
+    let wrong = send(mut s, "DELETE", "/sparql", "", "", "")
+    assert wrong.status == 405 && wrong.allow == "GET, HEAD, POST"
+}
+
+test "a query that is missing, doubled, malformed or too large is refused with the reason" {
+    let s = server(false, false)?
+    assert get(mut s, "/sparql", "other=1", "") == Reply { status: 400, body: "the request has no query parameter\n" }
+    assert get(mut s, "/sparql", "query=ASK%7B%7D&query=ASK%7B%7D", "").body == "the request has more than one query parameter\n"
+    assert get(mut s, "/sparql", "query=${enc("SELECT ?x WHERE { ?x a }")}", "") == Reply { status: 400, body: "1:24: expected a variable or a term\n" }
+    assert get(mut s, "/sparql", "update=x", "").body == "this is the query endpoint: send updates to /update\n"
+    assert get(mut s, "/sparql", "query=ASK%7B%7D&default-graph-uri=relative", "").status == 400
+    // Bytes that are not UTF-8 once unescaped do not trap: the text is refused as a query.
+    assert get(mut s, "/sparql", "query=%FF%FE", "").status == 400
+    s.settings.max_rows = 2
+    let big = get(mut s, "/sparql", "query=${enc("SELECT * WHERE { ?s ?p ?o }")}", "")
+    assert big.status == 500 && big.body.starts_with("the query was refused: ")
+}
+
+test "the request can name the graphs a query sees" {
+    let s = server(false, false)?
+    let all = "query=${enc("SELECT ?s WHERE { ?s a ?c } ORDER BY ?s")}"
+    // Without a dataset every graph answers.
+    assert get(mut s, "/sparql", all, "text/tab-separated-values").body == "?s\n<http://e/rex>\n<http://e/tom>\n"
+    let cats = get(mut s, "/sparql", "$all&default-graph-uri=${enc("http://e/g/cats")}", "text/tab-separated-values")
+    assert cats.body == "?s\n<http://e/tom>\n"
+    // The request's dataset replaces the query's own FROM.
+    let from = "query=${enc("SELECT ?s FROM <http://e/g/cats> WHERE { ?s a ?c }")}&default-graph-uri=${enc("http://e/g/none")}"
+    assert get(mut s, "/sparql", from, "text/tab-separated-values").body == "?s\n"
+    let named = "query=${enc("SELECT ?g WHERE { GRAPH ?g { ?s ?p ?o } }")}&named-graph-uri=${enc("http://e/g/cats")}"
+    assert get(mut s, "/sparql", named, "text/tab-separated-values").body == "?g\n<http://e/g/cats>\n"
+}
+
+test "updates change the graph only on a server that allows them" {
+    let closed = server(false, false)?
+    let before = closed.kg.st.len()
+    let refused = send(mut closed, "POST", "/update", "", "application/sparql-update", "DELETE WHERE { ?s ?p ?o }")
+    assert refused == Reply { status: 403, body: "this server is read-only\n" }
+    assert send(mut closed, "PUT", "/data", "default", "text/turtle", "").status == 403
+    assert send(mut closed, "DELETE", "/data", "default", "", "").status == 403
+    assert send(mut closed, "POST", "/data", "graph=${enc("http://e/g/cats")}", "text/turtle", "").status == 403
+    assert closed.kg.st.len() == before
+
+    let s = server(true, false)?
+    let done = send(mut s, "POST", "/update", "", "application/sparql-update", "INSERT DATA { <http://e/a> <http://e/p> 1 }")
+    assert done == Reply { status: 204, body: "" }
+    assert s.kg.st.len() == before + 1
+    let form = send(mut s, "POST", "/update", "", "application/x-www-form-urlencoded", "update=${enc("INSERT DATA { <http://e/a> <http://e/p> 2 }")}")
+    assert form.status == 204 && s.kg.st.len() == before + 2
+
+    let malformed = send(mut s, "POST", "/update", "", "application/sparql-update", "INSERT DATA { <http://e/a> <http://e/p> }")
+    assert malformed.status == 400 && malformed.body.starts_with("1:41: ")
+    assert send(mut s, "POST", "/update", "", "text/plain", "x").status == 415
+    assert send(mut s, "POST", "/update", "", "application/x-www-form-urlencoded", "query=x").body == "the request has no update parameter\n"
+    assert send(mut s, "POST", "/update", "using-graph-uri=${enc("http://e/g")}", "application/sparql-update", "CLEAR ALL").status == 400
+    let wrong = send(mut s, "GET", "/update", "update=CLEAR%20ALL", "", "")
+    assert wrong.status == 405 && wrong.allow == "POST"
+    // A request whose second operation fails changes nothing, and a server fetches nothing.
+    let failed = send(mut s, "POST", "/update", "", "application/sparql-update", "CLEAR ALL ; LOAD <http://example.org/remote.ttl>")
+    assert failed.status == 500 && failed.body.starts_with("the update was refused and nothing was changed: ")
+    assert s.kg.st.len() == before + 2
+}
+
+test "a server that reasons keeps what is inferred in step with each change" {
+    let s = server(true, true)?
+    let q = "query=${enc("SELECT ?x WHERE { ?x a <http://e/Animal> } ORDER BY ?x")}"
+    assert get(mut s, "/sparql", q, "text/tab-separated-values").body == "?x\n<http://e/rex>\n"
+    assert send(mut s, "POST", "/update", "", "application/sparql-update", "INSERT DATA { <http://e/fido> a <http://e/Dog> }").status == 204
+    assert get(mut s, "/sparql", q, "text/tab-separated-values").body == "?x\n<http://e/fido>\n<http://e/rex>\n"
+    assert send(mut s, "POST", "/update", "", "application/sparql-update", "DELETE DATA { <http://e/rex> a <http://e/Dog> }").status == 204
+    assert get(mut s, "/sparql", q, "text/tab-separated-values").body == "?x\n<http://e/fido>\n"
+    // Graph writes count as changes too.
+    assert send(mut s, "POST", "/data", "default", "text/turtle", "<http://e/rex> a <http://e/Dog> .").status == 204
+    assert get(mut s, "/sparql", q, "text/tab-separated-values").body == "?x\n<http://e/fido>\n<http://e/rex>\n"
+    // Deleting a graph takes what followed from it away.
+    assert send(mut s, "PUT", "/data", "graph=${enc("http://e/g/more")}", "text/turtle", "<http://e/kit> a <http://e/Dog> .").status == 201
+    assert get(mut s, "/sparql", q, "text/tab-separated-values").body == "?x\n<http://e/fido>\n<http://e/kit>\n<http://e/rex>\n"
+    assert send(mut s, "DELETE", "/data", "graph=${enc("http://e/g/more")}", "", "").status == 204
+    assert get(mut s, "/sparql", q, "text/tab-separated-values").body == "?x\n<http://e/fido>\n<http://e/rex>\n"
+    // What the rules infer is not written by hand.
+    let inferred = "graph=${enc("urn:blood-ontology:inferred")}"
+    assert send(mut s, "DELETE", "/data", inferred, "", "").status == 403
+    assert send(mut s, "PUT", "/data", inferred, "text/turtle", "").status == 403
+    assert get(mut s, "/data", inferred, "").status == 200
+
+    // When the rules cannot finish, the change stands and nothing is left inferred.
+    s.settings.reasoning.max_inferred = 3
+    let stuck = send(mut s, "POST", "/update", "", "application/sparql-update", "INSERT DATA { <http://e/x> a <http://e/Dog> }")
+    assert stuck.status == 500 && stuck.body.starts_with("the change was made, but the rules did not finish")
+    assert get(mut s, "/sparql", q, "text/tab-separated-values").body == "?x\n"
+    assert get(mut s, "/sparql", "query=${enc("ASK { <http://e/x> a <http://e/Dog> }")}", "").body.contains("true")
+}
+
+test "whole graphs are read, replaced, added to and deleted" {
+    let s = server(true, false)?
+    let cats = "graph=${enc("http://e/g/cats")}"
+    let read = get(mut s, "/data", cats, "application/n-triples")
+    assert read == Reply { status: 200, content_type: "application/n-triples", body: "<http://e/tom> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://e/Cat> .\n" }
+    let turtle = get(mut s, "/data", "default", "")
+    assert turtle.status == 200 && turtle.content_type == "text/turtle; charset=utf-8" && turtle.body.contains(":rex a :Dog")
+    assert !turtle.body.contains("tom")
+    assert get(mut s, "/data", "graph=${enc("http://e/g/none")}", "").status == 404
+    assert get(mut s, "/data", cats, "image/png").status == 406
+
+    // POST adds, PUT replaces; a graph that did not exist is created.
+    assert send(mut s, "POST", "/data", cats, "text/turtle", "<http://e/kit> a <http://e/Cat> .").status == 204
+    assert get(mut s, "/data", cats, "application/n-triples").body.split("\n").len() == 3
+    assert send(mut s, "PUT", "/data", cats, "application/n-triples", "<http://e/kit> <http://e/p> <http://e/o> .\n").status == 204
+    assert get(mut s, "/data", cats, "application/n-triples").body == "<http://e/kit> <http://e/p> <http://e/o> .\n"
+    let dogs = "graph=${enc("http://e/g/dogs")}"
+    assert send(mut s, "PUT", "/data", dogs, "text/turtle", "<fido> a <http://e/Dog> .").status == 201
+    // Relative IRIs in the body resolve against the graph's name.
+    assert get(mut s, "/data", dogs, "application/n-triples").body.starts_with("<http://e/g/fido> ")
+    assert send(mut s, "PUT", "/data", "default", "application/rdf+xml", "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"><rdf:Description rdf:about=\"http://e/a\"><p xmlns=\"http://e/\">v</p></rdf:Description></rdf:RDF>").status == 204
+    assert get(mut s, "/data", "default", "application/n-triples").body == "<http://e/a> <http://e/p> \"v\" .\n"
+
+    // A body that does not parse changes nothing.
+    let bad = send(mut s, "PUT", "/data", dogs, "text/turtle", "<http://e/a> <http://e/p> .")
+    assert bad.status == 400 && bad.body.starts_with("body:1:")
+    assert get(mut s, "/data", dogs, "application/n-triples").body.starts_with("<http://e/g/fido> ")
+    assert send(mut s, "PUT", "/data", dogs, "application/json", "{}").status == 415
+
+    assert send(mut s, "DELETE", "/data", dogs, "", "") == Reply { status: 204, body: "" }
+    assert get(mut s, "/data", dogs, "").status == 404
+    assert send(mut s, "DELETE", "/data", dogs, "", "").status == 404
+    assert send(mut s, "DELETE", "/data", "default", "", "").status == 204
+    assert get(mut s, "/data", "default", "application/n-triples").body == ""
+
+    for query in ["", "default&graph=${enc("http://e/g")}", "graph=a&graph=b", "graph=relative", "graph="] {
+        assert get(mut s, "/data", query, "").status == 400
+    }
+    let wrong = send(mut s, "PATCH", "/data", "default", "", "")
+    assert wrong.status == 405 && wrong.allow == "GET, HEAD, PUT, POST, DELETE"
+}
+
+test "the service describes itself, and other paths say where to go" {
+    let s = server(false, true)?
+    let sd = get(mut s, "/sparql", "", "")
+    assert sd.status == 200 && sd.content_type == "text/turtle; charset=utf-8"
+    assert sd.body.contains("sd:supportedLanguage sd:SPARQL11Query ;") && sd.body.contains("<http://www.w3.org/ns/entailment/OWL-RL>")
+    // The description is Turtle that parses.
+    let read = pipeline.Kg.new()
+    assert read.load_text(sd.body, .Turtle, "", "", "sd")? == 10
+    let open = server(true, false)?
+    assert get(mut open, "/sparql", "", "").body.contains("sd:SPARQL11Query , sd:SPARQL11Update ;")
+    assert get(mut s, "/", "", "").body.starts_with("A SPARQL endpoint.")
+    assert get(mut s, "/nowhere", "", "") == Reply { status: 404, body: "there is nothing at /nowhere: try /sparql, /update or /data\n" }
+}
+
+test "an Accept header is weighed by quality and by how exactly it names a type" {
+    let offers = ["text/turtle", "application/n-triples"]
+    assert negotiate("", offers) == .Some(0)
+    assert negotiate("application/n-triples", offers) == .Some(1)
+    assert negotiate("Application/N-Triples; charset=utf-8", offers) == .Some(1)
+    assert negotiate("text/turtle;q=0.3, application/n-triples;q=0.7", offers) == .Some(1)
+    assert negotiate("text/*", offers) == .Some(0)
+    assert negotiate("application/*, text/turtle;q=0.5", offers) == .Some(1)
+    // The exact range wins over the wildcard, even to rule a type out.
+    assert negotiate("*/*, text/turtle;q=0", offers) == .Some(1)
+    assert negotiate("*/*;q=0.1, text/turtle;q=0", offers) == .Some(1)
+    assert negotiate("text/turtle;q=0, application/n-triples;q=0", offers) is .None
+    assert negotiate("image/png", offers) is .None
+    assert negotiate("text/turtle;q=abc", offers) == .Some(0)
+    assert negotiate("application/n-triples;q=.5, text/turtle;q=0.25", offers) == .Some(1)
+    assert negotiate(",;,q=;;", offers) is .None
+    assert media_type(" Text/Turtle ; charset=UTF-8") == "text/turtle" && media_type("") == ""
+}
+
+test "through HTTP: routes, headers and bodies" {
+    let served = server(true, false)?
+    provide { std.sys.Clock.Fixed, Sparql(move served) } {
+        let q = http.call(.Get, "/sparql?query=${enc("SELECT ?x WHERE { ?x a <http://e/Dog> }")}", "Accept: text/csv\r\n")
+        assert q.status == 200 && q.content_type == "text/csv; charset=utf-8"
+        assert std.bytes.eq(q.body.as_bytes(), "x\r\nhttp://e/rex\r\n")
+        let posted = http.call(.Post, "/sparql", "Content-Type: application/sparql-query\r\nAccept: text/tab-separated-values\r\n", "ASK { ?s ?p ?o }")
+        assert posted.status == 200 && std.bytes.eq(posted.body.as_bytes(), "true\n")
+        let changed = http.call(.Post, "/update", "Content-Type: application/sparql-update\r\n", "INSERT DATA { <http://e/fido> a <http://e/Dog> }")
+        assert changed.status == 204 && changed.body.as_bytes().len() == 0
+        let again = http.call(.Get, "/sparql?query=${enc("SELECT ?x WHERE { ?x a <http://e/Dog> } ORDER BY ?x")}", "Accept: text/csv\r\n")
+        assert std.bytes.eq(again.body.as_bytes(), "x\r\nhttp://e/fido\r\nhttp://e/rex\r\n")
+        let put = http.call(.Put, "/data?graph=${enc("http://e/g/new")}", "Content-Type: text/turtle\r\n", "<http://e/a> <http://e/p> <http://e/b> .")
+        assert put.status == 201
+        let read = http.call(.Get, "/data?graph=${enc("http://e/g/new")}", "Accept: application/n-triples\r\n")
+        assert read.status == 200 && read.content_type == "application/n-triples" && std.bytes.eq(read.body.as_bytes(), "<http://e/a> <http://e/p> <http://e/b> .\n")
+        assert http.call(.Delete, "/data?graph=${enc("http://e/g/new")}").status == 204
+        assert http.call(.Head, "/sparql?query=${enc("ASK {}")}").status == 200
+
+        assert http.call(.Get, "/missing").status == 404
+        let wrong = http.call(.Get, "/update")
+        assert wrong.status == 405 && wrong.headers.contains("Allow: POST")
+        assert http.call(.Post, "/sparql", "Content-Type: application/sparql-query\r\n", "SELECT").status == 400
+        assert http.call(.Get, "/").status == 200
+    }
+}
+
+test "a reply becomes an HTTP response with its status, type, body and allowed methods" {
+    let refused = response_of(Reply { status: 405, body: "an update is sent by POST\n", allow: "POST" })
+    assert refused.status == 405 && refused.headers.contains("Allow: POST\r\n") && refused.content_type == "text/plain; charset=utf-8"
+    assert std.bytes.eq(refused.body.as_bytes(), "an update is sent by POST\n")
+    let empty = response_of(Reply { status: 204, body: "" })
+    assert empty.status == 204 && empty.body.as_bytes().len() == 0
+    let table = response_of(Reply { status: 200, content_type: "text/csv; charset=utf-8", body: "x\r\n" })
+    assert table.content_type == "text/csv; charset=utf-8" && !table.headers.contains("Allow")
+}
+
+test "any request gets a reply, and a read-only server is never changed" (seed: u64, mut random: std.Tape) {
+    let methods: Vec<str> = ["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS", "", "get"]
+    let paths: Vec<str> = ["/sparql", "/update", "/data", "/", "", "/sparql/", "/data/x", "//"]
+    let types: Vec<str> = ["", "application/sparql-query", "application/sparql-update", "application/x-www-form-urlencoded", "text/turtle", "application/n-triples", "application/rdf+xml", "text/turtle; charset=x", ";", "*/*"]
+    let pieces: Vec<str> = [
+        "query=", "update=", "default", "graph=", "default-graph-uri=", "named-graph-uri=", "using-graph-uri=", "&", "=", "%", "%FF", "%20", "+", "http%3A%2F%2Fe%2Fg%2Fcats", "http://e/g/cats",
+        "ASK{}", "SELECT * WHERE { ?s ?p ?o }", "SELECT%20*%20%7B%3Fs%20%3Fp%20%3Fo%7D", "CONSTRUCT WHERE { ?s ?p ?o }", "DESCRIBE <http://e/rex>", "CLEAR ALL", "DROP ALL", "INSERT DATA { <http://e/a> <http://e/p> 1 }",
+        "DELETE WHERE { ?s ?p ?o }", "LOAD <http://e/x>", "<http://e/a> <http://e/p> <http://e/b> .", "<rdf:RDF", "é", "\n", "{", "}", "?x", ";", "urn:blood-ontology:inferred",
+    ]
+    let accepts: Vec<str> = ["", "*/*", "text/csv", "text/turtle", "application/n-triples;q=0.1", "image/png", "text/*;q=0", ",,;q=", "application/sparql-results+xml"]
+    let query: str = ""
+    for _ in 0..random.pick(6) { query.push(pieces[random.pick(pieces.len())]) }
+    let body: str = ""
+    for _ in 0..random.pick(6) { body.push(pieces[random.pick(pieces.len())]) }
+    let ask = Ask {
+        method: methods[random.pick(methods.len())].clone(),
+        path: paths[random.pick(paths.len())].clone(),
+        query,
+        accept: accepts[random.pick(accepts.len())].clone(),
+        content_type: types[random.pick(types.len())].clone(),
+        body,
+    }
+    // No rules run here: each case stays cheap, so many requests are tried.
+    let closed = server(false, false)?
+    let before = closed.kg.st.to_nquads()
+    let reply = answer(mut closed, Ask { method: ask.method.clone(), path: ask.path.clone(), query: ask.query.clone(), accept: ask.accept.clone(), content_type: ask.content_type.clone(), body: ask.body.clone() })
+    let known: Vec<u16> = [200, 400, 403, 404, 405, 406, 415, 500]
+    assert known.contains(reply.status)
+    // A read-only server makes nothing and deletes nothing.
+    assert closed.kg.st.to_nquads() == before
+    if reply.status == 405 { assert reply.allow.len() > 0 }
+    if reply.status >= 400 { assert reply.body.ends_with("\n") && reply.content_type == "text/plain; charset=utf-8" }
+
+    // The same request to a server that allows changes also gets a reply.
+    let open = server(true, false)?
+    let changed = answer(mut open, ask)
+    let more: Vec<u16> = [200, 201, 204, 400, 403, 404, 405, 406, 415, 500]
+    assert more.contains(changed.status)
+    // A reply that is not a success leaves the graph as it was.
+    if changed.status >= 400 { assert open.kg.st.to_nquads() == before }
+}

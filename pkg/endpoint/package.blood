@@ -1,0 +1,17 @@
+/// `endpoint`: a knowledge graph over HTTP. SPARQL 1.1 Protocol for queries and updates and
+/// the Graph Store Protocol for whole graphs, as an `http.App` layer.
+Package {
+    name: "endpoint"
+    src: "."
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "iri" },
+        Dep { name: "rdf" },
+        Dep { name: "rdf.io" },
+        Dep { name: "rdf.store" },
+        Dep { name: "sparql" },
+        Dep { name: "owlrl" },
+        Dep { name: "pipeline", caps: [.Fs] },
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
+    ]
+}

@@ -10,7 +10,11 @@ priv struct Ran {
 
 priv fn ran(args: Vec<str>) -> Ran needs { std.sys.Fs } {
     provide { std.sys.Stdio.Capture } {
-        let code = exec(args, "2026-01-02T03:04:05Z")
+        // No command line in these tests is expected to start a server: 255 would say one did.
+        let code: u8 = match step(args, "2026-01-02T03:04:05Z") {
+            .Exit(c) => c,
+            .Serve { .. } => 255,
+        }
         Ran { code, out: std.sys.Stdio.Capture.stdout_text() ?? "?", err: std.sys.Stdio.Capture.stderr_text() ?? "?" }
     }
 }
@@ -157,5 +161,76 @@ test "a command line that makes no sense exits with 2, and help with 0" {
             let r = ran(args)
             assert r.code == 2 && r.out == "" && r.err.len() > 0
         }
+    }
+}
+
+/// The server a `serve` command line prepares.
+priv fn serving(args: Vec<str>) -> endpoint.Server needs { std.sys.Fs } fails { pipeline.Failure } {
+    provide { std.sys.Stdio.Capture } {
+        match step(args, "2026-01-02T03:04:05Z") {
+            .Serve { server, .. } => server,
+            .Exit(code) => fail pipeline.Failure { msg: "exit $code: ${std.sys.Stdio.Capture.stderr_text() ?? "?"}" },
+        }
+    }
+}
+
+/// The port and the body limit a `serve` command line asks for; zeros when it does not serve.
+priv fn listening(args: Vec<str>) -> (u16, u64) needs { std.sys.Fs } {
+    provide { std.sys.Stdio.Capture } {
+        match step(args, "2026-01-02T03:04:05Z") {
+            .Serve { port, max_body, .. } => (port, max_body),
+            .Exit(_) => (0, 0),
+        }
+    }
+}
+
+priv fn asked(mut s: endpoint.Server, query: str) -> str {
+    let encoded: str = ""
+    std.url.encode_component(mut encoded, query)
+    endpoint.answer(mut s, endpoint.Ask { method: "GET", path: "/sparql", query: "query=$encoded", accept: "text/tab-separated-values" }).body
+}
+
+test "serve prepares a read-only server unless told otherwise" {
+    provide { std.sys.MemFs } {
+        pipeline.write_file("/d/data.ttl", DATA)?
+        let plain = serving(["serve", "/d/data.ttl"])?
+        assert !plain.settings.allow_update && !plain.settings.reason && plain.settings.max_rows == 1000000
+        assert asked(mut plain, "SELECT ?x WHERE { ?x a <http://e/Animal> }") == "?x\n"
+        let refused = endpoint.answer(mut plain, endpoint.Ask { method: "POST", path: "/update", content_type: "application/sparql-update", body: "CLEAR ALL" })
+        assert refused.status == 403 && plain.kg.st.len() == 3
+
+        let open = serving(["serve", "/d/data.ttl", "--reason", "--allow-update", "--max-rows", "7"])?
+        assert open.settings.allow_update && open.settings.reason && open.settings.max_rows == 7
+        assert asked(mut open, "SELECT ?x WHERE { ?x a <http://e/Animal> }") == "?x\n<http://e/rex>\n"
+        let done = endpoint.answer(mut open, endpoint.Ask { method: "POST", path: "/update", content_type: "application/sparql-update", body: "INSERT DATA { <http://e/tom> a <http://e/Dog> }" })
+        assert done.status == 204
+        assert asked(mut open, "SELECT ?x WHERE { ?x a <http://e/Animal> } ORDER BY ?x") == "?x\n<http://e/rex>\n<http://e/tom>\n"
+
+        assert listening(["serve", "/d/data.ttl", "--port", "8123", "--max-body", "99"]) == (8123, 99)
+        assert listening(["serve", "/d/data.ttl"]) == (3030, 8388608)
+    }
+}
+
+test "serve over a pipeline reasons the way the pipeline does, its own rules included" {
+    provide { std.sys.Host } {
+        let s = serving(["serve", "-p", "demo/pipeline.toml", "--allow-update"])?
+        assert s.settings.reason && s.settings.reasoning.rules.len() > 0 && s.settings.reasoning.max_inferred == 100000
+        let before = pipeline.read_file("demo/expected/airport-links.tsv")?
+        assert asked(mut s, pipeline.read_file("demo/queries/airport-links.rq")?) == before
+        // A change runs the pipeline's rules again: nothing inferred is lost.
+        let done = endpoint.answer(mut s, endpoint.Ask { method: "POST", path: "/update", content_type: "application/sparql-update", body: "INSERT DATA { <http://e/a> <http://e/p> 1 }" })
+        assert done.status == 204
+        assert asked(mut s, pipeline.read_file("demo/queries/airport-links.rq")?) == before
+    }
+}
+
+test "serve says what is wrong with its files or flags and does not start" {
+    provide { std.sys.MemFs } {
+        pipeline.write_file("/d/bad.ttl", "<http://e/a> <http://e/p> .")?
+        let bad = ran(["serve", "/d/bad.ttl"])
+        assert bad.code == 1 && bad.err.starts_with("bonto: /d/bad.ttl:1:") && bad.out == ""
+        assert ran(["serve", "/d/none.ttl"]).code == 1
+        let flag = ran(["serve", "/d/bad.ttl", "--port", "70000"])
+        assert flag.code == 2 && flag.err.contains("--port")
     }
 }

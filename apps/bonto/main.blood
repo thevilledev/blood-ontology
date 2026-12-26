@@ -87,6 +87,26 @@ pub enum Cmd {
         @cli.Command(help: "Write expected answers that are missing or different from the actual ones")
         bless: bool,
     },
+    @cli.Command(help: "Serve a graph over HTTP on this machine only: SPARQL queries, updates, graphs")
+    Serve {
+        input: Input,
+        @cli.Command(last_wins: true, default: "3030", value_name: "PORT", help: "The port to listen on, on 127.0.0.1")
+        port: u16,
+        @cli.Command(long: "allow-update", help: "Accept SPARQL updates and graph writes (default: read-only)")
+        allow_update: bool,
+        @cli.Command(help: "Run the OWL 2 RL rules, and again after each change")
+        reason: bool,
+        @cli.Command(long: "max-rows", last_wins: true, default: "1000000", value_name: "N", help: "Refuse a query that produces more than N rows in all (0: no limit)")
+        max_rows: u64,
+        @cli.Command(long: "max-body", last_wins: true, default: "8388608", value_name: "BYTES", help: "The largest request body accepted")
+        max_body: u64,
+    },
+}
+
+/// What a command line leads to: an exit status, or a server to run.
+pub enum Next {
+    Exit(u8)
+    Serve { server: endpoint.Server, port: u16, max_body: u64 }
 }
 
 /// RDF, SPARQL and OWL 2 RL from the command line.
@@ -166,11 +186,29 @@ priv fn part_named(name: str) -> pipeline.Part fails { pipeline.Failure } {
     fail pipeline.Failure { msg: "unknown part `$name`: choose inferred, stated or all" }
 }
 
-/// Runs one command. `now` is what `NOW()` answers in a query.
-priv fn run_command(c: Cli, now: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { pipeline.Failure } {
+/// The server a `serve` command line describes: the graph loaded, reasoned over if asked
+/// or if the pipeline says so, and the settings.
+priv fn server_of(input: Input, allow_update: bool, reason: bool, max_rows: u64) -> endpoint.Server needs { std.sys.Fs } fails { pipeline.Failure } {
+    let kg = pipeline.Kg.new()
+    let how = pipeline.Reasoning {}
+    if input.pipeline is .Some(path) {
+        // After a change the rules run again the way the pipeline ran them.
+        let (config, dir) = pipeline.read_config(path)?
+        if config.reason { how = pipeline.reasoning_of(config, dir)? }
+    }
+    open(input, mut kg)?
+    if reason && kg.report is .None { kg.reason(how)? }
+    let reasons = kg.report is .Some(_)
+    endpoint.Server { kg, settings: endpoint.Settings { allow_update, max_rows, reason: reasons, reasoning: how } }
+}
+
+/// Runs one command, or prepares the server for `serve`. `now` is what `NOW()` answers in a
+/// query.
+priv fn run_command(c: Cli, now: str) -> Next needs { std.sys.Fs, std.sys.Stdio } fails { pipeline.Failure } {
     let kg = pipeline.Kg.new()
     match c.cmd {
-        .Parse { input } => return parse_files(input)?,
+        .Serve { input, port, allow_update, reason, max_rows, max_body } => return .Serve { server: server_of(input, allow_update, reason, max_rows)?, port, max_body },
+        .Parse { input } => return .Exit(parse_files(input)?),
         .Convert { input, to, output } => {
             open(input, mut kg)?
             let format = syntax(to, output, .NQuads)?
@@ -192,7 +230,7 @@ priv fn run_command(c: Cli, now: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } 
             let found = kg.consistency()
             if found != "consistent\n" {
                 std.sys.Stdio.eprintln(found.trim_end())
-                if strict { return 1 }
+                if strict { return .Exit(1) }
             }
         }
         .Query { input, query, file, reason, format, output } => {
@@ -229,28 +267,59 @@ priv fn run_command(c: Cli, now: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } 
         .Run { pipeline: path, bless } => {
             let o = pipeline.run_file(path, bless, mut kg)?
             print(o.summary())?
-            if !o.ok() { return 1 }
+            if !o.ok() { return .Exit(1) }
         }
     }
-    0
+    .Exit(0)
 }
 
-/// Runs `bonto` on the words of a command line, the program's name left out.
-pub fn exec(words: Vec<str>, now: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+/// What the words of a command line lead to, the program's name left out. Everything but
+/// `serve` is done here; a server is handed back for `main` to run, since only it holds
+/// the network.
+pub fn step(words: Vec<str>, now: str) -> Next needs { std.sys.Fs, std.sys.Stdio } {
     let c: Cli = try { cli.parse_versioned<Cli>("bonto", VERSION, words)? } catch {
-        u => return cli.report(u),
+        u => return .Exit(cli.report(u)),
     }
     try { run_command(c, now)? } catch {
         pipeline.Failure { msg } => {
             std.sys.Stdio.eprintln("bonto: $msg")
-            1
+            .Exit(1)
+        }
+    }
+}
+
+/// Serves until the process is stopped. Binds 127.0.0.1 only.
+priv fn serve(move server: endpoint.Server, port: u16, max_body: u64) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let mode = if server.settings.allow_update { "updates allowed" } else { "read-only" }
+    let rules = if server.settings.reason { ", OWL 2 RL rules on" } else { "" }
+    std.sys.Stdio.eprintln("bonto: serving ${server.kg.st.len()} statements at http://127.0.0.1:$port/sparql ($mode$rules)")
+    provide { endpoint.Sparql(move server) } {
+        try {
+            http.serve_with(port, http.ServeOptions { config: http.Config { max_body } }, { _ => .Continue })?
+            0
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("bonto: cannot serve on port $port: $kind")
+                1
+            }
+            http.RouteConflict.Duplicate { .. } => {
+                std.sys.Stdio.eprintln("bonto: two routes of the endpoint are the same")
+                1
+            }
+            _ => {
+                std.sys.Stdio.eprintln("bonto: the routes of the endpoint clash")
+                1
+            }
         }
     }
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess, std.sys.Clock.Live } {
+    provide { std.sys.Host } {
         std.sys.Process.ignore_sigpipe()
-        exec(std.os.args(), std.time.format_rfc3339(std.sys.Clock.wall()))
+        match step(std.os.args(), std.time.format_rfc3339(std.sys.Clock.wall())) {
+            .Exit(code) => code,
+            .Serve { server, port, max_body } => serve(move server, port, max_body),
+        }
     }
 }

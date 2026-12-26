@@ -1,0 +1,398 @@
+/// The protocol, with no HTTP machinery: a request in plain values goes in and a reply in
+/// plain values comes out. `app.blood` puts it behind `http.App`.
+///
+/// - `/sparql` answers queries: SPARQL 1.1 Protocol, by GET or by POST.
+/// - `/update` applies update requests by POST, when the server allows changes.
+/// - `/data` reads and writes whole graphs: SPARQL 1.1 Graph Store HTTP Protocol.
+namespace endpoint
+
+/// How a server behaves.
+pub struct Settings {
+    /// Accept update requests and graph writes. Off, every change is refused with 403.
+    pub allow_update: bool = false
+    /// A query that produces more rows than this in all is refused; 0 for no limit.
+    pub max_rows: u64 = 1000000
+    /// Run the OWL 2 RL rules again after each change.
+    pub reason: bool = false
+    /// How the rules run.
+    pub reasoning: pipeline.Reasoning
+}
+
+/// A knowledge graph being served.
+pub struct Server {
+    pub kg: pipeline.Kg
+    pub settings: Settings
+}
+
+/// One request. Only what the protocols look at.
+pub struct Ask {
+    /// The method in upper case.
+    pub method: str
+    /// The path without the query string.
+    pub path: str
+    /// The query string, without the question mark and still encoded.
+    pub query: str = ""
+    /// The `Accept` header; empty when there is none.
+    pub accept: str = ""
+    /// The `Content-Type` header; empty when there is none.
+    pub content_type: str = ""
+    pub body: str = ""
+    /// What `NOW()` answers.
+    pub now: str = "1970-01-01T00:00:00Z"
+}
+
+/// One reply.
+@derive(Eq, Show)
+pub struct Reply {
+    pub status: u16
+    pub content_type: str = "text/plain; charset=utf-8"
+    pub body: str = ""
+    /// The methods the path takes, for a 405.
+    pub allow: str = ""
+}
+
+priv const JSON: str = "application/sparql-results+json"
+priv const XML: str = "application/sparql-results+xml"
+priv const CSV: str = "text/csv; charset=utf-8"
+priv const TSV: str = "text/tab-separated-values; charset=utf-8"
+priv const TURTLE: str = "text/turtle; charset=utf-8"
+priv const NTRIPLES: str = "application/n-triples"
+
+priv fn refuse(status: u16, why: str) -> Reply {
+    Reply { status, body: "$why\n" }
+}
+
+/// A media type without its parameters, in lower case: `Text/Turtle; charset=utf-8` is
+/// `text/turtle`.
+pub fn media_type(header: str) -> str {
+    let end = header.len()
+    for i in 0..header.len() {
+        if header.byte(i) == ';' {
+            end = i
+            break
+        }
+    }
+    let bare: str = header[0..end].trim().clone()
+    std.text.ascii_lower_str(bare)
+}
+
+/// The quality a media range gives a type: 1000 for `q=1`, 0 when the range does not match
+/// or says `q=0`. `rank` gets how exact the match was: 3 for the type itself, 2 for
+/// `type/*`, 1 for `*/*`.
+priv fn range_quality(range: str, offer: str, mut rank: u8) -> u64 {
+    let name = media_type(range)
+    rank = 0
+    if name == offer {
+        rank = 3
+    } else if name == "*/*" {
+        rank = 1
+    } else if name.ends_with("/*") && offer.starts_with(name[0..name.len() - 1]) {
+        rank = 2
+    }
+    if rank == 0 { return 0 }
+    let q: u64 = 1000
+    for part in std.text.split(range, ";") {
+        let p = part.trim()
+        if p.starts_with("q=") || p.starts_with("Q=") {
+            // Thousandths, read by hand: `0.8`, `1`, `0`, `.5`. Anything else counts as 1.
+            let digits: str = p[2..p.len()].trim().clone()
+            let whole: u64 = 0
+            let frac: u64 = 0
+            let scale: u64 = 100
+            let seen_dot = false
+            let ok = digits.len() > 0
+            for i in 0..digits.len() {
+                let b = digits.byte(i)
+                if b == '.' && !seen_dot {
+                    seen_dot = true
+                } else if b >= '0' && b <= '9' {
+                    if seen_dot {
+                        frac += (b - '0').to_u64() * scale
+                        scale /= 10
+                    } else {
+                        if whole < 10 { whole = whole * 10 + (b - '0').to_u64() }
+                    }
+                } else {
+                    ok = false
+                }
+            }
+            if ok { q = if whole >= 1 { 1000 } else { frac } }
+        }
+    }
+    q
+}
+
+/// Which of `offers` an `Accept` header likes best: the one with the highest quality, the
+/// earlier offer on a tie. The first offer when there is no header. `.None` when the header
+/// accepts none of them.
+pub fn negotiate(accept: str, offers: [str]) -> Option<u64> {
+    if accept.trim().len() == 0 { return .Some(0) }
+    let best: Option<u64> = .None
+    let best_q: u64 = 0
+    for i in 0..offers.len() {
+        // The most exact range that matches an offer decides its quality.
+        let quality: u64 = 0
+        let exactness: u8 = 0
+        for range in std.text.split(accept, ",") {
+            let rank: u8 = 0
+            let q = range_quality(range, offers[i], mut rank)
+            if rank > exactness {
+                exactness = rank
+                quality = q
+            }
+        }
+        if quality > best_q {
+            best_q = quality
+            best = .Some(i)
+        }
+    }
+    best
+}
+
+/// Every value a form or query string gives a name.
+priv fn values_of(pairs: [(str, str)], name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for (key, value) in pairs {
+        if key == name { out.push(value.clone()) }
+    }
+    out
+}
+
+priv fn has(pairs: [(str, str)], name: str) -> bool {
+    for (key, _) in pairs {
+        if key == name { return true }
+    }
+    false
+}
+
+/// A description of the service, for a GET of `/sparql` with no query: SPARQL 1.1 Service
+/// Description.
+priv fn description(s: Server) -> str {
+    let out: str = "@prefix sd: <http://www.w3.org/ns/sparql-service-description#> .\n@prefix format: <http://www.w3.org/ns/formats/> .\n\n[] a sd:Service ;\n"
+    out.push(if s.settings.allow_update { "    sd:supportedLanguage sd:SPARQL11Query , sd:SPARQL11Update ;\n" } else { "    sd:supportedLanguage sd:SPARQL11Query ;\n" })
+    out.push("    sd:resultFormat format:SPARQL_Results_JSON , format:SPARQL_Results_XML , format:SPARQL_Results_CSV , format:SPARQL_Results_TSV , format:Turtle , format:N-Triples ;\n")
+    if s.settings.reason { out.push("    sd:defaultEntailmentRegime <http://www.w3.org/ns/entailment/OWL-RL> ;\n") }
+    out.push("    sd:feature sd:UnionDefaultGraph .\n")
+    out
+}
+
+priv fn check_graphs(names: [str], what: str) -> Option<Reply> {
+    for name in names {
+        if !iri.is_absolute(name) { return .Some(refuse(400, "$what `$name` is not an absolute IRI")) }
+    }
+    .None
+}
+
+/// Answers a query request: SPARQL 1.1 Protocol, section 2.1.
+priv fn query_request(s: Server, a: Ask) -> Reply {
+    let fields: Vec<(str, str)> = []
+    let direct: Option<str> = .None
+    if a.method == "GET" {
+        if a.query.len() == 0 { return Reply { status: 200, content_type: TURTLE, body: description(s) } }
+        fields = http.Form.parse(a.query)
+    } else if a.method == "POST" {
+        let kind = media_type(a.content_type)
+        if kind == "application/x-www-form-urlencoded" {
+            fields = http.Form.parse(a.body)
+        } else if kind == "application/sparql-query" {
+            fields = http.Form.parse(a.query)
+            direct = .Some(a.body.clone())
+        } else {
+            return refuse(415, "a query is posted as application/sparql-query or as application/x-www-form-urlencoded")
+        }
+    } else {
+        return Reply { status: 405, body: "a query is sent by GET or POST\n", allow: "GET, HEAD, POST" }
+    }
+    if has(fields, "update") { return refuse(400, "this is the query endpoint: send updates to /update") }
+    let texts = values_of(fields, "query")
+    let text: str = match direct {
+        .Some(body) => {
+            if texts.len() > 0 { return refuse(400, "the query is the body: do not also give a query parameter") }
+            body
+        }
+        .None => {
+            if texts.len() == 0 { return refuse(400, "the request has no query parameter") }
+            if texts.len() > 1 { return refuse(400, "the request has more than one query parameter") }
+            texts[0].clone()
+        }
+    }
+    let defaults = values_of(fields, "default-graph-uri")
+    let named = values_of(fields, "named-graph-uri")
+    if check_graphs(defaults, "default-graph-uri") is .Some(bad) { return bad }
+    if check_graphs(named, "named-graph-uri") is .Some(bad) { return bad }
+
+    let q = try { sparql.parse_query(text, "")? } catch {
+        rdf.io.SyntaxError { line, col, msg } => return refuse(400, "$line:$col: $msg"),
+    }
+    // A dataset named in the request takes the place of the one the query names.
+    if defaults.len() > 0 || named.len() > 0 {
+        q.default_graphs = defaults
+        q.named_graphs = named
+    }
+    let table = q.form is .Select || q.form is .Ask
+    let format: pipeline.ResultFormat = .Json
+    let content_type = JSON
+    if table {
+        let .Some(pick) = negotiate(a.accept, ["application/sparql-results+json", "application/sparql-results+xml", "text/csv", "text/tab-separated-values", "application/json", "application/xml"]) else {
+            return refuse(406, "the answer is a table: accept application/sparql-results+json, application/sparql-results+xml, text/csv or text/tab-separated-values")
+        }
+        if pick == 1 || pick == 5 {
+            format = .Xml
+            content_type = XML
+        } else if pick == 2 {
+            format = .Csv
+            content_type = CSV
+        } else if pick == 3 {
+            format = .Tsv
+            content_type = TSV
+        }
+    } else {
+        let .Some(pick) = negotiate(a.accept, ["text/turtle", "application/n-triples", "text/plain"]) else {
+            return refuse(406, "the answer is a graph: accept text/turtle or application/n-triples")
+        }
+        format = if pick == 0 { .Turtle } else { .NTriples }
+        content_type = if pick == 0 { TURTLE } else { NTRIPLES }
+    }
+    let options = sparql.Options { now: a.now.clone(), union_default: true, max_rows: s.settings.max_rows }
+    let answer = try { sparql.run_query(s.kg.st, q, options)? } catch {
+        // The query is well formed but was not answered: a limit, or a mistake only found
+        // while running. The protocol calls this a refused request.
+        sparql.QueryError { msg } => return refuse(500, "the query was refused: $msg"),
+    }
+    let body = try { pipeline.render(answer, format, s.kg.prefixes)? } catch {
+        pipeline.Failure { msg } => return refuse(500, msg),
+    }
+    Reply { status: 200, content_type, body }
+}
+
+/// Brings the inferred graph up to date after a change, when the server reasons.
+priv fn after_change(mut s: Server) -> Option<Reply> {
+    if !s.settings.reason { return .None }
+    try {
+        s.kg.reason(s.settings.reasoning)?
+        .None
+    } catch {
+        pipeline.Failure { msg } => {
+            // The change stands, but nothing inferred can be trusted: drop it all.
+            s.kg.forget()
+            .Some(refuse(500, "the change was made, but the rules did not finish and nothing is inferred now: $msg"))
+        }
+    }
+}
+
+/// Applies an update request: SPARQL 1.1 Protocol, section 2.2.
+priv fn update_request(mut s: Server, a: Ask) -> Reply {
+    if a.method != "POST" { return Reply { status: 405, body: "an update is sent by POST\n", allow: "POST" } }
+    if !s.settings.allow_update { return refuse(403, "this server is read-only") }
+    let kind = media_type(a.content_type)
+    let fields: Vec<(str, str)> = []
+    let text: str = ""
+    if kind == "application/x-www-form-urlencoded" {
+        fields = http.Form.parse(a.body)
+        let texts = values_of(fields, "update")
+        if texts.len() == 0 { return refuse(400, "the request has no update parameter") }
+        if texts.len() > 1 { return refuse(400, "the request has more than one update parameter") }
+        text = texts[0].clone()
+    } else if kind == "application/sparql-update" {
+        fields = http.Form.parse(a.query)
+        text = a.body.clone()
+    } else {
+        return refuse(415, "an update is posted as application/sparql-update or as application/x-www-form-urlencoded")
+    }
+    if has(fields, "using-graph-uri") || has(fields, "using-named-graph-uri") { return refuse(400, "using-graph-uri and using-named-graph-uri are not supported: write USING in the request") }
+    let options = sparql.Options { now: a.now.clone(), union_default: true, max_rows: s.settings.max_rows }
+    let request = try { sparql.parse_update(text, "")? } catch {
+        rdf.io.SyntaxError { line, col, msg } => return refuse(400, "$line:$col: $msg"),
+    }
+    // No documents are handed over: a server fetches nothing, so LOAD fails unless SILENT.
+    try { sparql.apply_update(mut s.kg.st, request, options, [])? } catch {
+        sparql.QueryError { msg } => return refuse(500, "the update was refused and nothing was changed: $msg"),
+    }
+    if after_change(mut s) is .Some(problem) { return problem }
+    Reply { status: 204, body: "" }
+}
+
+/// Reads or writes one graph: SPARQL 1.1 Graph Store HTTP Protocol.
+priv fn graph_request(mut s: Server, a: Ask) -> Reply {
+    let fields = http.Form.parse(a.query)
+    let names = values_of(fields, "graph")
+    let wants_default = has(fields, "default")
+    if wants_default == (names.len() > 0) || names.len() > 1 { return refuse(400, "name one graph: ?default or ?graph=<IRI>") }
+    let name: str = if wants_default { "" } else { names[0].clone() }
+    if !wants_default && !iri.is_absolute(name) { return refuse(400, "graph `$name` is not an absolute IRI") }
+    let id: Option<rdf.TermId> = if wants_default { .Some(rdf.DEFAULT_GRAPH) } else { s.kg.st.dict.find_iri(name) }
+    // The default graph always exists; a named graph exists while it holds a triple.
+    let exists = wants_default || match id {
+        .Some(g) => s.kg.st.has_graph(g),
+        .None => false,
+    }
+
+    if a.method == "GET" {
+        if !exists { return refuse(404, "there is no graph <$name>") }
+        let .Some(pick) = negotiate(a.accept, ["text/turtle", "application/n-triples", "text/plain"]) else { return refuse(406, "a graph is sent as text/turtle or application/n-triples") }
+        let part: pipeline.Part = if wants_default { .Default } else { .Graph(name) }
+        let body = try { pipeline.write_rdf(s.kg.dataset(part), if pick == 0 { .Turtle } else { .NTriples }, s.kg.prefixes)? } catch {
+            pipeline.Failure { msg } => return refuse(500, msg),
+        }
+        return Reply { status: 200, content_type: if pick == 0 { TURTLE } else { NTRIPLES }, body }
+    }
+    if a.method != "PUT" && a.method != "POST" && a.method != "DELETE" { return Reply { status: 405, body: "a graph is read by GET and written by PUT, POST or DELETE\n", allow: "GET, HEAD, PUT, POST, DELETE" } }
+    if !s.settings.allow_update { return refuse(403, "this server is read-only") }
+    if name == s.kg.inferred_graph { return refuse(403, "<$name> holds what the rules infer and is not written by hand") }
+
+    if a.method == "DELETE" {
+        if !exists { return refuse(404, "there is no graph <$name>") }
+        if id is .Some(g) {
+            let _ = s.kg.st.clear_graph(g)
+        }
+        if after_change(mut s) is .Some(problem) { return problem }
+        return Reply { status: 204, body: "" }
+    }
+
+    let kind = media_type(a.content_type)
+    let format: pipeline.Format = if kind == "text/turtle" {
+        .Turtle
+    } else if kind == "application/n-triples" {
+        .NTriples
+    } else if kind == "application/rdf+xml" {
+        .RdfXml
+    } else {
+        return refuse(415, "a graph is sent as text/turtle, application/n-triples or application/rdf+xml")
+    }
+    // Read the body into a graph of its own first: a body that does not parse changes nothing.
+    let incoming = pipeline.Kg.new()
+    let _ = try { incoming.load_text(a.body, format, name, "", "body")? } catch {
+        pipeline.Failure { msg } => return refuse(400, msg),
+    }
+    if a.method == "PUT" {
+        if id is .Some(g) {
+            let _ = s.kg.st.clear_graph(g)
+        }
+    }
+    let into = if wants_default { rdf.DEFAULT_GRAPH } else { s.kg.st.dict.iri(name) }
+    let _ = s.kg.st.add_dataset_into(incoming.dataset(.Default), into)
+    if after_change(mut s) is .Some(problem) { return problem }
+    Reply { status: if exists { 204 } else { 201 }, body: "" }
+}
+
+priv const HELP: str = "A SPARQL endpoint.
+
+GET  /sparql?query=...      answer a query (SPARQL 1.1 Protocol); POST works too
+GET  /sparql                describe the service
+POST /update                apply an update, when the server allows changes
+GET  /data?default          read the default graph (SPARQL 1.1 Graph Store Protocol)
+GET  /data?graph=<IRI>      read a named graph; PUT, POST and DELETE write one
+"
+
+/// Answers one request. Never fails and never traps: whatever is wrong with a request comes
+/// back as a reply with a 4xx or 5xx status and a line of text saying what.
+pub fn answer(mut s: Server, a: Ask) -> Reply {
+    if a.path == "/sparql" { return query_request(s, a) }
+    if a.path == "/update" { return update_request(mut s, a) }
+    if a.path == "/data" { return graph_request(mut s, a) }
+    if a.path == "/" || a.path == "" {
+        if a.method != "GET" { return Reply { status: 405, body: "this page is read by GET\n", allow: "GET, HEAD" } }
+        return Reply { status: 200, body: HELP }
+    }
+    refuse(404, "there is nothing at ${a.path}: try /sparql, /update or /data")
+}
