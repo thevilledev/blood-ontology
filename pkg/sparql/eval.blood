@@ -44,10 +44,11 @@ priv struct Run {
     matchers: std.SecureMap<str, regex.Matcher>
     /// The message of a failure inside an `EXISTS`, which an expression cannot raise itself.
     failed: str = ""
-    /// Counts rows that expressions are evaluated for, so `BNODE("x")` is per row.
+    /// The row a `BIND` or `SELECT` expression is evaluated for. `BNODE("x")` names one node
+    /// per row, shared by every expression of a run of such bindings; `labels` holds them
+    /// under row and string, and empties when any other operator finishes.
     tick: u64 = 0
     labels: Map<str, rdf.TermId>
-    labels_tick: u64 = 0
 }
 
 priv fn too_many() -> QueryError { QueryError { msg: "the query produced more rows than its limit allows" } }
@@ -100,7 +101,6 @@ priv fn eval(plan: Plan, mut run: Run, st: rdf.store.Store, op: u32) -> Table fa
             let t = eval(plan, mut run, st, input)?
             let kept = empty_table(t.width)
             for i in 0..t.rows {
-                run.tick += 1
                 if passes(plan, mut run, st, conds, row_of(t, i)) { push_row(mut kept, row_of(t, i)) }
             }
             kept
@@ -121,7 +121,7 @@ priv fn eval(plan: Plan, mut run: Run, st: rdf.store.Store, op: u32) -> Table fa
         .Extend { input, var, expr } => {
             let t = eval(plan, mut run, st, input)?
             for i in 0..t.rows {
-                run.tick += 1
+                run.tick = i
                 let value = eval_expr(plan, mut run, st, expr, row_of(t, i))
                 if value is .Some(v) { t.cells[i * t.width + var.to_u64()] = to_id(mut run, st, v).raw }
             }
@@ -171,6 +171,7 @@ priv fn eval(plan: Plan, mut run: Run, st: rdf.store.Store, op: u32) -> Table fa
         }
     }
     if run.failed.len() > 0 { fail QueryError { msg: run.failed.clone() } }
+    if run.labels.len() > 0 && !(plan.ops[op.to_u64()] is .Extend { .. }) { run.labels = Map.new() }
     charge(mut run, out.rows)?
     out
 }
@@ -222,7 +223,6 @@ priv fn left_join_leaf(plan: Plan, mut run: Run, st: rdf.store.Store, move left:
         let found = eval_leaf(plan, mut run, st, right, one)?
         let kept: u64 = 0
         for j in 0..found.rows {
-            run.tick += 1
             if passes(plan, mut run, st, filter, row_of(found, j)) {
                 push_row(mut out, row_of(found, j))
                 kept += 1

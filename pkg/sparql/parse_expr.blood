@@ -3,24 +3,37 @@ namespace sparql
 
 priv fn call2(f: Func, move a: Expr, move b: Expr) -> Expr { .Call { f, args: [a, b] } }
 
+/// Counts one more operator of a chain such as `a + b + c`. Each makes the expression tree
+/// one level deeper, so it uses up nesting depth like a bracket does; `grown` remembers how
+/// much to give back once the chain ends.
+priv fn grow(mut p: Parser, mut grown: u64) fails { rdf.io.SyntaxError } {
+    enter(mut p)?
+    grown += 1
+}
+
 /// `Expression`: the `||` level, the loosest.
 priv fn expression(mut p: Parser) -> Expr fails { rdf.io.SyntaxError } {
     enter(mut p)?
     let left = and_expression(mut p)?
+    let grown: u64 = 0
     while take_punct(mut p, "||") {
+        grow(mut p, mut grown)?
         let right = and_expression(mut p)?
         left = call2(.Or, move left, move right)
     }
-    p.depth -= 1
+    p.depth -= 1 + grown
     left
 }
 
 priv fn and_expression(mut p: Parser) -> Expr fails { rdf.io.SyntaxError } {
     let left = relational(mut p)?
+    let grown: u64 = 0
     while take_punct(mut p, "&&") {
+        grow(mut p, mut grown)?
         let right = relational(mut p)?
         left = call2(.And, move left, move right)
     }
+    p.depth -= grown
     left
 }
 
@@ -68,14 +81,18 @@ priv fn relational(mut p: Parser) -> Expr fails { rdf.io.SyntaxError } {
 
 priv fn additive(mut p: Parser) -> Expr fails { rdf.io.SyntaxError } {
     let left = multiplicative(mut p)?
+    let grown: u64 = 0
     loop {
         if take_punct(mut p, "+") {
+            grow(mut p, mut grown)?
             let right = multiplicative(mut p)?
             left = call2(.Add, move left, move right)
         } else if take_punct(mut p, "-") {
+            grow(mut p, mut grown)?
             let right = multiplicative(mut p)?
             left = call2(.Sub, move left, move right)
         } else if (kind(p) == .Integer || kind(p) == .Decimal || kind(p) == .Double) && p.tokens[p.pos].signed {
+            grow(mut p, mut grown)?
             // `?a -1` reads as a signed number; here it means subtraction.
             let k = kind(p)
             let datatype = if k == .Integer { XSD_INTEGER } else if k == .Decimal { XSD_DECIMAL } else { XSD_DOUBLE }
@@ -85,9 +102,11 @@ priv fn additive(mut p: Parser) -> Expr fails { rdf.io.SyntaxError } {
             advance(mut p)
             loop {
                 if take_punct(mut p, "*") {
+                    grow(mut p, mut grown)?
                     let more = unary(mut p)?
                     right = call2(.Mul, move right, move more)
                 } else if take_punct(mut p, "/") {
+                    grow(mut p, mut grown)?
                     let more = unary(mut p)?
                     right = call2(.Div, move right, move more)
                 } else {
@@ -99,22 +118,27 @@ priv fn additive(mut p: Parser) -> Expr fails { rdf.io.SyntaxError } {
             break
         }
     }
+    p.depth -= grown
     left
 }
 
 priv fn multiplicative(mut p: Parser) -> Expr fails { rdf.io.SyntaxError } {
     let left = unary(mut p)?
+    let grown: u64 = 0
     loop {
         if take_punct(mut p, "*") {
+            grow(mut p, mut grown)?
             let right = unary(mut p)?
             left = call2(.Mul, move left, move right)
         } else if take_punct(mut p, "/") {
+            grow(mut p, mut grown)?
             let right = unary(mut p)?
             left = call2(.Div, move left, move right)
         } else {
             break
         }
     }
+    p.depth -= grown
     left
 }
 
@@ -129,6 +153,8 @@ priv fn unary(mut p: Parser) -> Expr fails { rdf.io.SyntaxError } {
 priv fn call_starts(p: Parser) -> bool {
     let k = kind(p)
     if k == .Iri || k == .PName { return true }
+    // The clauses that can follow a list of expressions and open with a bracket themselves.
+    if at_word(p, "HAVING") || at_word(p, "VALUES") { return false }
     k == .Word && !at_word(p, "true") && !at_word(p, "false") && p.tokens[p.pos + 1].kind == .Punct && p.tokens[p.pos + 1].text == "(" || at_word(p, "NOT") || at_word(p, "EXISTS")
 }
 

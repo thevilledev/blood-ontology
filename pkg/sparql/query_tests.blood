@@ -8,15 +8,11 @@ priv const DATA: str = "@prefix : <http://example.org/> .
 :g1 { :dave :knows :alice . }
 "
 
-priv fn store() -> rdf.store.Store {
+priv fn store() -> rdf.store.Store fails { rdf.io.SyntaxError } {
     let st = rdf.store.Store.new()
-    try {
-        let ds = rdf.Dataset.new()
-        let _ = rdf.io.parse_trig(DATA, "http://example.org/", mut ds)?
-        let _ = st.add_dataset(ds)
-    } catch {
-        rdf.io.SyntaxError { .. } => {}
-    }
+    let ds = rdf.Dataset.new()
+    let _ = rdf.io.parse_trig(DATA, "http://example.org/", mut ds)?
+    let _ = st.add_dataset(ds)
     st
 }
 
@@ -56,17 +52,17 @@ priv fn rows_of(st: rdf.store.Store, text: str) -> str {
 }
 
 test "a basic graph pattern with a filter and ordering" {
-    let st = store()
+    let st = store()?
     assert rows_of(st, "PREFIX : <http://example.org/> SELECT ?s ?a WHERE { ?s :age ?a FILTER(?a > 26) } ORDER BY DESC(?a)") == "<http://example.org/carol> \"41\"^^<http://www.w3.org/2001/XMLSchema#integer>\n<http://example.org/alice> \"30\"^^<http://www.w3.org/2001/XMLSchema#integer>\n"
 }
 
 test "optional leaves a variable unbound" {
-    let st = store()
+    let st = store()?
     assert rows_of(st, "PREFIX : <http://example.org/> SELECT ?s ?n WHERE { ?s :age ?a OPTIONAL { ?s :name ?n } } ORDER BY ?a") == "<http://example.org/bob> \"Bob\"@en\n<http://example.org/alice> \"Alice\"\n<http://example.org/carol> -\n"
 }
 
 test "aggregates, paths, graphs and ask" {
-    let st = store()
+    let st = store()?
     assert rows_of(st, "PREFIX : <http://example.org/> SELECT (SUM(?a) AS ?total) (COUNT(*) AS ?n) WHERE { ?s :age ?a }") == "\"96\"^^<http://www.w3.org/2001/XMLSchema#integer> \"3\"^^<http://www.w3.org/2001/XMLSchema#integer>\n"
     assert rows_of(st, "PREFIX : <http://example.org/> SELECT ?x WHERE { :alice :knows+ ?x } ORDER BY ?x") == "<http://example.org/bob>\n<http://example.org/carol>\n"
     assert rows_of(st, "PREFIX : <http://example.org/> SELECT ?g ?s WHERE { GRAPH ?g { ?s :knows :alice } }") == "<http://example.org/g1> <http://example.org/dave>\n"

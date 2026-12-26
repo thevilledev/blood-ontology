@@ -114,3 +114,22 @@ test "casts truncate to integer and refuse what has no exact value" {
     assert cast_of("2", .Integer, .Double) == "2.0E0"
     assert cast_of("0.5", .Double, .Decimal) == "0.5"
 }
+
+test "casting a number to a string follows XPath" {
+    assert cast_text("1.0", .Decimal) == "1"
+    assert cast_text("-2.50", .Decimal) == "-2.5"
+    assert cast_text("0E1", .Double) == "0"
+    assert cast_text("1.25", .Float) == "1.25"
+    assert cast_text("-7.875", .Double) == "-7.875"
+    assert cast_text("123456", .Double) == "123456"
+    assert cast_text("0.000001", .Double) == "0.000001"
+    assert cast_text("1e6", .Double) == "1.0E6"
+    assert cast_text("1e-7", .Double) == "1.0E-7"
+}
+
+priv fn cast_text(lexical: str, kind: NumberKind) -> str {
+    match parse_number(lexical, kind) {
+        .Some(n) => n.xpath_text(),
+        .None => "invalid",
+    }
+}

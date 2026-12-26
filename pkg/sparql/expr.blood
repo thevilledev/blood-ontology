@@ -181,6 +181,8 @@ priv fn value_equal(run: Run, st: rdf.store.Store, a: Value, b: Value) -> Option
     let la = literal_of(run, st, a)?
     let lb = literal_of(run, st, b)?
     let ca = category(la)
+    // A language-tagged string is never equal to a literal without a tag.
+    if (ca == .Lang) != (category(lb) == .Lang) { return .Some(false) }
     if ca == category(lb) {
         if ca == .String { return .Some(la.lexical == lb.lexical) }
         if ca == .Lang { return .Some(la.lexical == lb.lexical && la.lang == lb.lang) }
@@ -429,13 +431,10 @@ priv fn apply(mut run: Run, st: rdf.store.Store, f: Func, a: Vec<Value>) -> Opti
             let s = string_of(run, st, a[0])?
             if s.lang.len() > 0 { return .None }
             // The same string names the same node within one row and a new one in the next.
-            if run.labels_tick != run.tick {
-                run.labels = Map.new()
-                run.labels_tick = run.tick
-            }
-            if run.labels.lookup_str(s.text) is .Some(id) { return .Some(.Term(id)) }
+            let key = "${run.tick} ${s.text}"
+            if run.labels.lookup_str(key) is .Some(id) { return .Some(.Term(id)) }
             let id = fresh_blank(mut run.terms, st.dict)
-            run.labels.insert(s.text, id)
+            run.labels.insert(key, id)
             .Some(.Term(id))
         }
         .Rand => .Some(.Number(.Double((next_random(mut run) >> 11).to_f64() / 9007199254740992.0))),
@@ -582,7 +581,9 @@ priv fn cast(run: Run, st: rdf.store.Store, name: str, v: Value) -> Option<Value
     let to: view str = name[XSD.len()..]
     if to == "string" {
         if kind_of(run, st, v) == .Iri { return .Some(plain(iri_text(run, st, v))) }
+        if as_number(run, st, v) is .Some(n) { return .Some(plain(n.xpath_text())) }
         let lit = literal_of(run, st, v)?
+        if lit.datatype == XSD_BOOLEAN && parse_bool(lit.lexical) is .Some(b) { return .Some(plain(if b { "true" } else { "false" })) }
         return .Some(plain(lit.lexical))
     }
     let lit = literal_of(run, st, v)?

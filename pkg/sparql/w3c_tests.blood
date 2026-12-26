@@ -4,17 +4,20 @@ namespace sparql
 priv const ROOT: str = "third_party/rdf-tests/sparql"
 priv const ROOT_IRI: str = "http://example.org/rdf-tests/sparql/"
 priv const MF: str = "http://www.w3.org/2001/sw/DataAccess/tests/test-manifest#"
+priv const DAWGT: str = "http://www.w3.org/2001/sw/DataAccess/tests/test-dawg#"
 priv const QT: str = "http://www.w3.org/2001/sw/DataAccess/tests/test-query#"
 
 priv struct Case {
     name: str
     /// The test class without its namespace, such as `QueryEvaluationTest`.
     kind: str
-    /// Paths under `ROOT`. `data` and `result` may be empty.
+    /// Paths under `ROOT`. `result` may be empty.
     query: str
-    data: str
+    data: Vec<str>
     graphs: Vec<str>
     result: str
+    /// False when the working group did not approve the test.
+    approved: bool
 }
 
 /// The path under `ROOT` that an IRI inside the suite names; empty for any other term.
@@ -47,14 +50,32 @@ priv fn load_cases(dir: str) -> Vec<Case> needs { std.sys.Fs } fails { std.sys.I
     let _ = rdf.io.parse_turtle(manifest, "$ROOT_IRI$dir/manifest.ttl", mut ds)?
     let cases: Vec<Case> = []
     let .Some(rdf_type) = ds.dict.find_iri(rdf.vocab.RDF_TYPE) else { return cases }
+    // Only the tests the manifest lists under `mf:entries` count; others are parked there.
+    let listed: Set<u32> = Set.new()
+    if ds.dict.find_iri("${MF}entries") is .Some(entries) {
+        for q in ds.quads() {
+            if q.p == entries {
+                let cell = q.o
+                loop {
+                    let first = objects(ds, cell, rdf.vocab.RDF_FIRST)
+                    let rest = objects(ds, cell, rdf.vocab.RDF_REST)
+                    if first.len() == 0 || rest.len() == 0 { break }
+                    let _ = listed.insert(first[0].raw)
+                    cell = rest[0]
+                }
+            }
+        }
+    }
     for q in ds.quads() {
         let class: view str = ds.dict.value(q.o)
-        if q.p == rdf_type && class.starts_with(MF) && class.contains("Test") {
+        if q.p == rdf_type && class.starts_with(MF) && class.contains("Test") && listed.contains(q.s.raw) {
             let subject: view str = ds.dict.value(q.s)
             let hash = subject.find("#") ?? 0
             let name: view str = subject[hash + 1..]
             let kind: view str = class[MF.len()..]
-            let t = Case { name: name.to_owned(), kind: kind.to_owned(), query: "", data: "", graphs: [], result: first_path(ds, q.s, "${MF}result") }
+            let approval = objects(ds, q.s, "${DAWGT}approval")
+            let approved = approval.len() == 0 || ds.dict.value(approval[0]) == "${DAWGT}Approved"
+            let t = Case { name: name.to_owned(), kind: kind.to_owned(), query: "", data: [], graphs: [], result: first_path(ds, q.s, "${MF}result"), approved }
             let actions = objects(ds, q.s, "${MF}action")
             if actions.len() > 0 {
                 let action = actions[0]
@@ -62,7 +83,7 @@ priv fn load_cases(dir: str) -> Vec<Case> needs { std.sys.Fs } fails { std.sys.I
                     t.query = path_of(ds.dict, action)
                 } else {
                     t.query = first_path(ds, action, "${QT}query")
-                    t.data = first_path(ds, action, "${QT}data")
+                    for g in objects(ds, action, "${QT}data") { t.data.push(path_of(ds.dict, g)) }
                     for g in objects(ds, action, "${QT}graphData") { t.graphs.push(path_of(ds.dict, g)) }
                 }
             }
@@ -120,5 +141,14 @@ test "W3C SPARQL 1.1 query syntax suite" {
         let (wrong, ran) = syntax_failures(["sparql11/syntax-query"])?
         assert std.text.join(wrong, " ") == ""
         assert ran == 97
+    }
+}
+
+@tag("w3c")
+test "W3C SPARQL 1.1 federation syntax suite" {
+    provide { std.sys.Host } {
+        let (wrong, ran) = syntax_failures(["sparql11/syntax-fed"])?
+        assert std.text.join(wrong, " ") == ""
+        assert ran == 3
     }
 }

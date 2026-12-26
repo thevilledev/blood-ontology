@@ -134,8 +134,8 @@ priv fn element_vars(el: Pattern, mut scope: std.SecureMap<str, ()>) {
         .Triples(ts) => {
             for t in ts {
                 node_var(t.s, mut scope)
-                node_var(t.o, mut scope)
                 if t.p is .Var(v) { add_name(mut scope, v) }
+                node_var(t.o, mut scope)
             }
         }
         .Group(g) => visible_vars(g, mut scope),

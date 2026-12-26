@@ -1,0 +1,560 @@
+/// Runs the W3C query evaluation tests: loads each test's data, runs its query, and compares
+/// the outcome with the expected result file.
+namespace sparql
+
+priv const RS: str = "http://www.w3.org/2001/sw/DataAccess/tests/result-set#"
+
+/// What a result file says a query returns.
+priv struct Expected {
+    is_boolean: bool = false
+    boolean: bool = false
+    vars: Vec<str> = []
+    rows: Vec<Vec<Option<rdf.Term>>> = []
+}
+
+/// Why a test could not be judged.
+priv struct Skip {
+    why: str
+}
+
+priv fn column(mut e: Expected, name: str) -> u64 {
+    for i in 0..e.vars.len() {
+        if e.vars[i] == name { return i }
+    }
+    e.vars.push(name.clone())
+    for r in 0..e.rows.len() { e.rows[r].push(.None) }
+    e.vars.len() - 1
+}
+
+priv fn set_cell(mut e: Expected, name: str, move t: rdf.Term) {
+    let c = column(mut e, name)
+    let r = e.rows.len() - 1
+    while e.rows[r].len() < e.vars.len() { e.rows[r].push(.None) }
+    e.rows[r][c] = .Some(t)
+}
+
+priv fn new_row(mut e: Expected) {
+    let row: Vec<Option<rdf.Term>> = []
+    for _ in 0..e.vars.len() { row.push(.None) }
+    e.rows.push(row)
+}
+
+/// Reads the SPARQL Query Results XML Format.
+priv fn read_srx(text: str) -> Expected fails { xml.Error } {
+    let e = Expected {}
+    let s = xml.Scanner.new()
+    s.push(text)
+    s.finish()
+    let name: str = ""
+    let chars: str = ""
+    let lang: str = ""
+    let datatype: str = ""
+    loop {
+        let step = s.next()?
+        let .Token { token } = step else { break }
+        let buf = s.buffer()
+        if token.kind == .Text {
+            chars.push(xml.decode(token.content(buf)))
+        } else if token.kind == .Cdata {
+            chars.push(xml.decode(token.content(buf)))
+        } else if token.kind == .StartTag || token.kind == .EmptyTag {
+            chars = ""
+            if token.named(buf, "variable") {
+                if token.attr(buf, "name") is .Some(a) { let _ = column(mut e, a.value(buf)) }
+            } else if token.named(buf, "result") {
+                new_row(mut e)
+            } else if token.named(buf, "binding") {
+                if token.attr(buf, "name") is .Some(a) { name = a.value(buf) }
+            } else if token.named(buf, "literal") {
+                lang = ""
+                datatype = ""
+                if token.attr_qualified(buf, "xml:lang") is .Some(a) { lang = a.value(buf) }
+                if token.attr(buf, "datatype") is .Some(a) { datatype = a.value(buf) }
+                if token.kind == .EmptyTag { set_cell(mut e, name, literal_term("", datatype, lang)) }
+            }
+        } else if token.kind == .EndTag {
+            if token.named(buf, "uri") {
+                set_cell(mut e, name, rdf.Term.iri(chars))
+            } else if token.named(buf, "bnode") {
+                set_cell(mut e, name, rdf.Term.blank(chars))
+            } else if token.named(buf, "literal") {
+                set_cell(mut e, name, literal_term(chars, datatype, lang))
+            } else if token.named(buf, "boolean") {
+                e.is_boolean = true
+                e.boolean = chars.trim() == "true"
+            }
+            chars = ""
+        }
+    }
+    e
+}
+
+priv fn literal_term(lexical: str, datatype: str, lang: str) -> rdf.Term {
+    if lang.len() > 0 { return rdf.Term.lang_string(lexical, lang) }
+    if datatype.len() > 0 { return rdf.Term.typed(lexical, datatype) }
+    rdf.Term.string(lexical)
+}
+
+/// The string member `key` of a JSON object, or "" when it has none.
+priv fn json_text(v: std.json.Value, key: str) -> str {
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] == key { return values[i].as_str() ?? "" }
+        }
+    }
+    ""
+}
+
+/// Reads the SPARQL Query Results JSON Format.
+priv fn read_srj(text: str) -> Expected fails { std.json.Bad, NotFound } {
+    let e = Expected {}
+    let doc = std.json.Doc.parse(text)?.to_value()
+    let flag = try {
+        doc.get("boolean")?.as_bool()
+    } catch {
+        NotFound { .. } => Option<bool>.None,
+    }
+    if flag is .Some(b) {
+        e.is_boolean = true
+        e.boolean = b
+        return e
+    }
+    let vars = doc.get("head")?.get("vars")?
+    for i in 0..vars.len() { let _ = column(mut e, vars.at(i)?.as_str() ?? "") }
+    let bindings = doc.get("results")?.get("bindings")?
+    for i in 0..bindings.len() {
+        new_row(mut e)
+        let row = bindings.at(i)?
+        if row is .Object { keys, values } {
+            for k in 0..keys.len() {
+                let kind = json_text(values[k], "type")
+                let value = json_text(values[k], "value")
+                let term = if kind == "uri" {
+                    rdf.Term.iri(value)
+                } else if kind == "bnode" {
+                    rdf.Term.blank(value)
+                } else {
+                    literal_term(value, json_text(values[k], "datatype"), json_text(values[k], "xml:lang"))
+                }
+                set_cell(mut e, keys[k], term)
+            }
+        }
+    }
+    e
+}
+
+/// Reads the TSV result format: each cell is a term in Turtle syntax.
+priv fn read_tsv(text: str) -> Expected fails { rdf.io.SyntaxError } {
+    let e = Expected {}
+    let names: Vec<str> = []
+    let first = true
+    for raw in std.text.lines(text) {
+        let line = std.text.trim_matches(raw, "\r")
+        let cells = std.text.split(line, "\t")
+        if first {
+            for cell in cells {
+                let name: str = if cell.starts_with("?") { cell[1..].clone() } else { cell.clone() }
+                let _ = column(mut e, name)
+                names.push(name)
+            }
+            first = false
+        } else {
+            // A line with nothing on it is still a row: one where no variable is bound.
+            new_row(mut e)
+            let c: u64 = 0
+            for cell in cells {
+                if cell.len() > 0 && c < names.len() {
+                    let ds = rdf.Dataset.new()
+                    let _ = rdf.io.parse_turtle("<http://x/s> <http://x/p> $cell .", "http://x/", mut ds)?
+                    for q in ds.quads() {
+                        if ds.dict.term(q.o) is .Some(t) { set_cell(mut e, names[c], t) }
+                    }
+                }
+                c += 1
+            }
+        }
+    }
+    e
+}
+
+/// Reads a result set written as RDF with the DAWG result-set vocabulary. `.None` when the
+/// graph is not a result set, which makes it the expected graph of a `CONSTRUCT`.
+priv fn read_result_graph(ds: rdf.Dataset) -> Option<Expected> {
+    let class = ds.dict.find_iri("${RS}ResultSet")?
+    let rdf_type = ds.dict.find_iri(rdf.vocab.RDF_TYPE)?
+    let root = rdf.DEFAULT_GRAPH
+    for q in ds.quads() {
+        if q.p == rdf_type && q.o == class { root = q.s }
+    }
+    if root == rdf.DEFAULT_GRAPH { return .None }
+    let e = Expected {}
+    let flags = objects(ds, root, "${RS}boolean")
+    if flags.len() > 0 {
+        e.is_boolean = true
+        e.boolean = ds.dict.value(flags[0]) == "true"
+        return .Some(e)
+    }
+    for v in objects(ds, root, "${RS}resultVariable") { let _ = column(mut e, ds.dict.value(v).to_owned()) }
+    // Solutions carry `rs:index` when their order matters.
+    let solutions = objects(ds, root, "${RS}solution")
+    let indexed: Vec<(u64, rdf.TermId)> = []
+    for s in solutions {
+        let index = objects(ds, s, "${RS}index")
+        let at: u64 = if index.len() > 0 { std.num.parse_u64(ds.dict.value(index[0])) ?? 0 } else { 0 }
+        indexed.push((at, s))
+    }
+    indexed.sort_by { a, b => a.0.cmp(b.0) }
+    for entry in indexed {
+        new_row(mut e)
+        for b in objects(ds, entry.1, "${RS}binding") {
+            let names = objects(ds, b, "${RS}variable")
+            let values = objects(ds, b, "${RS}value")
+            if names.len() > 0 && values.len() > 0 {
+                if ds.dict.term(values[0]) is .Some(t) { set_cell(mut e, ds.dict.value(names[0]).to_owned(), t) }
+            }
+        }
+    }
+    .Some(e)
+}
+
+/// A term as text. Blank nodes come out as `_:label`.
+priv fn term_key(t: rdf.Term) -> str {
+    match t {
+        .Iri(value) => "<$value>",
+        .Blank(label) => "_:$label",
+        .Literal { lexical, datatype, lang } => {
+            // A number is compared by value, as result files do not agree on lexical forms.
+            if number_kind(datatype) is .Some(kind) && parse_number(lexical, kind) is .Some(n) {
+                let canonical = n.lexical()
+                return "\"$canonical\"^^<$datatype>"
+            }
+            "\"$lexical\"^^<$datatype>@$lang"
+        }
+    }
+}
+
+/// The rows as text cells, in the column order of `vars`.
+priv fn keyed(vars: [str], names: [str], rows: [Vec<Option<rdf.Term>>]) -> Vec<Vec<str>> {
+    let columns: Vec<u64> = []
+    for v in vars {
+        let at: u64 = NO_ROW
+        for i in 0..names.len() {
+            if names[i] == v { at = i }
+        }
+        columns.push(at)
+    }
+    let out: Vec<Vec<str>> = []
+    for row in rows {
+        let cells: Vec<str> = []
+        for c in columns {
+            if c != NO_ROW && c < row.len() && row[c] is .Some(t) {
+                cells.push(term_key(t))
+            } else {
+                cells.push("")
+            }
+        }
+        out.push(cells)
+    }
+    out
+}
+
+/// Makes two rows equal by pairing up their blank nodes, consistently with the pairs so far.
+/// The pairs it adds are appended to `trail` so the caller can undo them.
+priv fn unify(e: [str], a: [str], mut e2a: Map<str, str>, mut a2e: Map<str, str>, mut trail: Vec<str>) -> bool {
+    for i in 0..e.len() {
+        let eb = e[i].starts_with("_:")
+        if eb != a[i].starts_with("_:") { return false }
+        if !eb {
+            if e[i] != a[i] { return false }
+        } else {
+            let forward = e2a.lookup_str(e[i])
+            let backward = a2e.lookup_str(a[i])
+            if forward is .Some(x) {
+                if x != a[i] { return false }
+            } else if backward.is_some() {
+                return false
+            } else {
+                e2a.insert(e[i].clone(), a[i].clone())
+                a2e.insert(a[i].clone(), e[i].clone())
+                trail.push(e[i].clone())
+            }
+        }
+    }
+    true
+}
+
+priv fn undo(mut e2a: Map<str, str>, mut a2e: Map<str, str>, mut trail: Vec<str>, keep: u64) {
+    while trail.len() > keep {
+        let e = trail[trail.len() - 1].clone()
+        trail.truncate(trail.len() - 1)
+        if e2a.lookup_str(e) is .Some(a) {
+            let _ = a2e.remove(a)
+            let _ = e2a.remove(e)
+        }
+    }
+}
+
+/// Pairs every expected row from `at` on with an unused actual row.
+priv fn pair_rows(e: [Vec<str>], a: [Vec<str>], at: u64, mut used: Vec<bool>, mut e2a: Map<str, str>, mut a2e: Map<str, str>, mut trail: Vec<str>) -> bool {
+    if at == e.len() { return true }
+    for j in 0..a.len() {
+        if !used[j] {
+            let mark = trail.len()
+            if unify(e[at], a[j], mut e2a, mut a2e, mut trail) {
+                used[j] = true
+                if pair_rows(e, a, at + 1, mut used, mut e2a, mut a2e, mut trail) { return true }
+                used[j] = false
+            }
+            undo(mut e2a, mut a2e, mut trail, mark)
+        }
+    }
+    false
+}
+
+/// True when the two sets of rows are the same bag up to renaming of blank nodes, and the
+/// same sequence when `ordered`.
+priv fn same_rows(e: Vec<Vec<str>>, a: Vec<Vec<str>>, ordered: bool) -> bool {
+    if e.len() != a.len() { return false }
+    let e2a: Map<str, str> = Map.new()
+    let a2e: Map<str, str> = Map.new()
+    let trail: Vec<str> = []
+    if ordered {
+        for i in 0..e.len() {
+            if !unify(e[i], a[i], mut e2a, mut a2e, mut trail) { return false }
+        }
+        return true
+    }
+    // Rows without blank nodes pair up by text; only the rest need a search.
+    let plain_e: Vec<str> = []
+    let plain_a: Vec<str> = []
+    let blank_e: Vec<Vec<str>> = []
+    let blank_a: Vec<Vec<str>> = []
+    for row in e {
+        let line = std.text.join(row, "\t")
+        if line.starts_with("_:") || line.contains("\t_:") { blank_e.push(row.clone()) } else { plain_e.push(line) }
+    }
+    for row in a {
+        let line = std.text.join(row, "\t")
+        if line.starts_with("_:") || line.contains("\t_:") { blank_a.push(row.clone()) } else { plain_a.push(line) }
+    }
+    plain_e.sort()
+    plain_a.sort()
+    if plain_e != plain_a || blank_e.len() != blank_a.len() { return false }
+    let used: Vec<bool> = Vec.filled(blank_a.len(), false)
+    pair_rows(blank_e, blank_a, 0, mut used, mut e2a, mut a2e, mut trail)
+}
+
+priv fn parse_data(path: str, mut ds: rdf.Dataset) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, rdf.io.SyntaxError, Skip } {
+    let text = read_file(path)?
+    let base = "$ROOT_IRI$path"
+    if path.ends_with(".ttl") {
+        let _ = rdf.io.parse_turtle(text, base, mut ds)?
+    } else if path.ends_with(".nt") {
+        rdf.io.parse_ntriples(text, mut ds)?
+    } else if path.ends_with(".trig") {
+        let _ = rdf.io.parse_trig(text, base, mut ds)?
+    } else if path.ends_with(".rdf") {
+        rdf.io.parse_rdfxml(text, base, mut ds)?
+    } else {
+        fail Skip { why: "unknown data format" }
+    }
+}
+
+priv fn load_graph(mut st: rdf.store.Store, path: str, named: bool) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, rdf.io.SyntaxError, Skip } {
+    let ds = rdf.Dataset.new()
+    parse_data(path, mut ds)?
+    let graph = if named { st.dict.iri("$ROOT_IRI$path") } else { rdf.DEFAULT_GRAPH }
+    let _ = st.add_dataset_into(ds, graph)
+}
+
+/// Runs one evaluation test. True when the outcome matches the expected result.
+priv fn evaluates(t: Case, naive: bool) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, rdf.io.SyntaxError, Skip, xml.Error, std.json.Bad, NotFound, QueryError } {
+    let text = read_file(t.query)?
+    let q = parse_query(text, "$ROOT_IRI${t.query}")?
+    let st = rdf.store.Store.new()
+    let files = false
+    for name in q.default_graphs {
+        if name.starts_with(ROOT_IRI) { files = true }
+    }
+    for name in q.named_graphs {
+        if name.starts_with(ROOT_IRI) { files = true }
+    }
+    if files {
+        // The query names its own dataset: each graph is the file its IRI points at.
+        let seen: Set<str> = Set.new()
+        for name in q.default_graphs {
+            if name.starts_with(ROOT_IRI) && seen.insert(name.clone()) { load_graph(mut st, name[ROOT_IRI.len()..].clone(), true)? }
+        }
+        for name in q.named_graphs {
+            if name.starts_with(ROOT_IRI) && seen.insert(name.clone()) { load_graph(mut st, name[ROOT_IRI.len()..].clone(), true)? }
+        }
+    } else {
+        for path in t.data { load_graph(mut st, path, false)? }
+        for path in t.graphs { load_graph(mut st, path, true)? }
+    }
+    let results = try {
+        run_query(st, q, Options { naive })?
+    } catch {
+        QueryError { .. } => return false,
+    }
+    let expected_text = read_file(t.result)?
+    let expected = Expected {}
+    let graph = rdf.Dataset.new()
+    let is_graph = false
+    if t.result.ends_with(".srx") {
+        expected = read_srx(expected_text)?
+    } else if t.result.ends_with(".srj") {
+        expected = read_srj(expected_text)?
+    } else if t.result.ends_with(".tsv") {
+        expected = read_tsv(expected_text)?
+    } else {
+        parse_data(t.result, mut graph)?
+        match read_result_graph(graph) {
+            .Some(e) => {
+                expected = e
+            }
+            .None => {
+                is_graph = true
+            }
+        }
+    }
+    match results {
+        .Boolean(b) => !is_graph && expected.is_boolean && expected.boolean == b,
+        .Graph(ds) => is_graph && rdf.isomorphic(ds, graph),
+        .Solutions { vars, rows } => {
+            if is_graph || expected.is_boolean { return false }
+            // A result file may leave out a variable that is never bound.
+            for v in expected.vars {
+                if !vars.contains(v) { return false }
+            }
+            let e = keyed(vars, expected.vars, expected.rows)
+            let a = keyed(vars, vars, rows)
+            same_rows(e, a, q.order.len() > 0) && survives_writing(vars, rows)?
+        }
+    }
+}
+
+/// True when the rows come back unchanged from each result format that keeps whole terms.
+priv fn survives_writing(vars: Vec<str>, rows: Vec<Vec<Option<rdf.Term>>>) -> bool fails { QueryError, xml.Error, std.json.Bad, NotFound, rdf.io.SyntaxError } {
+    let a = keyed(vars, vars, rows)
+    let results: Results = .Solutions { vars: vars.clone(), rows: rows.clone() }
+    let from_xml = read_srx(write_xml(results)?)?
+    let from_json = read_srj(write_json(results)?)?
+    let from_tsv = read_tsv(write_tsv(results)?)?
+    same_rows(keyed(vars, from_xml.vars, from_xml.rows), a, true) && same_rows(keyed(vars, from_json.vars, from_json.rows), a, true) && same_rows(keyed(vars, from_tsv.vars, from_tsv.rows), a, true)
+}
+
+/// The lines of a CSV result, sorted, with every blank node label replaced by `_:`.
+priv fn csv_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for raw in std.text.lines(text) {
+        let plain = std.text.trim_matches(raw, "\r")
+        if plain.len() > 0 {
+            let cells: Vec<str> = []
+            for cell in std.text.split(plain, ",") { cells.push(if cell.starts_with("_:") { "_:" } else { cell.clone() }) }
+            out.push(std.text.join(cells, ","))
+        }
+    }
+    out.sort()
+    out
+}
+
+/// Runs one CSV format test: the query's result written as CSV has the expected lines.
+priv fn writes_csv(t: Case) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, rdf.io.SyntaxError, Skip } {
+    let text = read_file(t.query)?
+    let q = parse_query(text, "$ROOT_IRI${t.query}")?
+    let st = rdf.store.Store.new()
+    for path in t.data { load_graph(mut st, path, false)? }
+    let written = try {
+        write_csv(run_query(st, q, Options {})?)?
+    } catch {
+        QueryError { .. } => return false,
+    }
+    let expected = read_file(t.result)?
+    // The header keeps its place; the rows may come in any order.
+    let want = std.text.lines(expected)
+    let got = std.text.lines(written)
+    want.len() > 0 && got.len() > 0 && std.text.trim_matches(want[0], "\r") == std.text.trim_matches(got[0], "\r") && csv_lines(written) == csv_lines(expected)
+}
+
+/// The evaluation tests of each directory: the ones with the wrong outcome, how many ran,
+/// and the ones that could not be judged.
+priv struct Tally {
+    wrong: Vec<str> = []
+    skipped: Vec<str> = []
+    ran: u64 = 0
+}
+
+priv fn run_evaluation(dirs: [str], naive: bool) -> Tally needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, rdf.io.SyntaxError } {
+    let tally = Tally {}
+    for dir in dirs {
+        for t in load_cases(dir)? {
+            if (t.kind == "QueryEvaluationTest" || t.kind == "CSVResultFormatTest") && t.approved {
+                let outcome: u8 = try {
+                    let right = if t.kind == "CSVResultFormatTest" { writes_csv(t)? } else { evaluates(t, naive)? }
+                    if right { 0 } else { 1 }
+                } catch {
+                    Skip { .. } => 2,
+                    QueryError { .. } => 1,
+                    rdf.io.SyntaxError { .. } => 1,
+                    xml.Error.Malformed { .. } | xml.Error.Truncated { .. } | xml.Error.TooLarge { .. } | xml.Error.TooManyAttributes { .. } | xml.Error.WrongState { .. } => 1,
+                    std.json.Bad { .. } => 1,
+                    NotFound { .. } => 1,
+                    _ => ?,
+                }
+                if outcome == 2 {
+                    tally.skipped.push("$dir/${t.name}")
+                } else {
+                    tally.ran += 1
+                    if outcome == 1 { tally.wrong.push("$dir/${t.name}") }
+                }
+            }
+        }
+    }
+    tally
+}
+
+priv const SPARQL10: [str; 23] = [
+    "sparql10/algebra", "sparql10/ask", "sparql10/basic", "sparql10/bnode-coreference", "sparql10/boolean-effective-value",
+    "sparql10/bound", "sparql10/cast", "sparql10/construct", "sparql10/dataset", "sparql10/distinct", "sparql10/expr-builtin",
+    "sparql10/expr-equals", "sparql10/expr-ops", "sparql10/graph", "sparql10/i18n", "sparql10/open-world", "sparql10/optional",
+    "sparql10/optional-filter", "sparql10/reduced", "sparql10/regex", "sparql10/solution-seq", "sparql10/sort", "sparql10/triple-match",
+]
+
+priv const SPARQL11: [str; 14] = [
+    "sparql11/aggregates", "sparql11/bind", "sparql11/bindings", "sparql11/cast", "sparql11/construct", "sparql11/csv-tsv-res", "sparql11/exists",
+    "sparql11/functions", "sparql11/grouping", "sparql11/json-res", "sparql11/negation", "sparql11/project-expression",
+    "sparql11/property-path", "sparql11/subquery",
+]
+
+@tag("w3c")
+test "W3C SPARQL 1.0 evaluation suites" {
+    provide { std.sys.Host } {
+        let tally = run_evaluation(SPARQL10, false)?
+        assert std.text.join(tally.wrong, " ") == ""
+        assert tally.skipped.len() == 0
+        assert tally.ran == 255
+    }
+}
+
+@tag("w3c")
+test "W3C SPARQL 1.1 evaluation suites" {
+    provide { std.sys.Host } {
+        let tally = run_evaluation(SPARQL11, false)?
+        assert std.text.join(tally.wrong, " ") == ""
+        assert tally.skipped.len() == 0
+        assert tally.ran == 258
+    }
+}
+
+@tag("w3c")
+test "W3C evaluation suites with every optimization off" {
+    provide { std.sys.Host } {
+        let old = run_evaluation(SPARQL10, true)?
+        assert std.text.join(old.wrong, " ") == ""
+        assert old.ran == 255
+        let new = run_evaluation(SPARQL11, true)?
+        assert std.text.join(new.wrong, " ") == ""
+        assert new.ran == 258
+    }
+}

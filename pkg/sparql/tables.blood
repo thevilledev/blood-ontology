@@ -96,7 +96,6 @@ priv fn left_join(plan: Plan, mut run: Run, st: rdf.store.Store, left: Table, ri
             let r = row_of(right, j)
             if agree(p, l, r) {
                 push_merged(mut out, l, r)
-                run.tick += 1
                 if passes(plan, mut run, st, filter, row_of(out, out.rows - 1)) {
                     kept += 1
                 } else {
@@ -152,7 +151,6 @@ priv fn sort_rows(plan: Plan, mut run: Run, st: rdf.store.Store, t: Table, keys:
     let n = keys.len()
     let values: Vec<u32> = []
     for i in 0..t.rows {
-        run.tick += 1
         for k in keys {
             let id = match eval_expr(plan, mut run, st, k.expr, row_of(t, i)) {
                 .Some(v) => to_id(mut run, st, v).raw,
@@ -190,7 +188,6 @@ priv fn group_rows(plan: Plan, mut run: Run, st: rdf.store.Store, t: Table, keys
         members.push([])
     }
     for i in 0..t.rows {
-        run.tick += 1
         let key: Vec<u32> = []
         for k in keys {
             let id = match eval_expr(plan, mut run, st, k, row_of(t, i)) {
@@ -244,7 +241,6 @@ priv fn aggregate(plan: Plan, mut run: Run, st: rdf.store.Store, t: Table, rows:
     let seen: Set<u32> = Set.new()
     let errors = false
     for i in rows {
-        run.tick += 1
         match eval_expr(plan, mut run, st, a.arg[0], row_of(t, i)) {
             .Some(v) => {
                 let id = to_id(mut run, st, v).raw

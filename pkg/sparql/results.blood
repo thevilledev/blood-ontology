@@ -1,0 +1,329 @@
+/// Writers for the SPARQL 1.1 result formats: JSON, XML, CSV and TSV. A `CONSTRUCT` or
+/// `DESCRIBE` result is a graph and goes through the writers of `rdf.io` instead.
+namespace sparql
+
+priv fn not_tabular() -> QueryError { QueryError { msg: "a graph result has no SPARQL results form" } }
+
+priv fn push_json_string(mut out: str, text: str) {
+    let hex: str = "0123456789abcdef"
+    out.push("\"")
+    let run: u64 = 0
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == '"' || c == '\\' || c < 32 {
+            out.push(text[run..i])
+            run = i + 1
+            if c == '"' {
+                out.push("\\\"")
+            } else if c == '\\' {
+                out.push("\\\\")
+            } else if c == '\n' {
+                out.push("\\n")
+            } else if c == '\r' {
+                out.push("\\r")
+            } else if c == '\t' {
+                out.push("\\t")
+            } else {
+                let hi = (c >> 4).to_u64()
+                let lo = (c & 15).to_u64()
+                out.push("\\u00")
+                out.push(hex[hi..hi + 1])
+                out.push(hex[lo..lo + 1])
+            }
+        }
+    }
+    out.push(text[run..])
+    out.push("\"")
+}
+
+priv fn push_json_term(mut out: str, t: rdf.Term) {
+    match t {
+        .Iri(value) => {
+            out.push("{\"type\":\"uri\",\"value\":")
+            push_json_string(mut out, value)
+        }
+        .Blank(label) => {
+            out.push("{\"type\":\"bnode\",\"value\":")
+            push_json_string(mut out, label)
+        }
+        .Literal { lexical, datatype, lang } => {
+            out.push("{\"type\":\"literal\",\"value\":")
+            push_json_string(mut out, lexical)
+            if lang.len() > 0 {
+                out.push(",\"xml:lang\":")
+                push_json_string(mut out, lang)
+            } else if datatype != XSD_STRING {
+                out.push(",\"datatype\":")
+                push_json_string(mut out, datatype)
+            }
+        }
+    }
+    out.push("}")
+}
+
+/// The SPARQL 1.1 Query Results JSON Format.
+pub fn write_json(r: Results) -> str fails { QueryError } {
+    let out: str = ""
+    match r {
+        .Boolean(b) => {
+            out.push("{\"head\":{},\"boolean\":")
+            out.push(if b { "true" } else { "false" })
+            out.push("}\n")
+        }
+        .Solutions { vars, rows } => {
+            out.push("{\"head\":{\"vars\":[")
+            for i in 0..vars.len() {
+                if i > 0 { out.push(",") }
+                push_json_string(mut out, vars[i])
+            }
+            out.push("]},\"results\":{\"bindings\":[")
+            for i in 0..rows.len() {
+                out.push(if i > 0 { ",\n{" } else { "\n{" })
+                let first = true
+                for c in 0..vars.len() {
+                    if rows[i][c] is .Some(t) {
+                        if !first { out.push(",") }
+                        first = false
+                        push_json_string(mut out, vars[c])
+                        out.push(":")
+                        push_json_term(mut out, t)
+                    }
+                }
+                out.push("}")
+            }
+            out.push("\n]}}\n")
+        }
+        .Graph(_) => fail not_tabular(),
+    }
+    out
+}
+
+/// Appends text with the characters XML reserves escaped. `quotes` also escapes `"`, for an
+/// attribute value.
+priv fn push_xml_text(mut out: str, text: str, quotes: bool) {
+    let run: u64 = 0
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        let entity: str = if c == '&' {
+            "&amp;"
+        } else if c == '<' {
+            "&lt;"
+        } else if c == '>' {
+            "&gt;"
+        } else if c == '"' && quotes {
+            "&quot;"
+        } else if c == '\r' {
+            "&#13;"
+        } else if (c == '\n' || c == '\t') && quotes {
+            if c == '\n' { "&#10;" } else { "&#9;" }
+        } else {
+            ""
+        }
+        if entity.len() > 0 {
+            out.push(text[run..i])
+            out.push(entity)
+            run = i + 1
+        }
+    }
+    out.push(text[run..])
+}
+
+/// The SPARQL Query Results XML Format.
+pub fn write_xml(r: Results) -> str fails { QueryError } {
+    let out: str = "<?xml version=\"1.0\"?>\n<sparql xmlns=\"http://www.w3.org/2005/sparql-results#\">\n"
+    match r {
+        .Boolean(b) => {
+            out.push("  <head/>\n  <boolean>")
+            out.push(if b { "true" } else { "false" })
+            out.push("</boolean>\n")
+        }
+        .Solutions { vars, rows } => {
+            out.push("  <head>\n")
+            for v in vars {
+                out.push("    <variable name=\"")
+                push_xml_text(mut out, v, true)
+                out.push("\"/>\n")
+            }
+            out.push("  </head>\n  <results>\n")
+            for row in rows {
+                out.push("    <result>\n")
+                for c in 0..vars.len() {
+                    if row[c] is .Some(t) {
+                        out.push("      <binding name=\"")
+                        push_xml_text(mut out, vars[c], true)
+                        out.push("\">")
+                        match t {
+                            .Iri(value) => {
+                                out.push("<uri>")
+                                push_xml_text(mut out, value, false)
+                                out.push("</uri>")
+                            }
+                            .Blank(label) => {
+                                out.push("<bnode>")
+                                push_xml_text(mut out, label, false)
+                                out.push("</bnode>")
+                            }
+                            .Literal { lexical, datatype, lang } => {
+                                if lang.len() > 0 {
+                                    out.push("<literal xml:lang=\"")
+                                    push_xml_text(mut out, lang, true)
+                                    out.push("\">")
+                                } else if datatype != XSD_STRING {
+                                    out.push("<literal datatype=\"")
+                                    push_xml_text(mut out, datatype, true)
+                                    out.push("\">")
+                                } else {
+                                    out.push("<literal>")
+                                }
+                                push_xml_text(mut out, lexical, false)
+                                out.push("</literal>")
+                            }
+                        }
+                        out.push("</binding>\n")
+                    }
+                }
+                out.push("    </result>\n")
+            }
+            out.push("  </results>\n")
+        }
+        .Graph(_) => fail not_tabular(),
+    }
+    out.push("</sparql>\n")
+    out
+}
+
+/// The CSV result format: values only, so IRIs and plain strings look alike and datatypes
+/// and language tags are lost. Lines end in CRLF.
+pub fn write_csv(r: Results) -> str fails { QueryError } {
+    let .Solutions { vars, rows } = r else { fail QueryError { msg: "only SELECT results have a CSV form" } }
+    let out: str = std.text.join(vars, ",")
+    out.push("\r\n")
+    for row in rows {
+        for c in 0..vars.len() {
+            if c > 0 { out.push(",") }
+            if row[c] is .Some(t) {
+                match t {
+                    .Iri(value) => push_csv_field(mut out, value),
+                    .Blank(label) => {
+                        out.push("_:")
+                        out.push(label)
+                    }
+                    .Literal { lexical, .. } => push_csv_field(mut out, lexical),
+                }
+            }
+        }
+        out.push("\r\n")
+    }
+    out
+}
+
+priv fn push_csv_field(mut out: str, text: str) {
+    if !text.contains(",") && !text.contains("\"") && !text.contains("\n") && !text.contains("\r") {
+        out.push(text)
+        return
+    }
+    out.push("\"")
+    out.push(text.replace("\"", "\"\""))
+    out.push("\"")
+}
+
+/// The TSV result format: each term in SPARQL syntax, numbers in their short form.
+pub fn write_tsv(r: Results) -> str fails { QueryError } {
+    let .Solutions { vars, rows } = r else { fail QueryError { msg: "only SELECT results have a TSV form" } }
+    let out: str = ""
+    for c in 0..vars.len() {
+        if c > 0 { out.push("\t") }
+        out.push("?")
+        out.push(vars[c])
+    }
+    out.push("\n")
+    for row in rows {
+        for c in 0..vars.len() {
+            if c > 0 { out.push("\t") }
+            if row[c] is .Some(t) { push_tsv_term(mut out, t) }
+        }
+        out.push("\n")
+    }
+    out
+}
+
+priv fn push_tsv_term(mut out: str, t: rdf.Term) {
+    match t {
+        .Iri(value) => {
+            out.push("<")
+            out.push(value)
+            out.push(">")
+        }
+        .Blank(label) => {
+            out.push("_:")
+            out.push(label)
+        }
+        .Literal { lexical, datatype, lang } => {
+            if is_short_number(lexical, datatype) {
+                out.push(lexical)
+                return
+            }
+            out.push("\"")
+            let run: u64 = 0
+            for i in 0..lexical.len() {
+                let c = lexical.byte(i)
+                let escape: str = if c == '"' {
+                    "\\\""
+                } else if c == '\\' {
+                    "\\\\"
+                } else if c == '\n' {
+                    "\\n"
+                } else if c == '\r' {
+                    "\\r"
+                } else if c == '\t' {
+                    "\\t"
+                } else {
+                    ""
+                }
+                if escape.len() > 0 {
+                    out.push(lexical[run..i])
+                    out.push(escape)
+                    run = i + 1
+                }
+            }
+            out.push(lexical[run..])
+            out.push("\"")
+            if lang.len() > 0 {
+                out.push("@")
+                out.push(lang)
+            } else if datatype != XSD_STRING {
+                out.push("^^<")
+                out.push(datatype)
+                out.push(">")
+            }
+        }
+    }
+}
+
+/// True when the literal can be written bare: an integer, decimal or double whose lexical
+/// form is one the SPARQL grammar reads back as that datatype.
+priv fn is_short_number(lexical: str, datatype: str) -> bool {
+    let at: u64 = 0
+    if at < lexical.len() && (lexical.byte(at) == '+' || lexical.byte(at) == '-') { at += 1 }
+    let whole = at
+    while at < lexical.len() && lexical.byte(at) >= '0' && lexical.byte(at) <= '9' { at += 1 }
+    let whole_digits = at - whole
+    if datatype == XSD_INTEGER { return whole_digits > 0 && at == lexical.len() }
+    let fraction_digits: u64 = 0
+    let dot = false
+    if at < lexical.len() && lexical.byte(at) == '.' {
+        dot = true
+        at += 1
+        let fraction = at
+        while at < lexical.len() && lexical.byte(at) >= '0' && lexical.byte(at) <= '9' { at += 1 }
+        fraction_digits = at - fraction
+    }
+    if datatype == XSD_DECIMAL { return dot && fraction_digits > 0 && at == lexical.len() }
+    if datatype != XSD_DOUBLE || whole_digits + fraction_digits == 0 { return false }
+    if at >= lexical.len() || (lexical.byte(at) != 'e' && lexical.byte(at) != 'E') { return false }
+    at += 1
+    if at < lexical.len() && (lexical.byte(at) == '+' || lexical.byte(at) == '-') { at += 1 }
+    let exponent = at
+    while at < lexical.len() && lexical.byte(at) >= '0' && lexical.byte(at) <= '9' { at += 1 }
+    at > exponent && at == lexical.len()
+}

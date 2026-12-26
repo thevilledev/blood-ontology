@@ -13,6 +13,7 @@ priv enum Format {
     NQuads
     Turtle
     TriG
+    RdfXml
 }
 
 priv struct Case {
@@ -34,6 +35,7 @@ priv fn parse_as(format: Format, text: str, base: str, mut ds: rdf.Dataset) fail
         .TriG => {
             let _ = parse_trig(text, base, mut ds)?
         }
+        .RdfXml => parse_rdfxml(text, base, mut ds)?,
     }
 }
 
@@ -141,5 +143,12 @@ test "W3C Turtle syntax and evaluation suite" {
 test "W3C TriG syntax and evaluation suite" {
     provide { std.sys.Host } {
         check_suite("rdf-trig", .TriG, .NQuads, 357)?
+    }
+}
+
+@tag("w3c")
+test "W3C RDF/XML syntax and evaluation suite" {
+    provide { std.sys.Host } {
+        check_suite("rdf-xml", .RdfXml, .NTriples, 166)?
     }
 }

@@ -86,7 +86,8 @@ priv enum Op {
 /// A translated query.
 priv struct Plan {
     ops: Vec<Op>
-    /// The name of each variable. Two variables can share a name when a subquery hides one.
+    /// The name of each variable of the outermost query, and "" for one inside a subquery
+    /// that the subquery does not project.
     vars: Vec<str>
     root: u32 = 0
 }

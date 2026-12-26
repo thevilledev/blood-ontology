@@ -32,8 +32,9 @@ Run commands from the repository root: conformance tests read fixtures by relati
 |---|---|---|
 | `pkg/iri` | `iri` | RFC 3987 parsing, RFC 3986 reference resolution |
 | `pkg/rdf` | `rdf` | terms, literals, quads, dictionary, graphs, datasets, isomorphism |
-| `pkg/rdf/io` | `rdf.io` | N-Triples, N-Quads, Turtle, TriG |
+| `pkg/rdf/io` | `rdf.io` | N-Triples, N-Quads, Turtle, TriG; RDF/XML reader |
 | `pkg/rdf/store` | `rdf.store` | indexed quad store: pattern scans, counts, N-Quads snapshot |
+| `pkg/sparql` | `sparql` | SPARQL 1.1 query: parser, algebra, evaluator, functions, result writers |
 | `third_party/rdf-tests` | (submodule) | W3C conformance suites, pinned |
 
 ## Rules

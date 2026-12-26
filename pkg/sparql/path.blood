@@ -14,10 +14,10 @@ priv fn eval_path(mut run: Run, st: rdf.store.Store, s: Slot, path: CPath, o: Sl
         let to = slot_value(o, row)
         if from != 0 {
             let reached = walk(run, st, path, from, false)
-            emit_ends(mut out, row, o, reached, to)
+            if !(s is .Var(_)) || in_graph(run, st, reached, from) { emit_ends(mut out, row, o, reached, to) }
         } else if to != 0 {
             let reached = walk(run, st, path, to, true)
-            emit_ends(mut out, row, s, reached, 0)
+            if !(o is .Var(_)) || in_graph(run, st, reached, to) { emit_ends(mut out, row, s, reached, 0) }
         } else {
             if !have_nodes {
                 nodes = graph_nodes(run, st)
@@ -40,6 +40,22 @@ priv fn eval_path(mut run: Run, st: rdf.store.Store, s: Slot, path: CPath, o: Sl
         if run.max_rows > 0 && run.made + out.rows > run.max_rows { fail too_many() }
     }
     out
+}
+
+/// A path of no steps connects a term written in the query to itself, but a variable only
+/// ranges over the nodes of the graph. This is true unless `node` got nowhere but to itself
+/// and is in no triple. `reached` is where the path led from it.
+priv fn in_graph(run: Run, st: rdf.store.Store, reached: [u32], node: u32) -> bool {
+    for end in reached {
+        if end != node { return true }
+    }
+    if reached.len() == 0 { return true }
+    let found = false
+    scan_active(run, st, node, 0, 0) { _ => found = true }
+    if !found {
+        scan_active(run, st, 0, 0, node) { _ => found = true }
+    }
+    found
 }
 
 /// Adds one row per reached node: bound to `open` when `fixed` is 0, kept only when equal to

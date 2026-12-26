@@ -4,7 +4,7 @@ namespace sparql
 
 /// How deep groups, brackets and collections may nest. Deeper input is refused rather than
 /// allowed to exhaust the stack.
-priv const MAX_DEPTH: u64 = 128
+priv const MAX_DEPTH: u64 = 256
 
 priv const XSD_INTEGER: str = "http://www.w3.org/2001/XMLSchema#integer"
 priv const XSD_DECIMAL: str = "http://www.w3.org/2001/XMLSchema#decimal"

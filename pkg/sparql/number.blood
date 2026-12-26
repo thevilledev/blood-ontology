@@ -427,3 +427,47 @@ pub fn Number.to_i64(n: Number) -> Option<i64> {
         std.Overflow { .. } => .None,
     }
 }
+
+/// The string XPath casts a number to: an integer or decimal without a needless fraction, and
+/// a float or double in plain notation when it is at least 0.000001 and below 1000000.
+pub fn Number.xpath_text(n: Number) -> str {
+    match n {
+        .Integer(d) => d.to_str(),
+        .Decimal(d) => d.normalize().to_str(),
+        _ => {
+            let canonical = n.lexical()
+            let .Some(e) = find_byte(canonical, 'E') else { return canonical }
+            let exponent = std.num.parse_i64(canonical[e + 1..]) ?? 0
+            if exponent < -6 || exponent > 5 { return canonical }
+            let negative = canonical.starts_with("-")
+            let first: u64 = if negative { 1 } else { 0 }
+            let mantissa: view str = canonical[first..e]
+            let dot = find_byte(mantissa, '.') ?? mantissa.len()
+            let digits: str = mantissa[0..dot].clone()
+            if dot + 1 < mantissa.len() && mantissa[dot + 1..] != "0" { digits.push(mantissa[dot + 1..]) }
+            if digits == "0" { return "0" }
+            let point = dot.to_i64() + exponent
+            let out: str = if negative { "-" } else { "" }
+            if point <= 0 {
+                out.push("0.")
+                for _ in 0..(0 - point).to_u64() { out.push("0") }
+                out.push(digits)
+            } else if point.to_u64() >= digits.len() {
+                out.push(digits)
+                for _ in 0..point.to_u64() - digits.len() { out.push("0") }
+            } else {
+                out.push(digits[0..point.to_u64()])
+                out.push(".")
+                out.push(digits[point.to_u64()..])
+            }
+            out
+        }
+    }
+}
+
+priv fn find_byte(text: str, b: u8) -> Option<u64> {
+    for i in 0..text.len() {
+        if text.byte(i) == b { return .Some(i) }
+    }
+    .None
+}

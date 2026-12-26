@@ -10,7 +10,14 @@ priv struct Translator {
     fresh: u64 = 0
     /// The aggregates met while translating the expressions of the innermost `SELECT`.
     aggs: Vec<AggSpec> = []
+    /// How deep the tree under each operator is, counting the expressions it holds and the
+    /// patterns of their `EXISTS`. The evaluator recurses this deep.
+    depth: Vec<u32> = []
 }
+
+/// The deepest plan the evaluator will run. A longer chain of `OPTIONAL`s or `UNION`s than
+/// this is refused, which keeps evaluation well within the stack.
+priv const MAX_PLAN_DEPTH: u32 = 256
 
 priv fn var_map() -> std.SecureMap<str, u32> {
     std.SecureMap.with_key(std.crypto.SipKey.from_bytes(b"blood-sparql-vr!"))
@@ -27,7 +34,8 @@ priv fn var_index(mut tr: Translator, name: str) -> u32 {
     let top = tr.scopes.len() - 1
     if tr.scopes[top].get_cloned_str(name) is .Some(i) { return i }
     let i = tr.plan.vars.len().to_u32()
-    tr.plan.vars.push(name.clone())
+    // A variable private to a subquery keeps no name, so results never pick it up.
+    tr.plan.vars.push(if top == 0 { name.clone() } else { "" })
     tr.scopes[top].insert(name.clone(), i)
     i
 }
@@ -39,7 +47,55 @@ priv fn fresh_var(mut tr: Translator) -> u32 {
     var_index(mut tr, name)
 }
 
-priv fn push_op(mut tr: Translator, move op: Op) -> u32 {
+/// How deep an expression is, the pattern of an `EXISTS` included.
+priv fn expr_depth(tr: Translator, e: CExpr) -> u32 {
+    match e {
+        .Var(_) => 1,
+        .Const(_) => 1,
+        .Call { args, .. } => 1 + exprs_depth(tr, args),
+        .Function { args, .. } => 1 + exprs_depth(tr, args),
+        .Exists { op, .. } => 1 + tr.depth[op.to_u64()],
+    }
+}
+
+priv fn exprs_depth(tr: Translator, es: [CExpr]) -> u32 {
+    let deepest: u32 = 0
+    for e in es { deepest = std.num.max(deepest, expr_depth(tr, e)) }
+    deepest
+}
+
+priv fn of(tr: Translator, op: u32) -> u32 { tr.depth[op.to_u64()] }
+
+/// Adds an operator to the plan and returns its index.
+priv fn push_op(mut tr: Translator, move op: Op) -> u32 fails { QueryError } {
+    let under: u32 = match op {
+        .Unit => 0,
+        .Bgp(_) => 0,
+        .Path { .. } => 0,
+        .Values { .. } => 0,
+        .Join(a, b) => std.num.max(of(tr, a), of(tr, b)),
+        .Union(a, b) => std.num.max(of(tr, a), of(tr, b)),
+        .Minus(a, b) => std.num.max(of(tr, a), of(tr, b)),
+        .LeftJoin { left, right, filter } => std.num.max(std.num.max(of(tr, left), of(tr, right)), exprs_depth(tr, filter)),
+        .Filter { input, conds } => std.num.max(of(tr, input), exprs_depth(tr, conds)),
+        .Graph { input, .. } => of(tr, input),
+        .Extend { input, expr, .. } => std.num.max(of(tr, input), expr_depth(tr, expr)),
+        .Group { input, keys, aggs, .. } => {
+            let deepest = std.num.max(of(tr, input), exprs_depth(tr, keys))
+            for a in aggs { deepest = std.num.max(deepest, exprs_depth(tr, a.arg)) }
+            deepest
+        }
+        .Project { input, .. } => of(tr, input),
+        .Distinct(input) => of(tr, input),
+        .Order { input, keys } => {
+            let deepest = of(tr, input)
+            for k in keys { deepest = std.num.max(deepest, expr_depth(tr, k.expr)) }
+            deepest
+        }
+        .Slice { input, .. } => of(tr, input),
+    }
+    if under >= MAX_PLAN_DEPTH { fail unsupported("the query is too long a chain of patterns or operators") }
+    tr.depth.push(under + 1)
     tr.plan.ops.push(op)
     (tr.plan.ops.len() - 1).to_u32()
 }
@@ -47,10 +103,10 @@ priv fn push_op(mut tr: Translator, move op: Op) -> u32 {
 priv fn is_unit(tr: Translator, op: u32) -> bool { tr.plan.ops[op.to_u64()] is .Unit }
 
 /// `Join(a, b)`, or just `b` when `a` is the unit table.
-priv fn join_ops(mut tr: Translator, a: u32, b: u32) -> u32 {
+priv fn join_ops(mut tr: Translator, a: u32, b: u32) -> u32 fails { QueryError } {
     if is_unit(tr, a) { return b }
     if is_unit(tr, b) { return a }
-    push_op(mut tr, .Join(a, b))
+    push_op(mut tr, .Join(a, b))?
 }
 
 priv fn slot_of(mut tr: Translator, mut ts: Terms, base: rdf.Dictionary, n: Node) -> Slot {
@@ -102,19 +158,19 @@ priv fn translate_query(mut tr: Translator, mut ts: Terms, base: rdf.Dictionary,
     for k in q.order { sort.push(SortKey { expr: translate_expr(mut tr, mut ts, base, k.expr)?, descending: k.descending }) }
     let aggs = std.mem.replace(mut tr.aggs, outer_aggs)
     if q.group.len() > 0 || aggs.len() > 0 || having.len() > 0 {
-        p = push_op(mut tr, .Group { input: p, keys, key_vars, aggs })
-        if having.len() > 0 { p = push_op(mut tr, .Filter { input: p, conds: having }) }
+        p = push_op(mut tr, .Group { input: p, keys, key_vars, aggs })?
+        if having.len() > 0 { p = push_op(mut tr, .Filter { input: p, conds: having })? }
     }
     if q.values is .Some(data) {
-        let v = translate_values(mut tr, mut ts, base, data)
-        p = join_ops(mut tr, p, v)
+        let v = translate_values(mut tr, mut ts, base, data)?
+        p = join_ops(mut tr, p, v)?
     }
     let at: u64 = 0
     for e in move extend_exprs {
-        p = push_op(mut tr, .Extend { input: p, var: extend_vars[at], expr: e })
+        p = push_op(mut tr, .Extend { input: p, var: extend_vars[at], expr: e })?
         at += 1
     }
-    if sort.len() > 0 { p = push_op(mut tr, .Order { input: p, keys: sort }) }
+    if sort.len() > 0 { p = push_op(mut tr, .Order { input: p, keys: sort })? }
     if q.form == .Select {
         let vars: Vec<u32> = []
         if q.star {
@@ -124,15 +180,15 @@ priv fn translate_query(mut tr: Translator, mut ts: Terms, base: rdf.Dictionary,
         } else {
             for item in q.projection { vars.push(var_index(mut tr, item.name)) }
         }
-        p = push_op(mut tr, .Project { input: p, vars })
-        if q.distinct { p = push_op(mut tr, .Distinct(p)) }
+        p = push_op(mut tr, .Project { input: p, vars })?
+        if q.distinct { p = push_op(mut tr, .Distinct(p))? }
     }
-    if q.offset > 0 || q.limit.is_some() { p = push_op(mut tr, .Slice { input: p, offset: q.offset, limit: q.limit }) }
+    if q.offset > 0 || q.limit.is_some() { p = push_op(mut tr, .Slice { input: p, offset: q.offset, limit: q.limit })? }
     if sub { tr.scopes.truncate(tr.scopes.len() - 1) }
     p
 }
 
-priv fn translate_values(mut tr: Translator, mut ts: Terms, base: rdf.Dictionary, data: Data) -> u32 {
+priv fn translate_values(mut tr: Translator, mut ts: Terms, base: rdf.Dictionary, data: Data) -> u32 fails { QueryError } {
     let vars: Vec<u32> = []
     for name in data.vars { vars.push(var_index(mut tr, name)) }
     let cells: Vec<u32> = []
@@ -144,21 +200,21 @@ priv fn translate_values(mut tr: Translator, mut ts: Terms, base: rdf.Dictionary
             }
         }
     }
-    push_op(mut tr, .Values { vars, rows: data.rows.len(), cells })
+    push_op(mut tr, .Values { vars, rows: data.rows.len(), cells })?
 }
 
 /// Translates the elements of one `{ ... }` to a single operator.
 priv fn translate_group(mut tr: Translator, mut ts: Terms, base: rdf.Dictionary, group: [Pattern]) -> u32 fails { QueryError } {
     let filters: Vec<CExpr> = []
     let g = group_parts(mut tr, mut ts, base, group, mut filters)?
-    if filters.len() > 0 { g = push_op(mut tr, .Filter { input: g, conds: filters }) }
+    if filters.len() > 0 { g = push_op(mut tr, .Filter { input: g, conds: filters })? }
     g
 }
 
 /// Translates a group, leaving its `FILTER`s in `filters` for the caller to place: around
 /// the group, or as the condition of an `OPTIONAL`.
 priv fn group_parts(mut tr: Translator, mut ts: Terms, base: rdf.Dictionary, group: [Pattern], mut filters: Vec<CExpr>) -> u32 fails { QueryError } {
-    let g = push_op(mut tr, .Unit)
+    let g = push_op(mut tr, .Unit)?
     // Triple patterns waiting to become one basic graph pattern.
     let pending: Vec<Triple> = []
     for el in group {
@@ -169,37 +225,37 @@ priv fn group_parts(mut tr: Translator, mut ts: Terms, base: rdf.Dictionary, gro
             for t in triples {
                 let s = slot_of(mut tr, mut ts, base, t.s)
                 let o = slot_of(mut tr, mut ts, base, t.o)
-                g = add_path(mut tr, mut ts, base, s, t.p, o, mut pending, g)
+                g = add_path(mut tr, mut ts, base, s, t.p, o, mut pending, g)?
             }
         } else {
-            g = flush(mut tr, mut pending, g)
+            g = flush(mut tr, mut pending, g)?
             match el {
                 .Optional(inner) => {
                     let conds: Vec<CExpr> = []
                     let right = group_parts(mut tr, mut ts, base, inner, mut conds)?
-                    g = push_op(mut tr, .LeftJoin { left: g, right, filter: conds })
+                    g = push_op(mut tr, .LeftJoin { left: g, right, filter: conds })?
                 }
                 .Minus(inner) => {
                     let right = translate_group(mut tr, mut ts, base, inner)?
-                    g = push_op(mut tr, .Minus(g, right))
+                    g = push_op(mut tr, .Minus(g, right))?
                 }
                 .Union(parts) => {
                     let u = translate_group(mut tr, mut ts, base, parts[0])?
                     for i in 1..parts.len() {
                         let next = translate_group(mut tr, mut ts, base, parts[i])?
-                        u = push_op(mut tr, .Union(u, next))
+                        u = push_op(mut tr, .Union(u, next))?
                     }
-                    g = join_ops(mut tr, g, u)
+                    g = join_ops(mut tr, g, u)?
                 }
                 .Group(inner) => {
                     let right = translate_group(mut tr, mut ts, base, inner)?
-                    g = join_ops(mut tr, g, right)
+                    g = join_ops(mut tr, g, right)?
                 }
                 .Graph { name, pattern } => {
                     let slot = slot_of(mut tr, mut ts, base, name)
                     let input = translate_group(mut tr, mut ts, base, pattern)?
-                    let scoped = push_op(mut tr, .Graph { name: slot, input })
-                    g = join_ops(mut tr, g, scoped)
+                    let scoped = push_op(mut tr, .Graph { name: slot, input })?
+                    g = join_ops(mut tr, g, scoped)?
                 }
                 .Service { silent, .. } => {
                     // A silent service that cannot be reached contributes the unit table.
@@ -207,34 +263,34 @@ priv fn group_parts(mut tr: Translator, mut ts: Terms, base: rdf.Dictionary, gro
                 }
                 .Bind { expr, name } => {
                     let e = translate_expr(mut tr, mut ts, base, expr)?
-                    g = push_op(mut tr, .Extend { input: g, var: var_index(mut tr, name), expr: e })
+                    g = push_op(mut tr, .Extend { input: g, var: var_index(mut tr, name), expr: e })?
                 }
                 .Values(data) => {
-                    let v = translate_values(mut tr, mut ts, base, data)
-                    g = join_ops(mut tr, g, v)
+                    let v = translate_values(mut tr, mut ts, base, data)?
+                    g = join_ops(mut tr, g, v)?
                 }
                 .SubSelect(qs) => {
                     let sub = translate_query(mut tr, mut ts, base, qs[0], true)?
-                    g = join_ops(mut tr, g, sub)
+                    g = join_ops(mut tr, g, sub)?
                 }
                 .Filter(_) => {}
                 .Triples(_) => {}
             }
         }
     }
-    flush(mut tr, mut pending, g)
+    flush(mut tr, mut pending, g)?
 }
 
 /// Joins the pending triple patterns to `g` as one basic graph pattern.
-priv fn flush(mut tr: Translator, mut pending: Vec<Triple>, g: u32) -> u32 {
+priv fn flush(mut tr: Translator, mut pending: Vec<Triple>, g: u32) -> u32 fails { QueryError } {
     if pending.len() == 0 { return g }
-    let bgp = push_op(mut tr, .Bgp(std.mem.replace(mut pending, [])))
-    join_ops(mut tr, g, bgp)
+    let bgp = push_op(mut tr, .Bgp(std.mem.replace(mut pending, [])))?
+    join_ops(mut tr, g, bgp)?
 }
 
 /// Adds `s path o` to the group: a plain link joins the pending triples, a sequence or an
 /// inverse is rewritten to simpler paths, and anything else becomes a path operator.
-priv fn add_path(mut tr: Translator, mut ts: Terms, base: rdf.Dictionary, s: Slot, path: Path, o: Slot, mut pending: Vec<Triple>, g: u32) -> u32 {
+priv fn add_path(mut tr: Translator, mut ts: Terms, base: rdf.Dictionary, s: Slot, path: Path, o: Slot, mut pending: Vec<Triple>, g: u32) -> u32 fails { QueryError } {
     match path {
         .Var(name) => {
             pending.push(Triple { s, p: .Var(var_index(mut tr, name)), o })
@@ -244,22 +300,22 @@ priv fn add_path(mut tr: Translator, mut ts: Terms, base: rdf.Dictionary, s: Slo
             pending.push(Triple { s, p: .Const(intern_iri(mut ts, base, link)), o })
             g
         }
-        .Inverse(inner) => add_path(mut tr, mut ts, base, o, inner[0], s, mut pending, g),
+        .Inverse(inner) => add_path(mut tr, mut ts, base, o, inner[0], s, mut pending, g)?,
         .Sequence(parts) => {
             let out = g
             let start = s
             for i in 0..parts.len() {
                 let end = if i + 1 == parts.len() { o } else { Slot.Var(fresh_var(mut tr)) }
-                out = add_path(mut tr, mut ts, base, start, parts[i], end, mut pending, out)
+                out = add_path(mut tr, mut ts, base, start, parts[i], end, mut pending, out)?
                 start = end
             }
             out
         }
         _ => {
-            let joined = flush(mut tr, mut pending, g)
+            let joined = flush(mut tr, mut pending, g)?
             let compiled = compile_path(mut ts, base, path)
-            let op = push_op(mut tr, .Path { s, path: compiled, o })
-            join_ops(mut tr, joined, op)
+            let op = push_op(mut tr, .Path { s, path: compiled, o })?
+            join_ops(mut tr, joined, op)?
         }
     }
 }

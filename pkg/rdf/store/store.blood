@@ -177,7 +177,11 @@ pub fn Store.clear(mut st: Store) {
 
 /// Adds every quad of `ds`, re-interning its terms in this store's dictionary, and returns
 /// how many were new. The blank nodes of `ds` stay apart from blank nodes already here.
-pub fn Store.add_dataset(mut st: Store, ds: rdf.Dataset) -> u64 {
+pub fn Store.add_dataset(mut st: Store, ds: rdf.Dataset) -> u64 { st.add_dataset_into(ds, rdf.DEFAULT_GRAPH) }
+
+/// Like `add_dataset`, with the default graph of `ds` going to `graph`, a graph name of this
+/// store's dictionary. The named graphs of `ds` keep their names.
+pub fn Store.add_dataset_into(mut st: Store, ds: rdf.Dataset, graph: rdf.TermId) -> u64 {
     let scope = rdf.BlankScope.new()
     // Each term of `ds` is translated once; MAX_ID marks one not yet seen.
     let image: Vec<u32> = Vec.filled(ds.dict.len(), MAX_ID)
@@ -187,7 +191,7 @@ pub fn Store.add_dataset(mut st: Store, ds: rdf.Dataset) -> u64 {
             s: adopt(mut st.dict, ds.dict, q.s, mut image, mut scope),
             p: adopt(mut st.dict, ds.dict, q.p, mut image, mut scope),
             o: adopt(mut st.dict, ds.dict, q.o, mut image, mut scope),
-            g: adopt(mut st.dict, ds.dict, q.g, mut image, mut scope),
+            g: if q.g == rdf.DEFAULT_GRAPH { graph } else { adopt(mut st.dict, ds.dict, q.g, mut image, mut scope) },
         }
         if st.insert(moved) { added += 1 }
     }
