@@ -58,13 +58,17 @@ The `Accept` header chooses, with `q` values honoured. A graph is sent to the se
 | 404 | no such graph, or no such path |
 | 405, 406, 415 | a wrong method, `Accept` or `Content-Type` |
 | 413 | the body is larger than `--max-body` |
-| 500 | a well-formed request that was refused, such as a query over the row limit, or a change that could not be saved |
+| 409 | another writer changed the store, restart to reload it |
+| 500 | query row limit or rejected change, including a reasoning failure |
+| 503 | store unavailable, restart and verify the saved state before retrying |
 
 ## Behaviour worth knowing
 
 - **The dataset.** `default-graph-uri` and `named-graph-uri` parameters replace the query's
   own `FROM`. Without either, a query sees every graph.
-- **Updates.** A request applies whole or not at all. `LOAD` fetches nothing. The protocol's
+- **Updates.** A reasoning failure restores the previous graph and its inferences.
+  Allow memory for a second graph during writes with reasoning or persistence.
+  A storage failure suspends service until restart ([recovery](store.md#what-to-avoid)). `LOAD` fetches nothing. The protocol's
   `using-graph-uri` parameters are refused: write `USING` in the update.
 - **Reasoning.** With `--reason`, over a pipeline that reasons, or over a store that holds
   inferred triples, the rules run again after every change, the pipeline's own rule files

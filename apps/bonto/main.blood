@@ -173,7 +173,7 @@ priv fn open(input: Input, mut kg: pipeline.Kg) -> Option<persist.Synced> needs 
 priv fn open_into(input: Input, graph: str, create: bool, mut kg: pipeline.Kg) -> Option<persist.Synced> needs { std.sys.Fs } fails { pipeline.Failure } {
     let disk: Option<persist.Synced> = match input.store {
         .Some(dir) => .Some(try { persist.open(dir, create, mut kg.st, mut kg.prefixes)? } catch {
-            persist.Failure { msg } => fail pipeline.Failure { msg },
+            persist.Failure { msg, .. } => fail pipeline.Failure { msg },
         }),
         .None => .None,
     }
@@ -200,7 +200,7 @@ priv fn has_inferences(kg: pipeline.Kg) -> bool {
 /// Writes the graph to its store directory and says what changed there.
 priv fn save(mut disk: persist.Synced, kg: pipeline.Kg) needs { std.sys.Fs, std.sys.Stdio } fails { pipeline.Failure } {
     let saved = try { disk.save(kg.st, kg.prefixes)? } catch {
-        persist.Failure { msg } => fail pipeline.Failure { msg },
+        persist.Failure { msg, .. } => fail pipeline.Failure { msg },
     }
     print("${disk.dir}: ${kg.st.len()} statements (${saved.added} added, ${saved.removed} removed)\n")?
 }

@@ -150,7 +150,7 @@ test "a second process cannot save over changes it has not seen" {
             let _ = c.disk.save(c.st, c.prefixes)?
             "saved"
         } catch {
-            Failure { msg } => msg,
+            Failure { msg, .. } => msg,
         }
         assert refused == "/s/kg: the store was changed by another process since it was opened; nothing was saved"
         // Nothing of the refused save reached the disk, and it is refused again.
@@ -171,7 +171,7 @@ priv fn refusal(dir: str) -> str needs { std.sys.Fs } {
         let _ = opened(dir)?
         "opened"
     } catch {
-        Failure { msg } => msg,
+        Failure { msg, .. } => msg,
     }
 }
 
@@ -315,7 +315,7 @@ priv fn cut_short(cut: u64) -> str needs { std.sim.Disk } fails { rdf.io.SyntaxE
     std.sim.Disk.crash(cut.wrapping_mul(11400714819323198485))
     provide { std.sys.SimFs } {
         let after = try { opened(dir)? } catch {
-            Failure { msg } => return "$outcome, and then the store does not open: $msg",
+            Failure { msg, .. } => return "$outcome, and then the store does not open: $msg",
         }
         let found = lines(after.st)
         if found == new { return "$outcome, new" }
@@ -371,7 +371,7 @@ priv fn retried(cut: u64) -> str needs { std.sim.Disk } fails { rdf.io.SyntaxErr
         std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
         let again = try o.disk.save(o.st, o.prefixes)
         let after = try { opened("/s/kg")? } catch {
-            Failure { msg } => return "retried, and then the store does not open: $msg",
+            Failure { msg, .. } => return "retried, and then the store does not open: $msg",
         }
         if again is .Ok(_) && lines(after.st) == lines(o.st) { return "retried, saved" }
         "retried, and the store reads back as ${after.st.len()} statements where ${o.st.len()} were saved"
@@ -400,7 +400,7 @@ priv fn found(dir: str) -> str needs { std.sys.Fs } {
         let _ = open(dir, false, mut st, mut prefixes)?
         "opened"
     } catch {
-        Failure { msg } => msg,
+        Failure { msg, .. } => msg,
     }
 }
 

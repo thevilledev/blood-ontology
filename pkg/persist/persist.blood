@@ -12,6 +12,7 @@ namespace persist
 /// Why a store could not be opened or saved.
 @derive(Eq, Show)
 pub struct Failure {
+    pub conflict: bool = false
     pub msg: str
 }
 
@@ -329,11 +330,14 @@ pub fn Synced.save(mut s: Synced, st: rdf.store.Store, prefixes: rdf.io.Prefixes
     let on_disk = try number_at(mut db, "generation")
     let ours = match on_disk {
         .Ok(found) => (found ?? 0) == s.generation,
-        .Err(_) => false,
+        .Err(_) => {
+            db.close_quiet()
+            fail Failure { msg: "${s.dir}: cannot read the store generation" }
+        },
     }
     if !ours {
         db.close_quiet()
-        fail Failure { msg: "${s.dir}: the store was changed by another process since it was opened; nothing was saved" }
+        fail Failure { conflict: true, msg: "${s.dir}: the store was changed by another process since it was opened; nothing was saved" }
     }
     let wrote = try db.write_batch(batch)
     let closed = try db.close()
