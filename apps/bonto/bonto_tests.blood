@@ -119,7 +119,7 @@ test "query takes text or a file, reasons on request, and reads the clock it is 
         // The words of each command line, separated by `|`.
         let cases = [
             ("query|/d/in.ttl", "bonto: no query: give one with -e or a file with -f\n"),
-            ("query|-e|ASK {}", "bonto: no data: name RDF files or a pipeline with --pipeline\n"),
+            ("query|-e|ASK {}", "bonto: no data: name RDF files, a pipeline with --pipeline or a store with --store\n"),
             ("query|/d/in.ttl|-e|ASK {}|-f|/d/animals.rq", "bonto: give the query as text or as a file, not both\n"),
             ("query|/d/in.ttl|-e|ASK {}|--format|nt", "bonto: an ASK answer is true or false: choose tsv, csv, json or xml\n"),
             ("query|/d/in.ttl|-e|ASK {}|--format|pdf", "bonto: unknown format `pdf`: choose tsv, csv, json, xml, nt or ttl\n"),
@@ -322,5 +322,100 @@ test "mcp over the demo pipeline explains the pipeline's own inferences" {
         assert r.code == 0 && r.err == "" && lines.len() == 3
         assert lines[1].contains(":Stockholm a :Operator   [prp-dom]\\n  :operates rdfs:domain :Operator   [stated]\\n  :Stockholm :operates :ArlandaExpress   [stated]\\n")
         assert lines[2].contains("statements: 336 (97 stated, 239 inferred)\\nconsistency: 1 contradiction\\n")
+    }
+}
+
+test "load keeps files in a store directory, and other commands start from it" {
+    provide { std.sys.MemFs } {
+        pipeline.write_file("/d/data.ttl", DATA)?
+        let made = ran(["load", "--store", "/s/kg", "/d/data.ttl"])
+        assert made.code == 0 && made.err == "" && made.out == "/s/kg: 3 statements (3 added, 0 removed)\n"
+        let q = ran(["query", "--store", "/s/kg", "-e", "SELECT ?x WHERE { ?x a <http://e/Dog> }"])
+        assert q.code == 0 && q.out == "?x\n<http://e/rex>\n"
+        // The same file again changes nothing; another file is added to what is there.
+        assert ran(["load", "--store", "/s/kg", "/d/data.ttl"]).out == "/s/kg: 3 statements (0 added, 0 removed)\n"
+        pipeline.write_file("/d/more.ttl", "<http://e/tom> a <http://e/Cat> .")?
+        assert ran(["load", "--store", "/s/kg", "/d/more.ttl", "--graph", "http://e/g/cats"]).out == "/s/kg: 4 statements (1 added, 0 removed)\n"
+        assert ran(["query", "--store", "/s/kg", "-e", "SELECT ?g WHERE { GRAPH ?g { ?s a <http://e/Cat> } }"]).out == "?g\n<http://e/g/cats>\n"
+        // Prefixes are kept with the graph.
+        assert ran(["convert", "--store", "/s/kg", "--to", "ttl"]).out.starts_with("@prefix : <http://e/> .\n")
+        // Files named next to a store are read on top of it and not kept by a command that only reads.
+        pipeline.write_file("/d/extra.ttl", "<http://e/kit> a <http://e/Cat> .")?
+        assert ran(["query", "--store", "/s/kg", "/d/extra.ttl", "-e", "SELECT (COUNT(*) AS ?n) WHERE { ?s a <http://e/Cat> }"]).out == "?n\n2\n"
+        assert ran(["query", "--store", "/s/kg", "-e", "SELECT (COUNT(*) AS ?n) WHERE { ?s a <http://e/Cat> }"]).out == "?n\n1\n"
+    }
+}
+
+test "a store is made by load alone, and a wrong store or graph name is refused" {
+    provide { std.sys.MemFs } {
+        pipeline.write_file("/d/data.ttl", DATA)?
+        let none = ran(["query", "--store", "/s/none", "-e", "ASK {}"])
+        assert none.code == 1 && none.out == "" && none.err == "bonto: /s/none: no store here; `bonto load --store` makes one\n"
+        assert !persist.exists("/s/none")
+        for command in ["serve", "mcp", "explain", "update", "convert", "reason"] {
+            assert ran([command.clone(), "--store", "/s/none", "-e", "ASK {}", "-t", ":a :b :c"]).code != 0
+            assert !persist.exists("/s/none")
+        }
+        assert ran(["load", "/d/data.ttl"]).err == "bonto: load needs a store directory: --store DIR\n"
+        let named = ran(["load", "--store", "/s/kg", "/d/data.ttl", "--graph", "not an iri"])
+        assert named.code == 1 && named.err == "bonto: --graph `not an iri` is not an absolute IRI\n" && !persist.exists("/s/kg")
+        // A directory with other things in it is not turned into a store.
+        assert ran(["load", "--store", "/d", "/d/data.ttl"]).err == "bonto: /d: not a store, and not empty\n"
+        // A file that does not parse leaves the store as it was.
+        let _ = ran(["load", "--store", "/s/kg", "/d/data.ttl"])
+        pipeline.write_file("/d/bad.ttl", "<http://e/a> <http://e/p> .")?
+        assert ran(["load", "--store", "/s/kg", "/d/bad.ttl"]).code == 1
+        assert ran(["query", "--store", "/s/kg", "-e", "SELECT (COUNT(*) AS ?n) WHERE { ?s ?p ?o }"]).out == "?n\n3\n"
+    }
+}
+
+test "update saves to the store, and a store that holds inferences keeps them up to date" {
+    provide { std.sys.MemFs } {
+        pipeline.write_file("/d/data.ttl", DATA)?
+        let animals: Vec<str> = ["query", "--store", "/s/kg", "-e", "SELECT ?x WHERE { ?x a <http://e/Animal> } ORDER BY ?x"]
+        let _ = ran(["load", "--store", "/s/kg", "/d/data.ttl"])
+        assert ran(animals).out == "?x\n"
+        // Without inferences in the store an update adds none.
+        let plain = ran(["update", "--store", "/s/kg", "-e", "INSERT DATA { <http://e/fido> a <http://e/Dog> }"])
+        assert plain.code == 0 && plain.out == "/s/kg: 4 statements (1 added, 0 removed)\n"
+        assert ran(animals).out == "?x\n"
+
+        // load --reason keeps what follows; from then on changes run the rules without being asked.
+        let reasoned = ran(["load", "--store", "/s/kg", "--reason"])
+        assert reasoned.code == 0 && reasoned.out.starts_with("/s/kg: ") && reasoned.out.ends_with(" removed)\n")
+        assert ran(animals).out == "?x\n<http://e/fido>\n<http://e/rex>\n"
+        let _ = ran(["update", "--store", "/s/kg", "-e", "INSERT DATA { <http://e/kit> a <http://e/Dog> }"])
+        assert ran(animals).out == "?x\n<http://e/fido>\n<http://e/kit>\n<http://e/rex>\n"
+        let _ = ran(["update", "--store", "/s/kg", "-e", "DELETE DATA { <http://e/rex> a <http://e/Dog> }"])
+        assert ran(animals).out == "?x\n<http://e/fido>\n<http://e/kit>\n"
+        pipeline.write_file("/d/more.ttl", "<http://e/max> a <http://e/Dog> .")?
+        let _ = ran(["load", "--store", "/s/kg", "/d/more.ttl"])
+        assert ran(animals).out == "?x\n<http://e/fido>\n<http://e/kit>\n<http://e/max>\n"
+
+        // With --output the result is written out as well as saved.
+        let both = ran(["update", "--store", "/s/kg", "-e", "DELETE WHERE { <http://e/max> ?p ?o }", "-o", "/d/out.nt"])
+        assert both.code == 0 && both.out.starts_with("/s/kg: ") && pipeline.read_file("/d/out.nt")?.contains("<http://e/kit>")
+        assert ran(animals).out == "?x\n<http://e/fido>\n<http://e/kit>\n"
+        // An update that fails saves nothing.
+        assert ran(["update", "--store", "/s/kg", "-e", "DELETE WHERE { ?s ?p ?o } ; LOAD <http://e/remote>"]).code == 1
+        assert ran(animals).out == "?x\n<http://e/fido>\n<http://e/kit>\n"
+    }
+}
+
+test "serve and mcp start from a store, and only a server that allows updates writes to it" {
+    provide { std.sys.MemFs } {
+        pipeline.write_file("/d/data.ttl", DATA)?
+        let _ = ran(["load", "--store", "/s/kg", "/d/data.ttl", "--reason"])
+        let open = serving(["serve", "--store", "/s/kg", "--allow-update"])?
+        // The store held inferences, so the server reasons without --reason.
+        assert open.disk is .Some(_) && open.settings.reason
+        let made = endpoint.answer(mut open, endpoint.Ask { method: "POST", path: "/update", content_type: "application/sparql-update", body: "INSERT DATA { <http://e/tom> a <http://e/Dog> }" })
+        assert endpoint.settle(mut open, move made).status == 204
+        assert ran(["query", "--store", "/s/kg", "-e", "SELECT ?x WHERE { ?x a <http://e/Animal> } ORDER BY ?x"]).out == "?x\n<http://e/rex>\n<http://e/tom>\n"
+        let closed = serving(["serve", "--store", "/s/kg"])?
+        assert closed.disk is .None && !closed.settings.allow_update && closed.kg.st.len() == open.kg.st.len()
+
+        let r = conversed(["mcp", "--store", "/s/kg"], [MCP_HELLO, tool_call(2, "explain_inference", "{\"triple\":\":tom a :Animal\"}")])
+        assert r.code == 0 && r.out.trim().split("\n")[1].contains(":tom a :Animal   [cax-sco]")
     }
 }

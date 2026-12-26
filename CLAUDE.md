@@ -38,17 +38,18 @@ Run commands from the repository root: conformance tests read fixtures by relati
 | `pkg/sparql` | `sparql` | SPARQL 1.1 query and update: parser, algebra, evaluator, functions, result writers |
 | `pkg/owlrl` | `owlrl` | OWL 2 RL reasoner: rule language, rule table, forward-chaining engine, consistency report |
 | `pkg/pipeline` | `pipeline` | knowledge graph in memory, pipeline files, stages, consistency and explain text |
+| `pkg/persist` | `persist` | the store directory: a graph kept in a `kv` database, read whole and saved as atomic batches |
 | `pkg/endpoint` | `endpoint` | SPARQL Protocol and Graph Store Protocol as plain values (`answer`), and the `http.App` layer around it |
 | `pkg/kgmcp` | `kgmcp` | the four read-only Model Context Protocol tools and their session |
-| `apps/bonto` | `bonto` | the command-line tool: parse, convert, reason, query, update, explain, run, serve, mcp |
+| `apps/bonto` | `bonto` | the command-line tool: parse, convert, reason, query, update, explain, run, load, serve, mcp |
 | `demo` | | railway ontology, data, queries and expected answers; `bonto run demo/pipeline.toml` |
 | `third_party/rdf-tests` | (submodule) | W3C conformance suites, pinned |
 
 ## Rules
 
 - Everything semantic-web is implemented here against the W3C specs. Blood's own packages are
-  used only for plumbing (regex, decimal, HTTP, TOML, MCP framing).
-- Every package sets `caps`. Library packages take `caps: []`; only `pipeline`, `endpoint`, `kgmcp`, tests and apps touch the host.
+  used only for plumbing (regex, decimal, HTTP, TOML, MCP framing, the `kv` storage engine).
+- Every package sets `caps`. Library packages take `caps: []`; only `pipeline`, `persist`, `endpoint`, `kgmcp`, tests and apps touch the host.
 - Parsers handle untrusted input: return a typed failure with line and column, never trap.
 - A name that arrives from outside an RDF parser (a URL parameter, a config key, a tool argument)
   is checked with `iri.is_writable` before it becomes a term; `iri.is_absolute` only looks for a scheme.

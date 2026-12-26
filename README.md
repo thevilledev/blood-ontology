@@ -19,7 +19,7 @@ An RDF, SPARQL and OWL RL pipeline and knowledge graph engine, written from firs
 | M7 Pipeline, `bonto` CLI, demo ontology | done |
 | M8 SPARQL HTTP endpoint | done |
 | M9 MCP server | done |
-| M10 Persistent store on `kv` | planned |
+| M10 Persistent store on `kv` | done |
 
 ## Quick start
 
@@ -40,10 +40,12 @@ blood build bonto.main -o bonto       # one binary
 | `bonto update FILE... -e UPDATE` | applies a SPARQL update and writes the result |
 | `bonto explain FILE... -t TRIPLE` | shows the rules and stated triples behind an inferred triple |
 | `bonto run PIPELINE.toml` | runs a pipeline; exits 1 if a check fails; `--bless` writes the expected answers |
+| `bonto load --store DIR FILE...` | adds files, or a pipeline's graph, to a store directory; `--reason` keeps what follows |
 | `bonto serve FILE...` | serves the graph over HTTP on this machine; read-only unless `--allow-update` |
 | `bonto mcp FILE...` | offers the graph to an AI assistant as read-only tools (Model Context Protocol, stdio) |
 
-Every command that takes files also takes `-p PIPELINE.toml` to work on a pipeline's graph.
+Every command that takes files also takes `-p PIPELINE.toml` to work on a pipeline's graph
+and `--store DIR` to start from a graph kept on disk.
 Files are read by extension: `.nt`, `.nq`, `.ttl`, `.trig`, `.rdf`, `.owl`.
 
 ### Pipeline files
@@ -79,6 +81,30 @@ part = "all"                       # all, stated, inferred or default; or graph 
 
 Without a `report`, any contradiction fails the run. A key the reader does not know is an
 error. [`demo/`](demo/README.md) walks through a complete example.
+
+### The store directory
+
+```sh
+./bonto load --store kg demo/ontology.ttl demo/data.ttl --reason   # make the store, infer, keep both
+./bonto query --store kg -e 'SELECT (COUNT(*) AS ?n) WHERE { ?s ?p ?o }'
+./bonto update --store kg -e 'INSERT DATA { <http://example.org/a> a <http://example.org/B> }'
+./bonto serve --store kg --allow-update                           # every change is saved before the reply
+```
+
+A store directory is a `kv` database (Blood's log-structured key-value engine) holding the
+statements, their terms, and the prefixes. It is a durable copy of the graph, not a query
+engine: a command reads the whole store into memory, works there, and writes back what changed.
+
+- `load`, `update` and `serve --allow-update` write to the store. Every other command only
+  reads it, and files named next to `--store` are then read on top without being kept.
+- Only `load` makes a store, and only in a directory that is missing or empty.
+- A save is one atomic batch, synced to disk: after a crash the store holds the graph from
+  before the change or from after it. The tests cut a save short at every disk write.
+- A store that holds inferred triples keeps them current: commands that change it run the
+  rules again without `--reason`. Reasons for `explain` are not stored; they are worked out
+  again when asked for.
+- Two processes must not write to one store. A process that finds the store changed under it
+  refuses to save, and says so, rather than overwrite; start it again to pick up the changes.
 
 ### The HTTP endpoint
 
@@ -206,6 +232,9 @@ Where it departs from the rule tables:
   no connections itself. `bonto` and pipelines hand it local files named by `file:` IRI;
   nothing is fetched over the network.
 - The Turtle writer does not fold collections or blank nodes into `( )` and `[ ]`.
+- The store directory is persistence, not scale: the graph has to fit in memory, and each save
+  compares the whole graph with what was last written. A term stays on disk after its last
+  statement is removed.
 - The HTTP endpoint answers one request at a time and has no time limit on a query; the row
   limit is what bounds the work. It has no authentication and no TLS, which is why it binds
   to this machine only. `LOAD` fetches nothing, and the protocol's `using-graph-uri`

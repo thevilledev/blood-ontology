@@ -242,7 +242,7 @@ test "an Accept header is weighed by quality and by how exactly it names a type"
 
 test "through HTTP: routes, headers and bodies" {
     let served = server(true, false)?
-    provide { std.sys.Clock.Fixed, Sparql(move served) } {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, Sparql(move served) } {
         let q = http.call(.Get, "/sparql?query=${enc("SELECT ?x WHERE { ?x a <http://e/Dog> }")}", "Accept: text/csv\r\n")
         assert q.status == 200 && q.content_type == "text/csv; charset=utf-8"
         assert std.bytes.eq(q.body.as_bytes(), "x\r\nhttp://e/rex\r\n")
@@ -264,6 +264,16 @@ test "through HTTP: routes, headers and bodies" {
         assert wrong.status == 405 && wrong.headers.contains("Allow: POST")
         assert http.call(.Post, "/sparql", "Content-Type: application/sparql-query\r\n", "SELECT").status == 400
         assert http.call(.Get, "/").status == 200
+    }
+}
+
+test "through HTTP: a change reaches the store directory" {
+    provide { std.sys.MemFs } {
+        let served = stored("/s/kg", false)?
+        provide { std.sys.Clock.Fixed, Sparql(move served) } {
+            assert http.call(.Post, "/update", "Content-Type: application/sparql-update\r\n", "INSERT DATA { <http://e/a> <http://e/p> 1 }").status == 204
+        }
+        assert on_disk("/s/kg", "<http://e/a> <http://e/p> 1")? == "n\r\n1\r\n"
     }
 }
 
@@ -317,4 +327,64 @@ test "any request gets a reply, and a read-only server is never changed" (seed: 
     assert more.contains(changed.status)
     // A reply that is not a success leaves the graph as it was.
     if changed.status >= 400 { assert open.kg.st.to_nquads() == before }
+}
+
+/// A server whose graph is kept in the store directory `dir`.
+priv fn stored(dir: str, reason: bool) -> Server needs { std.sys.Fs } fails { pipeline.Failure, persist.Failure } {
+    let kg = pipeline.Kg.new()
+    let disk = persist.open(dir, true, mut kg.st, mut kg.prefixes)?
+    if reason { kg.reason(pipeline.Reasoning {})? }
+    Server { kg, settings: Settings { allow_update: true, reason, reasoning: pipeline.Reasoning {} }, disk: .Some(disk) }
+}
+
+/// One request answered and its change, if any, written to the store.
+priv fn settled(mut s: Server, method: str, path: str, query: str, content_type: str, body: str) -> Reply needs { std.sys.Fs } {
+    let made = send(mut s, method, path, query, content_type, body)
+    settle(mut s, move made)
+}
+
+/// What a new process finds in the store, as a count of statements matching the pattern.
+priv fn on_disk(dir: str, pattern: str) -> str needs { std.sys.Fs } fails { pipeline.Failure, persist.Failure } {
+    let s = stored(dir, false)?
+    get(mut s, "/sparql", "query=${enc("SELECT (COUNT(*) AS ?n) WHERE { $pattern }")}", "text/csv").body
+}
+
+test "a server with a store directory writes each change before it replies" {
+    provide { std.sys.MemFs } {
+        let s = stored("/s/kg", true)?
+        let made = settled(mut s, "POST", "/update", "", "application/sparql-update", "PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#> INSERT DATA { <http://e/Dog> rdfs:subClassOf <http://e/Animal> . <http://e/rex> a <http://e/Dog> }")
+        assert made == Reply { status: 204, body: "" } && !s.dirty
+        // What was inferred is kept too.
+        assert on_disk("/s/kg", "<http://e/rex> a <http://e/Animal>")? == "n\r\n1\r\n"
+        assert settled(mut s, "PUT", "/data", "graph=${enc("http://e/g")}", "text/turtle", "<http://e/a> <http://e/p> 1 , 2 .").status == 201
+        assert on_disk("/s/kg", "GRAPH <http://e/g> { ?s ?p ?o }")? == "n\r\n2\r\n"
+        assert settled(mut s, "DELETE", "/data", "graph=${enc("http://e/g")}", "", "").status == 204
+        assert on_disk("/s/kg", "GRAPH <http://e/g> { ?s ?p ?o }")? == "n\r\n0\r\n"
+        assert settled(mut s, "POST", "/update", "", "application/sparql-update", "DELETE DATA { <http://e/rex> a <http://e/Dog> }").status == 204
+        assert on_disk("/s/kg", "<http://e/rex> a ?c")? == "n\r\n0\r\n"
+
+        // A request that changes nothing, or is refused, writes nothing.
+        let before = on_disk("/s/kg", "?s ?p ?o")?
+        assert settled(mut s, "GET", "/sparql", "query=ASK%7B%7D", "", "").status == 200
+        assert settled(mut s, "POST", "/update", "", "application/sparql-update", "INSERT DATA { broken").status == 400
+        assert settled(mut s, "POST", "/update", "", "application/sparql-update", "INSERT DATA { <http://e/x> <http://e/p> 1 } ; LOAD <http://e/remote>").status == 500
+        assert !s.dirty && on_disk("/s/kg", "?s ?p ?o")? == before
+    }
+}
+
+test "a server does not save over a store another process changed" {
+    provide { std.sys.MemFs } {
+        let s = stored("/s/kg", false)?
+        assert settled(mut s, "POST", "/update", "", "application/sparql-update", "INSERT DATA { <http://e/a> <http://e/p> 1 }").status == 204
+        let other = stored("/s/kg", false)?
+        assert settled(mut other, "POST", "/update", "", "application/sparql-update", "INSERT DATA { <http://e/a> <http://e/p> 2 }").status == 204
+        let refused = settled(mut s, "POST", "/update", "", "application/sparql-update", "INSERT DATA { <http://e/a> <http://e/p> 3 }")
+        assert refused == Reply { status: 500, body: "the change was made but could not be saved: /s/kg: the store was changed by another process since it was opened; nothing was saved\n" }
+        // The change is still owed to the disk, and the store holds what the other process wrote.
+        assert s.dirty && on_disk("/s/kg", "<http://e/a> <http://e/p> ?o")? == "n\r\n2\r\n"
+        // A server without a store directory has nothing to write.
+        let plain = server(true, false)?
+        assert settled(mut plain, "POST", "/update", "", "application/sparql-update", "INSERT DATA { <http://e/a> <http://e/p> 1 }").status == 204
+        assert !plain.dirty
+    }
 }

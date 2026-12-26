@@ -22,6 +22,10 @@ pub struct Settings {
 pub struct Server {
     pub kg: pipeline.Kg
     pub settings: Settings
+    /// The store directory the graph is kept in, when it has one.
+    pub disk: Option<persist.Synced> = .None
+    /// A change was made that `settle` has yet to write to the store directory.
+    pub dirty: bool = false
 }
 
 /// One request. Only what the protocols look at.
@@ -267,6 +271,7 @@ priv fn query_request(s: Server, a: Ask) -> Reply {
 
 /// Brings the inferred graph up to date after a change, when the server reasons.
 priv fn after_change(mut s: Server) -> Option<Reply> {
+    s.dirty = true
     if !s.settings.reason { return .None }
     try {
         s.kg.reason(s.settings.reasoning)?
@@ -395,4 +400,25 @@ pub fn answer(mut s: Server, a: Ask) -> Reply {
         return Reply { status: 200, body: HELP }
     }
     refuse(404, "there is nothing at ${a.path}: try /sparql, /update or /data")
+}
+
+/// Writes a change `answer` made to the server's store directory, if it has one. When that
+/// fails the reply says so in place of what `answer` gave: the change stands in memory, is
+/// not on disk, and is written with the next change that saves.
+pub fn settle(mut s: Server, move reply: Reply) -> Reply needs { std.sys.Fs } {
+    if !s.dirty { return reply }
+    let held: Option<persist.Synced> = std.mem.replace<Option<persist.Synced>>(mut s.disk, .None)
+    let .Some(disk) = held else {
+        s.dirty = false
+        return reply
+    }
+    let saved = try disk.save(s.kg.st, s.kg.prefixes)
+    s.disk = .Some(disk)
+    match saved {
+        .Ok(_) => {
+            s.dirty = false
+            reply
+        }
+        .Err(e) => refuse(500, "the change was made but could not be saved: ${e.msg}"),
+    }
 }

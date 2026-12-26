@@ -1,0 +1,355 @@
+/// A store directory holds one `kv` database with four kinds of key:
+///
+/// - `t` + term number (4 bytes, big-endian) names a term; the value is the term.
+/// - `q` + graph, subject, predicate, object numbers (16 bytes) is one statement; no value.
+/// - `p` + prefix name gives the prefix's IRI.
+/// - `m` + a word holds the format, the generation and the next free term number.
+///
+/// Term numbers on disk are the directory's own and never change. Number 0 is the default
+/// graph. A term stays on disk after its last statement is removed.
+namespace persist
+
+/// Why a store could not be opened or saved.
+@derive(Eq, Show)
+pub struct Failure {
+    pub msg: str
+}
+
+/// What a save wrote.
+@derive(Copy, Eq, Show)
+pub struct Saved {
+    pub added: u64
+    pub removed: u64
+    pub terms: u64
+}
+
+/// A store directory and what it held when this process last read or wrote it.
+pub struct Synced {
+    pub dir: str
+    /// Counts the saves the directory has seen. A save is refused when the directory has
+    /// moved on, which means another process wrote to it.
+    priv generation: u64
+    /// The statements on disk, sorted.
+    priv quads: Vec<rdf.Quad>
+    /// The number on disk of each term in memory, by its id; 0 for a term not on disk.
+    priv disk_of: Vec<u32>
+    priv next: u32
+    /// The prefixes on disk, as name and IRI.
+    priv prefixes: Vec<(str, str)>
+}
+
+priv const FORMAT: str = "bonto-store-1"
+
+priv fn failure(dir: str, what: str, e: kv.Error) -> Failure {
+    let why: str = match e {
+        .Locked => "another process has it open",
+        .Corrupt => "its files are damaged",
+        .Io => "a file could not be read or written",
+        .CommitUnknown => "a write may or may not have reached the disk: open it again to find out",
+        .Poisoned => "an earlier write failed: open it again",
+        .Exhausted => "the change is too large to write at once",
+        .NotFound => "a file is missing",
+        _ => "the storage engine refused ($e)",
+    }
+    Failure { msg: "$dir: cannot $what the store: $why" }
+}
+
+priv fn meta_key(word: str) -> std.bytes.Bytes {
+    let k = std.bytes.Bytes.new()
+    k.push_str("m")
+    k.push_str(word)
+    k
+}
+
+priv fn term_key(number: u32) -> std.bytes.Bytes {
+    let k = std.bytes.Bytes.new()
+    k.push_str("t")
+    k.push_u32_be(number)
+    k
+}
+
+priv fn quad_key(g: u32, s: u32, p: u32, o: u32) -> std.bytes.Bytes {
+    let k = std.bytes.Bytes.new()
+    k.push_str("q")
+    k.push_u32_be(g)
+    k.push_u32_be(s)
+    k.push_u32_be(p)
+    k.push_u32_be(o)
+    k
+}
+
+priv fn prefix_key(name: str) -> std.bytes.Bytes {
+    let k = std.bytes.Bytes.new()
+    k.push_str("p")
+    k.push_str(name)
+    k
+}
+
+/// A term as bytes: `I` and the IRI, `B` and the label, or `L`, the length of the lexical
+/// form, the lexical form, the length of the datatype, the datatype, and the language tag.
+priv fn term_bytes(t: rdf.Term) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    match t {
+        .Iri { value } => {
+            b.push_str("I")
+            b.push_str(value)
+        }
+        .Blank { label } => {
+            b.push_str("B")
+            b.push_str(label)
+        }
+        .Literal { lexical, datatype, lang } => {
+            b.push_str("L")
+            b.push_u32_be(lexical.len().to_u32())
+            b.push_str(lexical)
+            b.push_u32_be(datatype.len().to_u32())
+            b.push_str(datatype)
+            b.push_str(lang)
+        }
+    }
+    b
+}
+
+priv fn text_of(bytes: [u8], from: u64, to: u64) -> Option<str> {
+    if from > to || to > bytes.len() { return .None }
+    try { .Some(std.bytes.to_str(bytes[from..to])?) } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+/// Reads a term back; `.None` when the bytes are not one.
+priv fn term_of(bytes: [u8]) -> Option<rdf.Term> {
+    if bytes.len() == 0 { return .None }
+    let kind = bytes[0]
+    if kind == 'I' { return .Some(.Iri { value: text_of(bytes, 1, bytes.len())? }) }
+    if kind == 'B' { return .Some(.Blank { label: text_of(bytes, 1, bytes.len())? }) }
+    if kind != 'L' || bytes.len() < 9 { return .None }
+    let lexical_len = std.bytes.load_u32_be(bytes, 1).to_u64()
+    let lexical_end = 5 + lexical_len
+    if lexical_end + 4 > bytes.len() { return .None }
+    let datatype_len = std.bytes.load_u32_be(bytes, lexical_end).to_u64()
+    let datatype_end = lexical_end + 4 + datatype_len
+    if datatype_end > bytes.len() { return .None }
+    .Some(.Literal {
+        lexical: text_of(bytes, 5, lexical_end)?,
+        datatype: text_of(bytes, lexical_end + 4, datatype_end)?,
+        lang: text_of(bytes, datatype_end, bytes.len())?,
+    })
+}
+
+priv fn number_at(mut db: kv.KvDb, word: str) -> Option<u64> needs { std.sys.Fs } fails { kv.Error } {
+    let .Some(value) = db.get(meta_key(word).view_of())? else { return .None }
+    if value.len() != 8 { return .None }
+    .Some(std.bytes.load_u64_be(value, 0))
+}
+
+/// Reads everything in an open database into an empty store. A record that cannot be read
+/// is a `Failure`; a file that cannot be read is the engine's own error.
+priv fn read_all(mut db: kv.KvDb, dir: str, mut st: rdf.store.Store, mut prefixes: rdf.io.Prefixes) -> std.Result<Synced, Failure> needs { std.sys.Fs } fails { kv.Error } {
+    let damaged: std.Result<Synced, Failure> = .Err(Failure { msg: "$dir: the store is damaged: a record cannot be read" })
+    let format = db.get(meta_key("format").view_of())?
+    let s = Synced { dir: dir.clone(), generation: 0, quads: [], disk_of: [], next: 1, prefixes: [] }
+    let .Some(found) = format else {
+        // A directory with no format record is a new store, unless it holds something else.
+        if db.scan(.None, .None)?.len() > 0 { return .Err(Failure { msg: "$dir: not a bonto store" }) }
+        let first = kv.WriteBatch.new()
+        first.put(meta_key("format").view_of(), FORMAT)
+        db.write_batch(first)?
+        return .Ok(s)
+    }
+    if !std.bytes.eq(found, FORMAT) { return .Err(Failure { msg: "$dir: a store of a format this bonto does not read" }) }
+    s.generation = number_at(mut db, "generation")? ?? 0
+    s.next = (number_at(mut db, "next")? ?? 1).to_u32()
+
+    // Terms first: `mem_of` gives the id in memory of each number on disk.
+    let mem_of: std.Map<u32, u32> = std.Map.new()
+    mem_of.insert(0, rdf.DEFAULT_GRAPH.raw)
+    for e in db.scan_prefix("t")? {
+        if e.key.len() != 5 { return damaged }
+        let number = std.bytes.load_u32_be(e.key, 1)
+        let .Some(term) = term_of(e.value) else { return damaged }
+        let id = st.dict.intern(term)
+        if number == 0 || number >= s.next || mem_of.contains(number) { return damaged }
+        mem_of.insert(number, id.raw)
+        while s.disk_of.len() <= id.raw.to_u64() { s.disk_of.push(0) }
+        if s.disk_of[id.raw.to_u64()] != 0 { return damaged }
+        s.disk_of[id.raw.to_u64()] = number
+    }
+    for e in db.scan_prefix("q")? {
+        if e.key.len() != 17 { return damaged }
+        let ids: Vec<u32> = []
+        for i in 0..4 {
+            let number = std.bytes.load_u32_be(e.key, 1 + 4 * i)
+            if !mem_of.contains(number) { return damaged }
+            ids.push(mem_of.get(number) ?? 0)
+        }
+        // Only a graph name may be the default graph.
+        if ids[1] == rdf.DEFAULT_GRAPH.raw || ids[2] == rdf.DEFAULT_GRAPH.raw || ids[3] == rdf.DEFAULT_GRAPH.raw { return damaged }
+        let _ = st.insert(rdf.Quad { s: rdf.TermId { raw: ids[1] }, p: rdf.TermId { raw: ids[2] }, o: rdf.TermId { raw: ids[3] }, g: rdf.TermId { raw: ids[0] } })
+    }
+    for e in db.scan_prefix("p")? {
+        let .Some(name) = text_of(e.key, 1, e.key.len()) else { return damaged }
+        let .Some(target) = text_of(e.value, 0, e.value.len()) else { return damaged }
+        prefixes.set(name, target)
+        s.prefixes.push((name, target))
+    }
+    s.quads = sorted(st)
+    .Ok(s)
+}
+
+priv fn quad_order(a: rdf.Quad, b: rdf.Quad) -> std.Ordering {
+    if a.g != b.g { return a.g.raw.cmp(b.g.raw) }
+    if a.s != b.s { return a.s.raw.cmp(b.s.raw) }
+    if a.p != b.p { return a.p.raw.cmp(b.p.raw) }
+    a.o.raw.cmp(b.o.raw)
+}
+
+priv fn sorted(st: rdf.store.Store) -> Vec<rdf.Quad> {
+    let all = st.matching(rdf.store.Pattern {})
+    all.sort_by({ a, b => quad_order(a, b) })
+    all
+}
+
+/// Opens the store at `dir` and reads it into `st`, which must be empty, and `prefixes`.
+/// With `create`, a directory that is missing or empty becomes a new, empty store; without
+/// it, a directory that holds no store is refused. A directory that holds something else is
+/// never written to.
+pub fn open(dir: str, create: bool, mut st: rdf.store.Store, mut prefixes: rdf.io.Prefixes) -> Synced needs { std.sys.Fs } fails { Failure } {
+    if !st.is_empty() { fail Failure { msg: "$dir: a store is opened into an empty graph" } }
+    if !exists(dir) {
+        if !create { fail Failure { msg: "$dir: no store here; `bonto load --store` makes one" } }
+        let entries: u64 = try { std.sys.Fs.list(dir)?.len() } catch {
+            // Not a directory that can be listed: most likely not there yet.
+            std.sys.IoError { .. } => 0,
+        }
+        if entries > 0 { fail Failure { msg: "$dir: not a store, and not empty" } }
+    }
+    let db = try { kv.KvDb.open(dir)? } catch {
+        e => fail failure(dir, "open", e),
+    }
+    let read = try read_all(mut db, dir, mut st, mut prefixes)
+    db.close_quiet()
+    match read {
+        .Ok(.Ok(s)) => s,
+        .Ok(.Err(problem)) => fail problem,
+        .Err(e) => fail failure(dir, "read", e),
+    }
+}
+
+/// Whether the directory holds a store already.
+pub fn exists(dir: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(std.path.join(dir, "CURRENT")) ?? false
+}
+
+priv fn u64_bytes(v: u64) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_be(v)
+    b
+}
+
+/// The number on disk of a term in memory, giving it one and writing the term when it has
+/// none. New numbers are noted in `fresh` and take effect only once the batch is written.
+priv fn number_of(s: Synced, st: rdf.store.Store, id: rdf.TermId, mut fresh: std.Map<u32, u32>, mut next: u32, mut batch: kv.WriteBatch) -> u32 fails { Failure } {
+    if id == rdf.DEFAULT_GRAPH { return 0 }
+    let at = id.raw.to_u64()
+    if at < s.disk_of.len() && s.disk_of[at] != 0 { return s.disk_of[at] }
+    if fresh.get_cloned(id.raw) is .Some(n) { return n }
+    let .Some(term) = st.dict.term(id) else { fail Failure { msg: "${s.dir}: a statement names a term the graph does not hold" } }
+    if next == 0xffff_ffff { fail Failure { msg: "${s.dir}: the store has run out of term numbers" } }
+    let number = next
+    next += 1
+    batch.put(term_key(number).view_of(), term_bytes(term).view_of())
+    fresh.insert(id.raw, number)
+    number
+}
+
+/// Writes what changed in `st` and `prefixes` since the last save or open, all of it or
+/// none. Nothing is written when nothing changed.
+pub fn Synced.save(mut s: Synced, st: rdf.store.Store, prefixes: rdf.io.Prefixes) -> Saved needs { std.sys.Fs } fails { Failure } {
+    let now = sorted(st)
+    let batch = kv.WriteBatch.new()
+    let fresh: std.Map<u32, u32> = std.Map.new()
+    let next = s.next
+    let out = Saved { added: 0, removed: 0, terms: 0 }
+
+    // Both lists are sorted the same way: walk them together.
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < s.quads.len() || j < now.len() {
+        let order: std.Ordering = if i >= s.quads.len() { .Greater } else if j >= now.len() { .Less } else { quad_order(s.quads[i], now[j]) }
+        match order {
+            .Equal => {
+                i += 1
+                j += 1
+            }
+            .Less => {
+                // On disk and no longer in the graph. Its terms have numbers already.
+                let q = s.quads[i]
+                let g = number_of(s, st, q.g, mut fresh, mut next, mut batch)?
+                let subject = number_of(s, st, q.s, mut fresh, mut next, mut batch)?
+                let p = number_of(s, st, q.p, mut fresh, mut next, mut batch)?
+                let o = number_of(s, st, q.o, mut fresh, mut next, mut batch)?
+                batch.delete(quad_key(g, subject, p, o).view_of())
+                out.removed += 1
+                i += 1
+            }
+            .Greater => {
+                let q = now[j]
+                let g = number_of(s, st, q.g, mut fresh, mut next, mut batch)?
+                let subject = number_of(s, st, q.s, mut fresh, mut next, mut batch)?
+                let p = number_of(s, st, q.p, mut fresh, mut next, mut batch)?
+                let o = number_of(s, st, q.o, mut fresh, mut next, mut batch)?
+                batch.put(quad_key(g, subject, p, o).view_of(), "")
+                out.added += 1
+                j += 1
+            }
+        }
+    }
+    out.terms = (next - s.next).to_u64()
+
+    // Prefixes are only ever added or given a new IRI.
+    let names = prefixes.names()
+    let iris = prefixes.iris()
+    let declared: Vec<(str, str)> = []
+    let prefixes_changed = names.len() != s.prefixes.len()
+    for k in 0..names.len() {
+        declared.push((names[k].clone(), iris[k].clone()))
+        if k >= s.prefixes.len() || s.prefixes[k] != declared[k] {
+            prefixes_changed = true
+            batch.put(prefix_key(names[k]).view_of(), iris[k])
+        }
+    }
+    if out.added == 0 && out.removed == 0 && !prefixes_changed { return out }
+
+    batch.put(meta_key("generation").view_of(), u64_bytes(s.generation + 1).view_of())
+    batch.put(meta_key("next").view_of(), u64_bytes(next.to_u64()).view_of())
+    let db = try { kv.KvDb.open(s.dir)? } catch {
+        e => fail failure(s.dir, "open", e),
+    }
+    let on_disk = try number_at(mut db, "generation")
+    let ours = match on_disk {
+        .Ok(found) => (found ?? 0) == s.generation,
+        .Err(_) => false,
+    }
+    if !ours {
+        db.close_quiet()
+        fail Failure { msg: "${s.dir}: the store was changed by another process since it was opened; nothing was saved" }
+    }
+    let wrote = try db.write_batch(batch)
+    let closed = try db.close()
+    if wrote is .Err(e) { fail failure(s.dir, "write to", e) }
+    if closed is .Err(e) { fail failure(s.dir, "close", e) }
+
+    s.generation += 1
+    s.next = next
+    s.quads = now
+    s.prefixes = declared
+    for (id, number) in fresh.entries() {
+        while s.disk_of.len() <= id.to_u64() { s.disk_of.push(0) }
+        s.disk_of[id.to_u64()] = number
+    }
+    out
+}
+
+/// How many statements the directory held at the last save or open.
+pub fn Synced.len(s: Synced) -> u64 { s.quads.len() }

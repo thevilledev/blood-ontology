@@ -16,6 +16,8 @@ pub struct Input {
     pipeline: Option<str>,
     @cli.Command(last_wins: true, value_name: "IRI", help: "Base for relative IRIs (default: each file's own file: IRI)")
     base: Option<str>,
+    @cli.Command(last_wins: true, value_name: "DIR", help: "Start from the graph kept in this store directory; load, update and serve write to it")
+    store: Option<str>,
 }
 
 @derive(cli.Command)
@@ -62,7 +64,15 @@ pub enum Cmd {
         @cli.Command(short: "o", last_wins: true, value_name: "PATH", help: "Write here instead of standard output")
         output: Option<str>,
     },
-    @cli.Command(help: "Apply a SPARQL update and write the result")
+    @cli.Command(help: "Add RDF files or a pipeline's graph to a store directory, making it if needed")
+    Load {
+        input: Input,
+        @cli.Command(last_wins: true, value_name: "IRI", help: "Put the files' default graph into this named graph")
+        graph: Option<str>,
+        @cli.Command(help: "Run the OWL 2 RL rules and keep what follows in the store")
+        reason: bool,
+    },
+    @cli.Command(help: "Apply a SPARQL update and write the result, or save it with --store")
     Update {
         input: Input,
         @cli.Command(short: "e", last_wins: true, value_name: "TEXT", help: "The update request itself")
@@ -152,15 +162,47 @@ priv fn syntax(to: Option<str>, output: Option<str>, otherwise: pipeline.Format)
 }
 
 /// Loads what a command line names: a pipeline's graph, then the files.
-priv fn open(input: Input, mut kg: pipeline.Kg) needs { std.sys.Fs } fails { pipeline.Failure } {
+priv fn open(input: Input, mut kg: pipeline.Kg) -> Option<persist.Synced> needs { std.sys.Fs } fails { pipeline.Failure } {
+    open_into(input, "", false, mut kg)?
+}
+
+/// Reads the store directory, the pipeline and the files a command line names, in that
+/// order, into an empty graph. The files' default graph goes to `graph`. Gives back the
+/// store directory, when there is one, for saving to later. Only with `create` is a store
+/// directory made when there is none.
+priv fn open_into(input: Input, graph: str, create: bool, mut kg: pipeline.Kg) -> Option<persist.Synced> needs { std.sys.Fs } fails { pipeline.Failure } {
+    let disk: Option<persist.Synced> = match input.store {
+        .Some(dir) => .Some(try { persist.open(dir, create, mut kg.st, mut kg.prefixes)? } catch {
+            persist.Failure { msg } => fail pipeline.Failure { msg },
+        }),
+        .None => .None,
+    }
     if input.pipeline is .Some(path) {
         let (config, dir) = pipeline.read_config(path)?
         let _ = pipeline.build(config, dir, mut kg)?
     }
     for path in input.files {
-        let _ = kg.load_file(path, .None, input.base ?? "", "")?
+        let _ = kg.load_file(path, .None, input.base ?? "", graph)?
     }
-    if input.pipeline is .None && input.files.len() == 0 { fail pipeline.Failure { msg: "no data: name RDF files or a pipeline with --pipeline" } }
+    if input.pipeline is .None && input.files.len() == 0 && input.store is .None { fail pipeline.Failure { msg: "no data: name RDF files, a pipeline with --pipeline or a store with --store" } }
+    disk
+}
+
+/// Whether the graph holds inferred triples: a store that was reasoned over keeps its
+/// inferences up to date, so commands that change it run the rules again without being asked.
+priv fn has_inferences(kg: pipeline.Kg) -> bool {
+    match kg.st.dict.find_iri(kg.inferred_graph) {
+        .Some(g) => kg.st.has_graph(g),
+        .None => false,
+    }
+}
+
+/// Writes the graph to its store directory and says what changed there.
+priv fn save(mut disk: persist.Synced, kg: pipeline.Kg) needs { std.sys.Fs, std.sys.Stdio } fails { pipeline.Failure } {
+    let saved = try { disk.save(kg.st, kg.prefixes)? } catch {
+        persist.Failure { msg } => fail pipeline.Failure { msg },
+    }
+    print("${disk.dir}: ${kg.st.len()} statements (${saved.added} added, ${saved.removed} removed)\n")?
 }
 
 /// One of `--query`/`--update` and `--file`: the text and what to call it in a message.
@@ -207,10 +249,11 @@ priv fn server_of(input: Input, allow_update: bool, reason: bool, max_rows: u64)
         let (config, dir) = pipeline.read_config(path)?
         if config.reason { how = pipeline.reasoning_of(config, dir)? }
     }
-    open(input, mut kg)?
-    if reason && kg.report is .None { kg.reason(how)? }
+    let disk = open(input, mut kg)?
+    if (reason || has_inferences(kg)) && kg.report is .None { kg.reason(how)? }
     let reasons = kg.report is .Some(_)
-    endpoint.Server { kg, settings: endpoint.Settings { allow_update, max_rows, reason: reasons, reasoning: how } }
+    // A read-only server never writes to its store directory, so it does not hold on to it.
+    endpoint.Server { kg, settings: endpoint.Settings { allow_update, max_rows, reason: reasons, reasoning: how }, disk: if allow_update { disk } else { .None } }
 }
 
 /// Runs one command, or prepares the server for `serve`. `now` is what `NOW()` answers in a
@@ -220,21 +263,30 @@ priv fn run_command(c: Cli, now: str) -> Next needs { std.sys.Fs, std.sys.Stdio 
     match c.cmd {
         .Serve { input, port, allow_update, reason, max_rows, max_body } => return .Serve { server: server_of(input, allow_update, reason, max_rows)?, port, max_body },
         .Mcp { input, reason, max_rows, max_bytes } => {
-            open(input, mut kg)?
+            let _ = open(input, mut kg)?
             // Reasons are kept, so that an inference can be explained.
-            if reason && kg.report is .None { kg.reason(pipeline.Reasoning { explain: true })? }
+            if (reason || has_inferences(kg)) && kg.report is .None { kg.reason(pipeline.Reasoning { explain: true })? }
             return .Tools { kg, limits: kgmcp.Limits { max_rows, max_bytes, now: now.clone() } }
         }
         .Parse { input } => return .Exit(parse_files(input)?),
+        .Load { input, graph, reason } => {
+            let .Some(_) = input.store else { fail pipeline.Failure { msg: "load needs a store directory: --store DIR" } }
+            if graph is .Some(name) {
+                if !iri.is_writable(name) { fail pipeline.Failure { msg: "--graph `$name` is not an absolute IRI" } }
+            }
+            let disk = open_into(input, graph ?? "", true, mut kg)?
+            if (reason || has_inferences(kg)) && kg.report is .None { kg.reason(pipeline.Reasoning {})? }
+            if disk is .Some(d) { save(mut d, kg)? }
+        }
         .Convert { input, to, output } => {
-            open(input, mut kg)?
+            let _ = open(input, mut kg)?
             let format = syntax(to, output, .NQuads)?
             let part: pipeline.Part = if format is .NTriples || format is .Turtle { .Default } else { .All }
             emit(pipeline.write_rdf(kg.dataset(part), format, kg.prefixes)?, output)?
         }
         .Reason { input, part, rules, max_inferred, strict, to, output } => {
             let which = part_named(part)?
-            open(input, mut kg)?
+            let _ = open(input, mut kg)?
             let how = pipeline.Reasoning { max_inferred }
             for file in rules {
                 for rule in pipeline.rules_of(pipeline.read_file(file)?) { how.rules.push(rule.clone()) }
@@ -252,7 +304,7 @@ priv fn run_command(c: Cli, now: str) -> Next needs { std.sys.Fs, std.sys.Stdio 
         }
         .Query { input, query, file, reason, format, output } => {
             let (text, name) = request(query, file, "query")?
-            open(input, mut kg)?
+            let _ = open(input, mut kg)?
             if reason && kg.report is .None { kg.reason(pipeline.Reasoning {})? }
             let base = input.base ?? if file is .Some(path) { pipeline.file_iri(path) } else { "" }
             let answer = kg.query(text, name, base, sparql.Options { now: now.clone(), union_default: true })?
@@ -264,18 +316,22 @@ priv fn run_command(c: Cli, now: str) -> Next needs { std.sys.Fs, std.sys.Stdio 
         }
         .Update { input, update, file, to, output } => {
             let (text, name) = request(update, file, "update")?
-            open(input, mut kg)?
-            let had_rules = kg.report is .Some(_)
+            let disk = open(input, mut kg)?
+            let had_rules = kg.report is .Some(_) || has_inferences(kg)
             let base = input.base ?? if file is .Some(path) { pipeline.file_iri(path) } else { "" }
             kg.update_with_files(text, name, base, sparql.Options { now: now.clone(), union_default: true })?
             // What was inferred before the change may no longer follow: infer again.
             if had_rules { kg.reason(pipeline.Reasoning {})? }
-            let format = syntax(to, output, .NQuads)?
-            let part: pipeline.Part = if format is .NTriples || format is .Turtle { .Default } else { .All }
-            emit(pipeline.write_rdf(kg.dataset(part), format, kg.prefixes)?, output)?
+            // With a store the result is saved there; it is also written out only when asked.
+            if disk is .None || to is .Some(_) || output is .Some(_) {
+                let format = syntax(to, output, .NQuads)?
+                let part: pipeline.Part = if format is .NTriples || format is .Turtle { .Default } else { .All }
+                emit(pipeline.write_rdf(kg.dataset(part), format, kg.prefixes)?, output)?
+            }
+            if disk is .Some(d) { save(mut d, kg)? }
         }
         .Explain { input, triple } => {
-            open(input, mut kg)?
+            let _ = open(input, mut kg)?
             // A pipeline keeps how each triple came about; otherwise run the rules keeping it.
             if kg.report is .None { kg.reason(pipeline.Reasoning { explain: true })? }
             let t = kg.find_triple(triple, input.base ?? "")?
@@ -306,7 +362,7 @@ pub fn step(words: Vec<str>, now: str) -> Next needs { std.sys.Fs, std.sys.Stdio
 }
 
 /// Serves until the process is stopped. Binds 127.0.0.1 only.
-priv fn serve(move server: endpoint.Server, port: u16, max_body: u64) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+priv fn serve(move server: endpoint.Server, port: u16, max_body: u64) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
     let mode = if server.settings.allow_update { "updates allowed" } else { "read-only" }
     let rules = if server.settings.reason { ", OWL 2 RL rules on" } else { "" }
     std.sys.Stdio.eprintln("bonto: serving ${server.kg.st.len()} statements at http://127.0.0.1:$port/sparql ($mode$rules)")

@@ -12,6 +12,8 @@ Package {
         Dep { name: "sparql" },
         Dep { name: "owlrl" },
         Dep { name: "pipeline", caps: [.Fs] },
+        Dep { name: "persist", caps: [.Fs] },
+        Dep { name: "kv", source: .Blood, caps: [.Fs] },
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
     ]
 }

@@ -2,8 +2,9 @@
 namespace endpoint
 
 /// Serves one knowledge graph. Requests are answered one at a time, so an update never
-/// runs while a query reads.
-pub layer Sparql(move server: Server): http.App needs { std.sys.Clock } {
+/// runs while a query reads. A server with a store directory writes each change to it
+/// before it replies.
+pub layer Sparql(move server: Server): http.App needs { std.sys.Clock, std.sys.Fs } {
     let state: std.sync.Shared<std.sync.Mutex<Server>> = shared(move server)
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
@@ -22,7 +23,10 @@ pub layer Sparql(move server: Server): http.App needs { std.sys.Clock } {
         let ask = try { ask_of(req, std.time.format_rfc3339(std.sys.Clock.wall()))? } catch {
             std.Malformed { .. } => return http.Response.text(400, "the request is not UTF-8 text\n"),
         }
-        let reply = std.sync.Shared.with_mutex(state, { mut s => answer(mut s, ask) })
+        let reply = std.sync.Shared.with_mutex(state, { mut s =>
+            let made = answer(mut s, ask)
+            settle(mut s, move made)
+        })
         response_of(reply)
     }
 }

@@ -6,6 +6,7 @@ Package {
     entry: "bonto.main"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
+        Dep { name: "iri" },
         Dep { name: "rdf" },
         Dep { name: "rdf.io" },
         Dep { name: "rdf.store" },
@@ -14,6 +15,8 @@ Package {
         Dep { name: "pipeline", caps: [.Fs] },
         Dep { name: "endpoint", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
+        Dep { name: "persist", caps: [.Fs] },
+        Dep { name: "kv", source: .Blood, caps: [.Fs] },
         Dep { name: "kgmcp", caps: [.Fs] },
         Dep { name: "mcp", source: .Blood, caps: [] },
         Dep { name: "mcp.stdio", source: .Blood, caps: [.Stdio] },
