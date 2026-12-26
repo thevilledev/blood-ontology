@@ -44,7 +44,7 @@ CI runs the small profile as a correctness check without timing thresholds.
 
 Each durable HTTP save attempt emits a `bonto.save` record. The probe reports the
 maximum number of quads staged for rollback, sorted for persistence and inspected
-by the diff (one per merge step), plus median and p95 save time in milliseconds
+by the diff (net changes or both full indexes), plus median and p95 save time in milliseconds
 including database open, batch sync and close. Each quad represents four 32-bit
 IDs (16 logical bytes). Index, dictionary and allocator overhead are reflected
 in process RSS. The counters measure logical records, not physical memory traffic.

@@ -462,13 +462,14 @@ pub fn settle(mut s: Server, move reply: Reply) -> Reply needs { std.sys.Fs } {
     }
     let previous = std.mem.replace<Option<pipeline.Kg>>(mut s.previous, .None)
     s.dirty = false
-    let saved = try disk.save(s.kg.st, s.kg.prefixes)
+    let saved = if previous.is_none() && s.kg.st.editing() {
+        try disk.save_edit(mut s.kg.st, s.kg.prefixes)
+    } else {
+        try disk.save(s.kg.st, s.kg.prefixes)
+    }
     s.disk = .Some(disk)
     match saved {
-        .Ok(_) => {
-            if previous.is_none() { s.kg.st.commit_edit() }
-            reply
-        }
+        .Ok(_) => reply,
         .Err(e) => {
             if previous is .Some(before) { s.kg = before } else { s.kg.st.rollback_edit() }
             s.unavailable = true

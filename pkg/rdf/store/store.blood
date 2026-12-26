@@ -16,6 +16,7 @@ pub struct Pattern {
 /// An in-memory quad store and the dictionary its ids come from.
 pub struct Store {
     pub dict: rdf.Dictionary
+    priv revision: u64 = 0
     priv mark: Option<rdf.DictionaryMark> = .None
     priv changes: Map<rdf.Quad, bool>
     priv spog: std.BTreeSet<Key>
@@ -175,6 +176,7 @@ pub fn Store.clear(mut st: Store) {
     if st.mark.is_some() {
         for q in st.matching(Pattern {}) { track(mut st, q, false) }
     }
+    if st.mark.is_none() && !st.is_empty() { st.revision += 1 }
     st.spog.clear()
     st.posg.clear()
     st.ospg.clear()

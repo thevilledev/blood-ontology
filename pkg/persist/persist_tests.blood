@@ -423,3 +423,31 @@ test "a store is made only when asked, and never in a directory that holds somet
         assert refusal("/s/new/deep") == "opened" && found("/s/new/deep") == "opened"
     }
 }
+
+test "private edits persist only the net delta and fall back after untracked writes" {
+    provide { std.sys.MemFs } {
+        let a = opened("/s/edits")?
+        add(mut a, "<a> <p> 1 .")?
+        let _ = a.disk.save(a.st, a.prefixes)?
+        assert a.st.begin_edit()
+        add(mut a, "<b> <p> 2 .")?
+        assert a.disk.save_edit(mut a.st, a.prefixes)?.added == 1
+        assert a.disk.inspected_quads == 1 && a.disk.sorted_quads == 0
+        assert a.disk.len() == 2 && !a.st.editing()
+        let version = a.disk.revision()
+        assert a.st.begin_edit()
+        let first = a.st.matching(rdf.store.Pattern {})[0]
+        assert a.st.remove(first) && a.st.insert(first)
+        let _ = a.disk.save_edit(mut a.st, a.prefixes)?
+        assert a.disk.inspected_quads == 0 && a.disk.revision() == version
+        add(mut a, "<c> <p> 3 .")?
+        assert a.st.begin_edit() && a.st.remove(first)
+        let saved = a.disk.save_edit(mut a.st, a.prefixes)?
+        assert saved.removed == 1 && saved.added == 1 && a.disk.inspected_quads == 4
+        assert lines(opened("/s/edits")?.st) == lines(a.st)
+        assert a.st.begin_edit()
+        a.st.clear()
+        assert a.disk.save_edit(mut a.st, a.prefixes)?.removed == 2
+        assert a.disk.len() == 0 && opened("/s/edits")?.st.is_empty()
+    }
+}
