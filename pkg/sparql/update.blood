@@ -35,7 +35,13 @@ priv struct Change {
 pub fn apply_update(mut st: rdf.store.Store, request: Request, options: Options, documents: [Loaded]) fails { QueryError } {
     let journal: Vec<Change> = []
     try {
-        for op in request.updates { apply_one(mut st, request, op, options, documents, mut journal)? }
+        let remaining = work_left(options)
+        for op in request.updates {
+            spend(mut remaining, 1)?
+            let before = journal.len()
+            apply_one(mut st, request, op, options, documents, mut journal, mut remaining)?
+            spend(mut remaining, journal.len() - before)?
+        }
     } catch {
         QueryError { msg } => {
             for back in 0..journal.len() {
@@ -103,7 +109,7 @@ priv fn transfer(mut st: rdf.store.Store, mut journal: Vec<Change>, source: Targ
     }
 }
 
-priv fn apply_one(mut st: rdf.store.Store, request: Request, op: Update, options: Options, documents: [Loaded], mut journal: Vec<Change>) fails { QueryError } {
+priv fn apply_one(mut st: rdf.store.Store, request: Request, op: Update, options: Options, documents: [Loaded], mut journal: Vec<Change>, mut remaining: u64) fails { QueryError } {
     match op {
         .InsertData(all) => {
             let scope = rdf.BlankScope.new()
@@ -114,7 +120,7 @@ priv fn apply_one(mut st: rdf.store.Store, request: Request, op: Update, options
             for quads in all { ground_quads(mut st, mut journal, quads, mut scope, false) }
         }
         .Modify { with, delete, insert, using, using_named, pattern } => {
-            modify(mut st, mut journal, request, with, delete, insert, using, using_named, pattern, options)?
+            modify(mut st, mut journal, request, with, delete, insert, using, using_named, pattern, options, mut remaining)?
         }
         .Load { silent, source, into } => {
             let found = false
@@ -199,7 +205,7 @@ priv struct Staged {
 
 /// Fills templates from the solutions. A quad with an unbound variable, a literal subject,
 /// or anything but an IRI as predicate or graph name is left out.
-priv fn stage(st: rdf.store.Store, mut solved: Solved, templates: [Quads], with: str, mut out: Vec<Staged>) {
+priv fn stage(st: rdf.store.Store, mut solved: Solved, templates: [Quads], with: str, mut out: Vec<Staged>) fails { QueryError } {
     for i in 0..solved.table.rows {
         let row = row_of(solved.table, i)
         // A blank node of a template is a new node for each solution.
@@ -218,6 +224,7 @@ priv fn stage(st: rdf.store.Store, mut solved: Solved, templates: [Quads], with:
                 graph.push(rdf.Term.iri(with))
             }
             for tp in quads.triples {
+                spend(mut solved.run.remaining, 1)?
                 let s = template_value(solved.plan, mut solved.run, st, tp.s, row, mut fresh)
                 let o = template_value(solved.plan, mut solved.run, st, tp.o, row, mut fresh)
                 let p: u32 = match tp.p {
@@ -240,7 +247,7 @@ priv fn stage(st: rdf.store.Store, mut solved: Solved, templates: [Quads], with:
     }
 }
 
-priv fn modify(mut st: rdf.store.Store, mut journal: Vec<Change>, request: Request, with: str, delete: [Quads], insert: [Quads], using: [str], using_named: [str], pattern: [Pattern], options: Options) fails { QueryError } {
+priv fn modify(mut st: rdf.store.Store, mut journal: Vec<Change>, request: Request, with: str, delete: [Quads], insert: [Quads], using: [str], using_named: [str], pattern: [Pattern], options: Options, mut remaining: u64) fails { QueryError } {
     let q = Query { form: .Select, star: true, base: request.base.clone() }
     for el in pattern { q.pattern.push(el.clone()) }
     for name in using { q.default_graphs.push(name.clone()) }
@@ -254,9 +261,13 @@ priv fn modify(mut st: rdf.store.Store, mut journal: Vec<Change>, request: Reque
     let doomed: Vec<Staged> = []
     let born: Vec<Staged> = []
     {
-        let solved = solve(st, q, options, with_graph)?
-        stage(st, mut solved, delete, with, mut doomed)
-        stage(st, mut solved, insert, with, mut born)
+        if remaining == 0 { fail QueryError { msg: "request exceeded its work limit" } }
+        let bounded = options.clone()
+        bounded.max_work = remaining
+        let solved = solve(st, q, bounded, with_graph)?
+        stage(st, mut solved, delete, with, mut doomed)?
+        stage(st, mut solved, insert, with, mut born)?
+        remaining = solved.run.remaining
     }
     for quad in doomed {
         let g = rdf.DEFAULT_GRAPH

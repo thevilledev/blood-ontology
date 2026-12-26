@@ -109,10 +109,14 @@ priv fn sorted_lines(text: str) -> str {
 /// `ds` in an RDF syntax. N-Triples and N-Quads come out in sorted order, so the same
 /// statements always give the same text; N-Triples and Turtle hold the default graph only.
 pub fn write_rdf(ds: rdf.Dataset, format: Format, prefixes: rdf.io.Prefixes) -> str fails { Failure } {
+    write_rdf_limited(ds, format, prefixes, 0)?
+}
+
+pub fn write_rdf_limited(ds: rdf.Dataset, format: Format, prefixes: rdf.io.Prefixes, max_bytes: u64) -> str fails { Failure } {
     match format {
-        .NTriples => sorted_lines(rdf.io.write_ntriples(ds)),
+        .NTriples => sorted_lines(rdf.io.write_ntriples_limited(ds, max_bytes) ?? fail Failure { msg: "graph exceeds the response byte limit" }),
         .NQuads => sorted_lines(rdf.io.write_nquads(ds)),
-        .Turtle => rdf.io.write_turtle(ds, prefixes),
+        .Turtle => rdf.io.write_turtle_limited(ds, prefixes, max_bytes) ?? fail Failure { msg: "graph exceeds the response byte limit" },
         .TriG => rdf.io.write_trig(ds, prefixes),
         .RdfXml => fail Failure { msg: "RDF/XML can be read but not written; choose nt, nq, ttl or trig" },
     }
@@ -121,24 +125,28 @@ pub fn write_rdf(ds: rdf.Dataset, format: Format, prefixes: rdf.io.Prefixes) -> 
 /// The answer of a query in `format`. A table has no RDF form and a graph has no table form:
 /// asking for one is a failure that says which forms fit.
 pub fn render(r: sparql.Results, format: ResultFormat, prefixes: rdf.io.Prefixes) -> str fails { Failure } {
+    render_limited(r, format, prefixes, 0)?
+}
+
+pub fn render_limited(r: sparql.Results, format: ResultFormat, prefixes: rdf.io.Prefixes, max_bytes: u64) -> str fails { Failure } {
     let text = try {
         match r {
             .Solutions { .. } => match format {
-                .Tsv => sparql.write_tsv(r)?,
-                .Csv => sparql.write_csv(r)?,
-                .Json => sparql.write_json(r)?,
-                .Xml => sparql.write_xml(r)?,
+                .Tsv => sparql.write_tsv_limited(r, max_bytes)?,
+                .Csv => sparql.write_csv_limited(r, max_bytes)?,
+                .Json => sparql.write_json_limited(r, max_bytes)?,
+                .Xml => sparql.write_xml_limited(r, max_bytes)?,
                 .NTriples | .Turtle => fail Failure { msg: "a SELECT answer is a table: choose tsv, csv, json or xml" },
             },
             .Boolean(yes) => match format {
                 .Tsv | .Csv => if yes { "true\n" } else { "false\n" },
-                .Json => sparql.write_json(r)?,
-                .Xml => sparql.write_xml(r)?,
+                .Json => sparql.write_json_limited(r, max_bytes)?,
+                .Xml => sparql.write_xml_limited(r, max_bytes)?,
                 .NTriples | .Turtle => fail Failure { msg: "an ASK answer is true or false: choose tsv, csv, json or xml" },
             },
             .Graph(ds) => match format {
-                .NTriples => write_rdf(ds, .NTriples, prefixes)?,
-                .Turtle => write_rdf(ds, .Turtle, prefixes)?,
+                .NTriples => write_rdf_limited(ds, .NTriples, prefixes, max_bytes)?,
+                .Turtle => write_rdf_limited(ds, .Turtle, prefixes, max_bytes)?,
                 .Tsv | .Csv | .Json | .Xml => fail Failure { msg: "a CONSTRUCT or DESCRIBE answer is a graph: choose nt or ttl" },
             },
         }
@@ -146,5 +154,6 @@ pub fn render(r: sparql.Results, format: ResultFormat, prefixes: rdf.io.Prefixes
         sparql.QueryError { msg } => fail Failure { msg },
         _ => ?,
     }
+    if max_bytes > 0 && text.len() > max_bytes { fail Failure { msg: "answer exceeds the response byte limit" } }
     text
 }

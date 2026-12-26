@@ -71,3 +71,20 @@ test "aggregates, paths, graphs and ask" {
     assert rows_of(st, "PREFIX : <http://example.org/> CONSTRUCT { ?b :knownBy ?a } WHERE { ?a :knows ?b }") == "graph of 2"
     assert rows_of(st, "PREFIX : <http://example.org/> SELECT (UCASE(STR(?n)) AS ?u) WHERE { :alice :name ?n }") == "\"ALICE\"\n"
 }
+
+test "work limits count paths and rejected candidate rows and reset between queries" {
+    let st = store()?
+    for text in [
+        "ASK { ?x ?p ?x }",
+        "ASK { <http://example.org/alice> <http://example.org/knows>+ <http://example.org/nobody> }",
+        "SELECT * WHERE { VALUES ?x { 1 2 } VALUES ?y { 3 4 } }",
+    ] {
+        let limited: Option<Results> = try query(st, text, "", Options { max_work: 4 })
+        assert limited is .None
+        let _ = query(st, text, "", Options { max_work: 1000 })?
+    }
+    let before = st.len()
+    let request = "INSERT DATA { <urn:a> <urn:p> 1 }; INSERT DATA { <urn:b> <urn:p> 2 }"
+    let failed: Option<()> = try update(mut st, request, "", Options { max_work: 3 }, [])
+    assert failed is .None && st.len() == before
+}

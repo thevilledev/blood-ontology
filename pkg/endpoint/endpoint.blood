@@ -12,6 +12,8 @@ pub struct Settings {
     pub allow_update: bool = false
     /// A query that produces more rows than this in all is refused; 0 for no limit.
     pub max_rows: u64 = 1000000
+    pub max_work: u64 = 10000000
+    pub max_bytes: u64 = 8388608
     /// Run the OWL 2 RL rules again after each change.
     pub reason: bool = false
     /// How the rules run.
@@ -259,13 +261,13 @@ priv fn query_request(s: Server, a: Ask) -> Reply {
         format = if pick == 0 { .Turtle } else { .NTriples }
         content_type = if pick == 0 { TURTLE } else { NTRIPLES }
     }
-    let options = sparql.Options { now: a.now.clone(), union_default: true, max_rows: s.settings.max_rows }
+    let options = sparql.Options { now: a.now.clone(), union_default: true, max_rows: s.settings.max_rows, max_work: s.settings.max_work }
     let answer = try { sparql.run_query(s.kg.st, q, options)? } catch {
         // The query is well formed but was not answered: a limit, or a mistake only found
         // while running. The protocol calls this a refused request.
         sparql.QueryError { msg } => return refuse(500, "the query was refused: $msg"),
     }
-    let body = try { pipeline.render(answer, format, s.kg.prefixes)? } catch {
+    let body = try { pipeline.render_limited(answer, format, s.kg.prefixes, s.settings.max_bytes)? } catch {
         pipeline.Failure { msg } => return refuse(500, msg),
     }
     Reply { status: 200, content_type, body }
@@ -305,7 +307,7 @@ priv fn update_request(mut s: Server, a: Ask) -> Reply {
         return refuse(415, "an update is posted as application/sparql-update or as application/x-www-form-urlencoded")
     }
     if has(fields, "using-graph-uri") || has(fields, "using-named-graph-uri") { return refuse(400, "using-graph-uri and using-named-graph-uri are not supported: write USING in the request") }
-    let options = sparql.Options { now: a.now.clone(), union_default: true, max_rows: s.settings.max_rows }
+    let options = sparql.Options { now: a.now.clone(), union_default: true, max_rows: s.settings.max_rows, max_work: s.settings.max_work }
     let request = try { sparql.parse_update(text, "")? } catch {
         rdf.io.SyntaxError { line, col, msg } => return refuse(400, "$line:$col: $msg"),
     }
@@ -336,7 +338,7 @@ priv fn graph_request(mut s: Server, a: Ask) -> Reply {
         if !exists { return refuse(404, "there is no graph <$name>") }
         let .Some(pick) = negotiate(a.accept, ["text/turtle", "application/n-triples", "text/plain"]) else { return refuse(406, "a graph is sent as text/turtle or application/n-triples") }
         let part: pipeline.Part = if wants_default { .Default } else { .Graph(name) }
-        let body = try { pipeline.write_rdf(s.kg.dataset(part), if pick == 0 { .Turtle } else { .NTriples }, s.kg.prefixes)? } catch {
+        let body = try { pipeline.write_rdf_limited(s.kg.dataset(part), if pick == 0 { .Turtle } else { .NTriples }, s.kg.prefixes, s.settings.max_bytes)? } catch {
             pipeline.Failure { msg } => return refuse(500, msg),
         }
         return Reply { status: 200, content_type: if pick == 0 { TURTLE } else { NTRIPLES }, body }
@@ -394,7 +396,11 @@ GET  /data?graph=<IRI>      read a named graph; PUT, POST and DELETE write one
 pub fn answer(mut s: Server, a: Ask) -> Reply {
     if s.unavailable { return refuse(503, "restart the server and verify the store before retrying") }
     if s.disk.is_some() && s.dirty { return refuse(503, "settle the previous change first") }
-    if a.path == "/sparql" { return query_request(s, a) }
+    if a.path == "/sparql" { return bounded(s, query_request(s, a)) }
+    if a.path == "/data" && a.method == "GET" {
+        let reply = graph_request(mut s, a)
+        return bounded(s, move reply)
+    }
     let writes = a.path == "/update" || (a.path == "/data" && a.method != "GET")
     if !writes || !s.settings.allow_update || (!s.settings.reason && s.disk.is_none()) {
         return dispatch(mut s, a)
@@ -408,6 +414,13 @@ pub fn answer(mut s: Server, a: Ask) -> Reply {
         s.dirty = false
     } else if s.disk.is_some() && s.dirty {
         s.previous = .Some(before)
+    }
+    reply
+}
+
+priv fn bounded(s: Server, move reply: Reply) -> Reply {
+    if reply.status == 200 && s.settings.max_bytes > 0 && reply.body.len() > s.settings.max_bytes {
+        return refuse(500, "answer exceeds the response byte limit")
     }
     reply
 }

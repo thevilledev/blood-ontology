@@ -63,6 +63,10 @@ priv fn push_json_term(mut out: str, t: rdf.Term) {
 
 /// The SPARQL 1.1 Query Results JSON Format.
 pub fn write_json(r: Results) -> str fails { QueryError } {
+    write_json_limited(r, 0)?
+}
+
+pub fn write_json_limited(r: Results, max_bytes: u64) -> str fails { QueryError } {
     let out: str = ""
     match r {
         .Boolean(b) => {
@@ -78,6 +82,7 @@ pub fn write_json(r: Results) -> str fails { QueryError } {
             }
             out.push("]},\"results\":{\"bindings\":[")
             for i in 0..rows.len() {
+                check_bytes(out, max_bytes)?
                 out.push(if i > 0 { ",\n{" } else { "\n{" })
                 let first = true
                 for c in 0..vars.len() {
@@ -95,6 +100,8 @@ pub fn write_json(r: Results) -> str fails { QueryError } {
         }
         .Graph(_) => fail not_tabular(),
     }
+
+    check_bytes(out, max_bytes)?
     out
 }
 
@@ -130,6 +137,10 @@ priv fn push_xml_text(mut out: str, text: str, quotes: bool) {
 
 /// The SPARQL Query Results XML Format.
 pub fn write_xml(r: Results) -> str fails { QueryError } {
+    write_xml_limited(r, 0)?
+}
+
+pub fn write_xml_limited(r: Results, max_bytes: u64) -> str fails { QueryError } {
     let out: str = "<?xml version=\"1.0\"?>\n<sparql xmlns=\"http://www.w3.org/2005/sparql-results#\">\n"
     match r {
         .Boolean(b) => {
@@ -146,6 +157,7 @@ pub fn write_xml(r: Results) -> str fails { QueryError } {
             }
             out.push("  </head>\n  <results>\n")
             for row in rows {
+                check_bytes(out, max_bytes)?
                 out.push("    <result>\n")
                 for c in 0..vars.len() {
                     if row[c] is .Some(t) {
@@ -189,16 +201,23 @@ pub fn write_xml(r: Results) -> str fails { QueryError } {
         .Graph(_) => fail not_tabular(),
     }
     out.push("</sparql>\n")
+
+    check_bytes(out, max_bytes)?
     out
 }
 
 /// The CSV result format: values only, so IRIs and plain strings look alike and datatypes
 /// and language tags are lost. Lines end in CRLF.
 pub fn write_csv(r: Results) -> str fails { QueryError } {
+    write_csv_limited(r, 0)?
+}
+
+pub fn write_csv_limited(r: Results, max_bytes: u64) -> str fails { QueryError } {
     let .Solutions { vars, rows } = r else { fail QueryError { msg: "only SELECT results have a CSV form" } }
     let out: str = std.text.join(vars, ",")
     out.push("\r\n")
     for row in rows {
+        check_bytes(out, max_bytes)?
         for c in 0..vars.len() {
             if c > 0 { out.push(",") }
             if row[c] is .Some(t) {
@@ -214,6 +233,8 @@ pub fn write_csv(r: Results) -> str fails { QueryError } {
         }
         out.push("\r\n")
     }
+
+    check_bytes(out, max_bytes)?
     out
 }
 
@@ -229,6 +250,10 @@ priv fn push_csv_field(mut out: str, text: str) {
 
 /// The TSV result format: each term in SPARQL syntax, numbers in their short form.
 pub fn write_tsv(r: Results) -> str fails { QueryError } {
+    write_tsv_limited(r, 0)?
+}
+
+pub fn write_tsv_limited(r: Results, max_bytes: u64) -> str fails { QueryError } {
     let .Solutions { vars, rows } = r else { fail QueryError { msg: "only SELECT results have a TSV form" } }
     let out: str = ""
     for c in 0..vars.len() {
@@ -238,12 +263,15 @@ pub fn write_tsv(r: Results) -> str fails { QueryError } {
     }
     out.push("\n")
     for row in rows {
+        check_bytes(out, max_bytes)?
         for c in 0..vars.len() {
             if c > 0 { out.push("\t") }
             if row[c] is .Some(t) { push_tsv_term(mut out, t) }
         }
         out.push("\n")
     }
+
+    check_bytes(out, max_bytes)?
     out
 }
 
@@ -326,4 +354,10 @@ priv fn is_short_number(lexical: str, datatype: str) -> bool {
     let exponent = at
     while at < lexical.len() && lexical.byte(at) >= '0' && lexical.byte(at) <= '9' { at += 1 }
     at > exponent && at == lexical.len()
+}
+
+priv fn check_bytes(out: str, max_bytes: u64) fails { QueryError } {
+    if max_bytes > 0 && out.len() > max_bytes {
+        fail QueryError { msg: "answer exceeds the $max_bytes byte limit; ask for less, for example with LIMIT" }
+    }
 }

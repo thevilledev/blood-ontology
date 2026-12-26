@@ -131,7 +131,10 @@ Serves the graph over HTTP on `127.0.0.1`. See [http.md](http.md).
 | `--port PORT` | the port to listen on; default 3030 |
 | `--allow-update` | accept SPARQL updates and graph writes; without it the server is read-only |
 | `--reason` | run the OWL 2 RL rules, and again after each change |
+| `--max-work N` | SPARQL evaluation units per request, default 10000000, 0 for unlimited |
+| `--max-inferred N` | inferred statements per run, default 1000000, 0 removes the service cap. A stricter pipeline limit wins |
 | `--max-rows N` | refuse a query whose work passes N rows; default 1000000, 0 for no limit |
+| `--max-bytes BYTES` | largest query or graph response, default 8388608, 0 for unlimited |
 | `--max-body BYTES` | the largest request body accepted; default 8388608 |
 
 ### `mcp`
@@ -142,6 +145,8 @@ on standard input and output. See [mcp.md](mcp.md).
 | Option | Meaning |
 |---|---|
 | `--reason` | run the OWL 2 RL rules first |
+| `--max-work N` | SPARQL evaluation units per request, default 10000000, 0 for unlimited |
+| `--max-inferred N` | inferred statements per run, default 1000000, 0 removes the service cap. A stricter pipeline limit wins |
 | `--max-rows N` | refuse a query whose work passes N rows; default 100000, 0 for no limit |
 | `--max-bytes BYTES` | refuse to send an answer longer than this; default 262144, 0 for no limit |
 

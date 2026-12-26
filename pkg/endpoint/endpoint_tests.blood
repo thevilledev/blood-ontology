@@ -428,3 +428,12 @@ test "a storage error blocks reads and writes until reopening a complete generat
         assert failures > 0
     }
 }
+
+test "HTTP answer limits cover graph reads and queries and leave the next request usable" {
+    let s = server(false, false)?
+    s.settings.max_bytes = 8
+    assert get(mut s, "/data", "default", "").status == 500
+    assert get(mut s, "/sparql", "query=ASK%7B%7D", "").status == 500
+    s.settings.max_bytes = 0
+    assert get(mut s, "/sparql", "query=ASK%7B%7D", "").status == 200
+}

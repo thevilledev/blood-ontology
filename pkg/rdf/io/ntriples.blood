@@ -109,11 +109,18 @@ priv fn read_literal(text: str, mut at: u64, mut ds: rdf.Dataset) -> rdf.TermId 
 /// The default graph of `ds` as N-Triples, one triple a line in insertion order. Quads in
 /// named graphs are left out: N-Triples cannot say which graph a triple is in.
 pub fn write_ntriples(ds: rdf.Dataset) -> str {
+    write_ntriples_limited(ds, 0) ?? ""
+}
+
+pub fn write_ntriples_limited(ds: rdf.Dataset, max_bytes: u64) -> Option<str> {
     let out: str = ""
     for q in ds.quads() {
+        if max_bytes > 0 && out.len() > max_bytes { return .None }
         if q.g == rdf.DEFAULT_GRAPH { push_statement(mut out, ds.dict, q) }
     }
-    out
+
+    if max_bytes > 0 && out.len() > max_bytes { return .None }
+    .Some(out)
 }
 
 /// All of `ds` as N-Quads, one statement a line in insertion order.

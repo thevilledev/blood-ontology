@@ -41,8 +41,15 @@ reasoner's departures from the OWL 2 RL rule tables, see
 
 ## The HTTP endpoint
 
-- **One request at a time, and no time limit on a query.** The row limit is what bounds the
-  work.
+- **One request at a time.** HTTP and MCP enforce row and work limits. The work
+  budget counts operator rows, scan probes and matches, join candidates, path steps,
+  sort and grouping inputs, template evaluations and update operations and changes.
+  An update shares the budget across operations. The counters measure logical work.
+  Parsing, individual expressions, sorting comparisons and reasoning can still take
+  substantial time. Inference has its own statement cap. Response limits check tables
+  between rows and graphs between statements, so a single large value, the result
+  dataset and intermediate tables can still consume significant RAM. MCP summaries and
+  explanations are checked after construction. See [CLI defaults](cli.md#serve).
 - **No authentication and no TLS**, which is why it binds to this machine only.
 - **`using-graph-uri` and `using-named-graph-uri` are refused**: write `USING` in the update.
 
