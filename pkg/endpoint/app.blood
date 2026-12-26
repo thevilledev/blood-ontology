@@ -4,7 +4,7 @@ namespace endpoint
 /// Serves one knowledge graph. Requests are answered one at a time, so an update never
 /// runs while a query reads. A server with a store directory writes each change to it
 /// before it replies.
-pub layer Sparql(move server: Server): http.App needs { std.sys.Clock, std.sys.Fs } {
+pub layer Sparql(move server: Server): http.App needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     let state: std.sync.Shared<std.sync.Mutex<Server>> = shared(move server)
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
@@ -23,9 +23,36 @@ pub layer Sparql(move server: Server): http.App needs { std.sys.Clock, std.sys.F
         let ask = try { ask_of(req, std.time.format_rfc3339(std.sys.Clock.wall()))? } catch {
             std.Malformed { .. } => return http.Response.text(400, "the request is not UTF-8 text\n"),
         }
+        let host = req.header("host") ?? ""
+        let browser = req.header("origin").is_some() || req.header("sec-fetch-site").is_some()
+        let queued = std.time.Timer.start()
         let reply = std.sync.Shared.with_mutex(state, { mut s =>
+            let port = s.settings.port
+            if port != 0 && host != "127.0.0.1:$port" && host != "localhost:$port" {
+                return refuse(403, "expected a local Host header")
+            }
+            let write = ask.path == "/update" || (ask.path == "/data" && ask.method != "GET")
+            if write && browser { return refuse(403, "browser writes are disabled") }
+
+            let timer = std.time.Timer.start()
+            let queue_ms = queued.elapsed_ms()
+            std.sys.Stdio.eprintln(if write { "bonto.begin write" } else { "bonto.begin read" })
             let made = answer(mut s, ask)
-            settle(mut s, move made)
+            let pending = s.dirty && s.disk.is_some()
+            let result = settle(mut s, move made)
+            let generation = match s.disk {
+                .Some(disk) => disk.revision(),
+                .None => 0,
+            }
+            let outcome = if pending {
+                if s.unavailable { "storage_error" } else { "saved" }
+            } else if result.status == 500 && result.body.starts_with("the change was rejected") {
+                "reasoning_error"
+            } else if result.status == 500 && result.body.contains("limit") {
+                "limit"
+            } else if result.status >= 400 { "refused" } else { "ok" }
+            std.sys.Stdio.eprintln("bonto.end status=${result.status} outcome=$outcome queue_ms=$queue_ms elapsed_ms=${timer.elapsed_ms()} generation=$generation")
+            result
         })
         response_of(reply)
     }

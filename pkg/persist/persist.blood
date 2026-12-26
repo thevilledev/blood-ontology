@@ -357,3 +357,6 @@ pub fn Synced.save(mut s: Synced, st: rdf.store.Store, prefixes: rdf.io.Prefixes
 
 /// How many statements the directory held at the last save or open.
 pub fn Synced.len(s: Synced) -> u64 { s.quads.len() }
+
+/// Last generation acknowledged by this handle.
+pub fn Synced.revision(s: Synced) -> u64 { s.generation }

@@ -57,3 +57,10 @@ reasoner's departures from the OWL 2 RL rule tables, see
 
 SHACL, JSON-LD, federation, incremental retraction of inferences (a change runs the rules
 again from the stated triples), and query access for more than one process at a time.
+
+## Deployment limits
+
+For a wall-clock deadline and address-space cap on a read-only Linux store, use the
+[supervisor](http.md#supervised-read-only-store-on-linux). Recovery closes every
+connection and reloads the dataset. Size the deadline and memory cap for the workload.
+The direct server remains serialized and requires a trusted local machine.
