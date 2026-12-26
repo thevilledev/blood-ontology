@@ -187,3 +187,11 @@ git submodule update --init --depth 1    # the W3C suites the tests read
 blood test                               # everything
 blood check && blood lint                # the finish gate
 ```
+
+## License
+
+[Apache License 2.0](LICENSE).
+
+The W3C test suites under `third_party/rdf-tests` are a separate project with
+[their own licence](https://github.com/w3c/rdf-tests/blob/main/LICENSE.md); they are used by the
+tests and are not part of the built binary.

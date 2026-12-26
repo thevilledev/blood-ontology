@@ -134,3 +134,8 @@ changed and why, in full sentences. No session links.
 A pull request says what it changes, how it was checked, and anything a reviewer should know
 that the diff does not show. CI runs `blood check`, `blood lint`, `blood test` and the demo
 pipeline on every push and pull request.
+
+## License
+
+The project is under the [Apache License 2.0](LICENSE). As its section 5 says, a contribution
+you submit is under the same licence unless you state otherwise.
