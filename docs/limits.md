@@ -7,6 +7,7 @@ reasoner's departures from the OWL 2 RL rule tables, see
 ## Scale
 
 - **The graph is held in memory.** Every command reads its whole graph first.
+  See [capacity measurements](capacity.md) for load, query, update and recovery costs.
 - **The store directory is persistence, not scale.** Each save compares the whole graph with
   what was last written. A term stays on disk after its last statement is removed
   ([compacting a store](store.md#what-is-inside)).

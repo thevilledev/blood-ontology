@@ -59,3 +59,24 @@ bonto convert --store kg --to trig -o kg.trig && bonto load --store kg2 kg.trig
 ```
 
 The layout is described at the top of [`pkg/persist/persist.blood`](../pkg/persist/persist.blood).
+
+## Offline backup, restore and rollback
+
+1. Stop all processes using the directory. Record the binary version or commit, pipeline
+   and rule files, and expected answers to representative queries and explanations.
+   Keep that binary with the backup.
+2. Copy the complete directory to a fresh location, including the manifest and logs.
+   For example, with new destination names, run `cp -a kg kg.backup` and then
+   `cp -a kg.backup kg.restore`. Keep the backup offline and test only the restore.
+3. Open the copy with the candidate binary. Run `bonto query --store kg.restore -e
+   'SELECT (COUNT(*) AS ?n) WHERE { ?s ?p ?o }'` and compare the saved checks,
+   including named graphs and inferred facts. Test a write and restart on a disposable
+   copy. Use a fresh verified restore for cutover.
+4. If verification fails, stop the candidate and switch back to the previous binary and
+   a fresh copy of its matching backup. Preserve the failed store separately. Reconcile
+   writes made since the backup before accepting new traffic.
+
+Run `python3 scripts/recovery.py --previous /path/to/old/bonto --bonto ./bonto` to
+exercise this procedure with disposable data. The check also exports TriG, reloads it
+and verifies a blank node shared across graphs, prefix-based explanations and
+retraction after deleting a premise. Keep external rule files separately.
