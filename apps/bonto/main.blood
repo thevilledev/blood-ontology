@@ -101,12 +101,23 @@ pub enum Cmd {
         @cli.Command(long: "max-body", last_wins: true, default: "8388608", value_name: "BYTES", help: "The largest request body accepted")
         max_body: u64,
     },
+    @cli.Command(help: "Offer a graph to an AI assistant as read-only tools: Model Context Protocol on standard input and output")
+    Mcp {
+        input: Input,
+        @cli.Command(help: "Run the OWL 2 RL rules first")
+        reason: bool,
+        @cli.Command(long: "max-rows", last_wins: true, default: "100000", value_name: "N", help: "Refuse a query that produces more than N rows in all (0: no limit)")
+        max_rows: u64,
+        @cli.Command(long: "max-bytes", last_wins: true, default: "262144", value_name: "BYTES", help: "Refuse to send an answer longer than this (0: no limit)")
+        max_bytes: u64,
+    },
 }
 
-/// What a command line leads to: an exit status, or a server to run.
+/// What a command line leads to: an exit status, an HTTP server to run, or tools to offer.
 pub enum Next {
     Exit(u8)
     Serve { server: endpoint.Server, port: u16, max_body: u64 }
+    Tools { kg: pipeline.Kg, limits: kgmcp.Limits }
 }
 
 /// RDF, SPARQL and OWL 2 RL from the command line.
@@ -208,6 +219,12 @@ priv fn run_command(c: Cli, now: str) -> Next needs { std.sys.Fs, std.sys.Stdio 
     let kg = pipeline.Kg.new()
     match c.cmd {
         .Serve { input, port, allow_update, reason, max_rows, max_body } => return .Serve { server: server_of(input, allow_update, reason, max_rows)?, port, max_body },
+        .Mcp { input, reason, max_rows, max_bytes } => {
+            open(input, mut kg)?
+            // Reasons are kept, so that an inference can be explained.
+            if reason && kg.report is .None { kg.reason(pipeline.Reasoning { explain: true })? }
+            return .Tools { kg, limits: kgmcp.Limits { max_rows, max_bytes, now: now.clone() } }
+        }
         .Parse { input } => return .Exit(parse_files(input)?),
         .Convert { input, to, output } => {
             open(input, mut kg)?
@@ -314,12 +331,36 @@ priv fn serve(move server: endpoint.Server, port: u16, max_body: u64) -> u8 need
     }
 }
 
+/// Offers the tools on standard input and output until the input ends. Standard output
+/// carries the protocol and nothing else; a problem goes to standard error.
+pub fn converse(kg: pipeline.Kg, move limits: kgmcp.Limits) -> u8 needs { std.sys.Stdio, std.sys.Clock } {
+    try {
+        let session = kgmcp.session()?
+        let runner = mcp.stdio.Runner.new()
+        while runner.next(mut session)? is .Some(event) {
+            limits.now = std.time.format_rfc3339(std.sys.Clock.wall())
+            kgmcp.handle(mut session, kg, limits, move event)
+        }
+        0
+    } catch {
+        mcp.Error { message, .. } => {
+            std.sys.Stdio.eprintln("bonto: $message")
+            1
+        }
+        mcp.stdio.Error { message, .. } => {
+            std.sys.Stdio.eprintln("bonto: $message")
+            1
+        }
+    }
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         std.sys.Process.ignore_sigpipe()
         match step(std.os.args(), std.time.format_rfc3339(std.sys.Clock.wall())) {
             .Exit(code) => code,
             .Serve { server, port, max_body } => serve(move server, port, max_body),
+            .Tools { kg, limits } => converse(kg, move limits),
         }
     }
 }

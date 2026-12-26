@@ -18,7 +18,7 @@ An RDF, SPARQL and OWL RL pipeline and knowledge graph engine, written from firs
 | M6 OWL 2 RL reasoner | done |
 | M7 Pipeline, `bonto` CLI, demo ontology | done |
 | M8 SPARQL HTTP endpoint | done |
-| M9 MCP server | planned |
+| M9 MCP server | done |
 | M10 Persistent store on `kv` | planned |
 
 ## Quick start
@@ -41,6 +41,7 @@ blood build bonto.main -o bonto       # one binary
 | `bonto explain FILE... -t TRIPLE` | shows the rules and stated triples behind an inferred triple |
 | `bonto run PIPELINE.toml` | runs a pipeline; exits 1 if a check fails; `--bless` writes the expected answers |
 | `bonto serve FILE...` | serves the graph over HTTP on this machine; read-only unless `--allow-update` |
+| `bonto mcp FILE...` | offers the graph to an AI assistant as read-only tools (Model Context Protocol, stdio) |
 
 Every command that takes files also takes `-p PIPELINE.toml` to work on a pipeline's graph.
 Files are read by extension: `.nt`, `.nq`, `.ttl`, `.trig`, `.rdf`, `.owl`.
@@ -111,6 +112,31 @@ curl -G http://127.0.0.1:3030/sparql -H 'Accept: text/csv' \
 - Status codes: 400 for a malformed request or query, with `line:column: reason` as the body;
   403 read-only; 404 no such graph; 405, 406, 415 for a wrong method, `Accept` or
   `Content-Type`; 500 for a well-formed request that was refused, such as one over the row limit.
+
+### The MCP server
+
+`bonto mcp` speaks the [Model Context Protocol](https://modelcontextprotocol.io) on standard
+input and output, so an assistant can explore the graph. A client starts it as a command:
+
+```json
+{ "mcpServers": { "railway": { "command": "/path/to/bonto", "args": ["mcp", "-p", "/path/to/demo/pipeline.toml"] } } }
+```
+
+| Tool | Answers |
+|---|---|
+| `schema_summary` | statement counts, graphs, prefixes ready to paste into a query, classes and properties by use (in all, and stated), and the consistency report |
+| `sparql_query` | a SELECT, ASK, CONSTRUCT or DESCRIBE query, as `tsv` (default for tables), `csv`, `json`, `xml`, `ttl` (default for graphs) or `nt` |
+| `describe` | what the graph says about one resource, as Turtle, and which properties point at it |
+| `explain_inference` | the rules and stated triples behind an inferred triple |
+
+- Every tool only reads. An update sent to `sparql_query` is a syntax error, and the server
+  opens no files and no connections after it has loaded the graph.
+- `--reason` runs the rules first (a pipeline that reasons already has). Without it nothing
+  is inferred and `explain_inference` says so.
+- `--max-rows N` (default 100000) bounds a query's work as it does for `serve`. An answer over
+  `--max-bytes` (default 256 KiB) is refused with a hint to ask for less, never cut short.
+- In `schema_summary`, terms of the RDF, RDFS, OWL and XSD vocabularies are not counted as
+  subjects: the rules infer many facts about them that say nothing about the data.
 
 ## Conformance
 

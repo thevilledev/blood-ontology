@@ -178,7 +178,7 @@ priv fn description(s: Server) -> str {
 
 priv fn check_graphs(names: [str], what: str) -> Option<Reply> {
     for name in names {
-        if !iri.is_absolute(name) { return .Some(refuse(400, "$what `$name` is not an absolute IRI")) }
+        if !iri.is_writable(name) { return .Some(refuse(400, "$what `$name` is not an absolute IRI")) }
     }
     .None
 }
@@ -319,7 +319,7 @@ priv fn graph_request(mut s: Server, a: Ask) -> Reply {
     let wants_default = has(fields, "default")
     if wants_default == (names.len() > 0) || names.len() > 1 { return refuse(400, "name one graph: ?default or ?graph=<IRI>") }
     let name: str = if wants_default { "" } else { names[0].clone() }
-    if !wants_default && !iri.is_absolute(name) { return refuse(400, "graph `$name` is not an absolute IRI") }
+    if !wants_default && !iri.is_writable(name) { return refuse(400, "graph `$name` is not an absolute IRI") }
     let id: Option<rdf.TermId> = if wants_default { .Some(rdf.DEFAULT_GRAPH) } else { s.kg.st.dict.find_iri(name) }
     // The default graph always exists; a named graph exists while it holds a triple.
     let exists = wants_default || match id {

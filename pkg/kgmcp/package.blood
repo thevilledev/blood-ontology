@@ -1,0 +1,18 @@
+/// `kgmcp`: a knowledge graph as Model Context Protocol tools. Read-only: a query, a
+/// description of one resource, a summary of the vocabulary, and the reasons behind an
+/// inferred triple.
+Package {
+    name: "kgmcp"
+    src: "."
+    caps: [.Fs]
+    deps: [
+        Dep { name: "iri" },
+        Dep { name: "rdf" },
+        Dep { name: "rdf.io" },
+        Dep { name: "rdf.store" },
+        Dep { name: "sparql" },
+        Dep { name: "owlrl" },
+        Dep { name: "pipeline", caps: [.Fs] },
+        Dep { name: "mcp", source: .Blood, caps: [] },
+    ]
+}

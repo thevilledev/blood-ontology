@@ -1,5 +1,5 @@
 /// `bonto`: the command-line face of the stack. Parse, convert, reason, query, update,
-/// explain an inference, run a pipeline, and serve a graph over HTTP.
+/// explain an inference, run a pipeline, and serve a graph over HTTP or to an AI assistant.
 Package {
     name: "bonto"
     src: "."
@@ -14,5 +14,8 @@ Package {
         Dep { name: "pipeline", caps: [.Fs] },
         Dep { name: "endpoint", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
+        Dep { name: "kgmcp", caps: [.Fs] },
+        Dep { name: "mcp", source: .Blood, caps: [] },
+        Dep { name: "mcp.stdio", source: .Blood, caps: [.Stdio] },
     ]
 }

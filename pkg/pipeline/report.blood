@@ -44,13 +44,7 @@ pub fn Kg.consistency(kg: Kg) -> str {
 /// prefixes and those in `PREFIXES` below, and finds its terms in the graph. Fails when
 /// the text is not one triple or names a term the graph does not hold.
 pub fn Kg.find_triple(kg: Kg, text: str, base: str) -> owlrl.Triple fails { Failure } {
-    let doc: str = ""
-    let names = kg.prefixes.names()
-    let iris = kg.prefixes.iris()
-    for i in 0..names.len() { doc.push("@prefix ${names[i]}: <${iris[i]}> .\n") }
-    for i in 0..COMMON_NAMES.len() {
-        if kg.prefixes.get(COMMON_NAMES[i]) is .None { doc.push("@prefix ${COMMON_NAMES[i]}: <${COMMON_IRIS[i]}> .\n") }
-    }
+    let doc = prefix_lines(kg)
     doc.push(text.trim())
     if !text.trim().ends_with(".") { doc.push(" .") }
     let ds = rdf.Dataset.new()
@@ -73,6 +67,44 @@ pub fn Kg.find_triple(kg: Kg, text: str, base: str) -> owlrl.Triple fails { Fail
         ids.push(known.raw)
     }
     owlrl.Triple { s: ids[0], p: ids[1], o: ids[2] }
+}
+
+/// Turtle declarations of the graph's prefixes and of the common ones below.
+priv fn prefix_lines(kg: Kg) -> str {
+    let doc: str = ""
+    let names = kg.prefixes.names()
+    let iris = kg.prefixes.iris()
+    for i in 0..names.len() { doc.push("@prefix ${names[i]}: <${iris[i]}> .\n") }
+    for i in 0..COMMON_NAMES.len() {
+        if kg.prefixes.get(COMMON_NAMES[i]) is .None { doc.push("@prefix ${COMMON_NAMES[i]}: <${COMMON_IRIS[i]}> .\n") }
+    }
+    doc
+}
+
+/// The absolute IRI a name stands for: `<http://e/rex>`, `http://e/rex`, or a prefixed name
+/// such as `ex:rex` read with the graph's prefixes and the common ones. A declared prefix
+/// wins over reading the text as an IRI with that scheme. The result can be written between
+/// angle brackets as it is.
+pub fn Kg.find_iri(kg: Kg, text: str) -> str fails { Failure } {
+    let name = text.trim()
+    if name.len() == 0 { fail Failure { msg: "expected an IRI or a prefixed name" } }
+    let doc = prefix_lines(kg)
+    doc.push("<urn:x:s> <urn:x:p> $name .")
+    let ds = rdf.Dataset.new()
+    let read: bool = try {
+        let _ = rdf.io.parse_turtle(doc, "", mut ds)?
+        true
+    } catch {
+        rdf.io.SyntaxError { .. } => false,
+    }
+    if read && ds.len() == 1 {
+        if ds.dict.term(ds.quads()[0].o) is .Some(.Iri(found)) {
+            if iri.is_writable(found) { return found.clone() }
+        }
+    }
+    // Not Turtle for one IRI: perhaps an IRI written bare.
+    if iri.is_writable(name) { return name.clone() }
+    fail Failure { msg: "`$name` is not an IRI or a prefixed name the graph knows" }
 }
 
 /// Prefixes understood when reading a triple, unless the graph declares the name itself.

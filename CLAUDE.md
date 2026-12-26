@@ -39,7 +39,8 @@ Run commands from the repository root: conformance tests read fixtures by relati
 | `pkg/owlrl` | `owlrl` | OWL 2 RL reasoner: rule language, rule table, forward-chaining engine, consistency report |
 | `pkg/pipeline` | `pipeline` | knowledge graph in memory, pipeline files, stages, consistency and explain text |
 | `pkg/endpoint` | `endpoint` | SPARQL Protocol and Graph Store Protocol as plain values (`answer`), and the `http.App` layer around it |
-| `apps/bonto` | `bonto` | the command-line tool: parse, convert, reason, query, update, explain, run, serve |
+| `pkg/kgmcp` | `kgmcp` | the four read-only Model Context Protocol tools and their session |
+| `apps/bonto` | `bonto` | the command-line tool: parse, convert, reason, query, update, explain, run, serve, mcp |
 | `demo` | | railway ontology, data, queries and expected answers; `bonto run demo/pipeline.toml` |
 | `third_party/rdf-tests` | (submodule) | W3C conformance suites, pinned |
 
@@ -47,7 +48,9 @@ Run commands from the repository root: conformance tests read fixtures by relati
 
 - Everything semantic-web is implemented here against the W3C specs. Blood's own packages are
   used only for plumbing (regex, decimal, HTTP, TOML, MCP framing).
-- Every package sets `caps`. Library packages take `caps: []`; only `pipeline`, `endpoint`, tests and apps touch the host.
+- Every package sets `caps`. Library packages take `caps: []`; only `pipeline`, `endpoint`, `kgmcp`, tests and apps touch the host.
 - Parsers handle untrusted input: return a typed failure with line and column, never trap.
+- A name that arrives from outside an RDF parser (a URL parameter, a config key, a tool argument)
+  is checked with `iri.is_writable` before it becomes a term; `iri.is_absolute` only looks for a scheme.
 - Write `pub` or `priv` on every item. Tests go in a sibling `*_tests.blood`.
 - Conformance numbers in `README.md` come from the test runner, not from hand edits.

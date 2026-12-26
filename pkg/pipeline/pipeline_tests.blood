@@ -169,6 +169,8 @@ test "a pipeline file with a mistake is refused with the place of the mistake" {
     assert refusal("[[source]]\ngraph = \"http://e/g\"\n") == "source 1: `path` is missing"
     assert refusal("[[source]]\npath = 3\n") == "source 1: `path` must be a string"
     assert refusal("[[source]]\npath = \"a.ttl\"\ngraph = \"g\"\n") == "source 1: graph `g` is not an absolute IRI"
+    assert refusal("[[source]]\npath = \"a.ttl\"\ngraph = \"http://e/a b\"\n") == "source 1: graph `http://e/a b` is not an absolute IRI"
+    assert refusal("base = \"http://e/<x>\"\n").contains("is not an absolute IRI")
     assert refusal("[[source]]\npath = \"a.data\"\n") == "source 1: cannot tell the syntax of `a.data` from its name; add a format"
     assert refusal("[[source]]\npath = \"a.data\"\nformat = \"turtle\"\n") == "accepted"
     assert refusal("[[source]]\npath = \"a.data\"\nformat = \"n3\"\n") == "source 1: unknown format `n3`"
@@ -432,4 +434,22 @@ test "any text as a pipeline file, a file IRI, a rule file or a triple is read o
     // The graph is empty, so no triple can be found in it.
     assert found == 0
     assert first_difference(text, text) == "the texts are the same"
+}
+
+test "a name is read as an IRI: in brackets, bare, or with a prefix the graph declares" {
+    let kg = Kg.new()
+    let _ = kg.load_text("@prefix ex: <http://e/> . @prefix urn: <http://u/> . ex:a ex:p ex:b .", .Turtle, "", "", "data")?
+    assert kg.find_iri("ex:rex")? == "http://e/rex"
+    assert kg.find_iri(" <http://e/rex> ")? == "http://e/rex"
+    assert kg.find_iri("http://e/rex")? == "http://e/rex"
+    assert kg.find_iri("owl:Thing")? == "http://www.w3.org/2002/07/owl#Thing"
+    // A declared prefix wins over a scheme of the same name.
+    assert kg.find_iri("urn:x")? == "http://u/x"
+    assert kg.find_iri("mailto:a@b.example")? == "mailto:a@b.example"
+    for bad in ["", "  ", "rex", "<rex>", "\"text\"", "42", "_:b", "ex:a ex:p", "ex:a , ex:b", "http://e/a b", "http://e/a> <http://e/b", "<http://e/a\\u0020b>", "http://e/a\"b", "ex:a . ex:b ex:p ex:c"] {
+        let found: str = try { kg.find_iri(bad)? } catch {
+            Failure { .. } => "refused",
+        }
+        assert found == "refused"
+    }
 }

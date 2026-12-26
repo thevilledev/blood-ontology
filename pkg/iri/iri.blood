@@ -74,6 +74,17 @@ pub fn is_absolute(s: str) -> bool {
     scheme_len(s) > 0
 }
 
+/// True when `s` is an absolute IRI that RDF syntaxes can write between angle brackets: it
+/// has a scheme, and none of the characters `IRIREF` forbids (controls, space, and
+/// `<>"{}|^` with backtick and backslash). Use it for names that arrive from outside an RDF parser.
+pub fn is_writable(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b <= ' ' || b == '<' || b == '>' || b == '"' || b == '{' || b == '}' || b == '|' || b == '^' || b == '`' || b == '\\' { return false }
+    }
+    is_absolute(s)
+}
+
 /// Resolves `reference` against `base` (RFC 3986 section 5.2.2, strict). `base` should be
 /// absolute; with a relative base the result is relative too.
 pub fn resolve(base: str, reference: str) -> str {

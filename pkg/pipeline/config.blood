@@ -104,7 +104,7 @@ priv fn check_path(path: str, place: str) fails { Failure } {
 
 priv fn graph_at(v: toml.Value, place: str) -> str fails { Failure } {
     let .Some(name) = text_at(v, "graph", place)? else { return "" }
-    if !iri.is_absolute(name) { fail Failure { msg: "$place: graph `$name` is not an absolute IRI" } }
+    if !iri.is_writable(name) { fail Failure { msg: "$place: graph `$name` is not an absolute IRI" } }
     name
 }
 
@@ -117,7 +117,7 @@ pub fn parse_config(text: str) -> Config fails { Failure } {
     let config = Config {}
     config.name = text_at(doc, "name", "the pipeline")? ?? ""
     config.base = text_at(doc, "base", "the pipeline")? ?? ""
-    if config.base.len() > 0 && !iri.is_absolute(config.base) { fail Failure { msg: "the pipeline: base `${config.base}` is not an absolute IRI" } }
+    if config.base.len() > 0 && !iri.is_writable(config.base) { fail Failure { msg: "the pipeline: base `${config.base}` is not an absolute IRI" } }
     if text_at(doc, "now", "the pipeline")? is .Some(now) { config.now = now }
 
     let n: u64 = 0

@@ -14,6 +14,7 @@ priv fn ran(args: Vec<str>) -> Ran needs { std.sys.Fs } {
         let code: u8 = match step(args, "2026-01-02T03:04:05Z") {
             .Exit(c) => c,
             .Serve { .. } => 255,
+            .Tools { .. } => 255,
         }
         Ran { code, out: std.sys.Stdio.Capture.stdout_text() ?? "?", err: std.sys.Stdio.Capture.stderr_text() ?? "?" }
     }
@@ -169,6 +170,7 @@ priv fn serving(args: Vec<str>) -> endpoint.Server needs { std.sys.Fs } fails { 
     provide { std.sys.Stdio.Capture } {
         match step(args, "2026-01-02T03:04:05Z") {
             .Serve { server, .. } => server,
+            .Tools { .. } => fail pipeline.Failure { msg: "not a serve command" },
             .Exit(code) => fail pipeline.Failure { msg: "exit $code: ${std.sys.Stdio.Capture.stderr_text() ?? "?"}" },
         }
     }
@@ -179,7 +181,7 @@ priv fn listening(args: Vec<str>) -> (u16, u64) needs { std.sys.Fs } {
     provide { std.sys.Stdio.Capture } {
         match step(args, "2026-01-02T03:04:05Z") {
             .Serve { port, max_body, .. } => (port, max_body),
-            .Exit(_) => (0, 0),
+            _ => (0, 0),
         }
     }
 }
@@ -232,5 +234,93 @@ test "serve says what is wrong with its files or flags and does not start" {
         assert ran(["serve", "/d/none.ttl"]).code == 1
         let flag = ran(["serve", "/d/bad.ttl", "--port", "70000"])
         assert flag.code == 2 && flag.err.contains("--port")
+    }
+}
+
+/// What `bonto mcp` writes to standard output and standard error for the lines given on
+/// standard input, and its exit status.
+priv fn conversed(args: Vec<str>, lines: [str]) -> Ran needs { std.sys.Fs } {
+    provide { std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+        match step(args, "2026-01-02T03:04:05Z") {
+            .Tools { kg, limits } => {
+                for line in lines { std.sys.Stdio.Capture.feed_text("$line\n") }
+                let code = converse(kg, move limits)
+                Ran { code, out: std.sys.Stdio.Capture.stdout_text() ?? "?", err: std.sys.Stdio.Capture.stderr_text() ?? "?" }
+            }
+            .Exit(code) => Ran { code, out: std.sys.Stdio.Capture.stdout_text() ?? "?", err: std.sys.Stdio.Capture.stderr_text() ?? "?" },
+            .Serve { .. } => Ran { code: 255, out: "", err: "" },
+        }
+    }
+}
+
+priv const MCP_HELLO: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"test\",\"version\":\"1\"}}}"
+
+priv fn tool_call(id: u64, name: str, arguments: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"tools/call\",\"params\":{\"name\":\"$name\",\"arguments\":$arguments}}"
+}
+
+test "mcp answers tool calls on standard output and writes nothing else there" {
+    provide { std.sys.MemFs } {
+        pipeline.write_file("/d/data.ttl", DATA)?
+        let r = conversed(["mcp", "/d/data.ttl", "--reason"], [
+            MCP_HELLO,
+            "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}",
+            tool_call(2, "sparql_query", "{\"query\":\"SELECT ?x WHERE { ?x a <http://e/Animal> }\"}"),
+            tool_call(3, "explain_inference", "{\"triple\":\":rex a :Animal\"}"),
+            tool_call(4, "sparql_query", "{\"query\":\"DELETE WHERE { ?s ?p ?o }\"}"),
+            "this line is not JSON",
+            tool_call(5, "sparql_query", "{\"query\":\"ASK { <http://e/rex> a <http://e/Dog> }\"}"),
+        ])
+        assert r.code == 0 && r.err == ""
+        let lines = r.out.trim().split("\n")
+        assert lines.len() == 6
+        // Every line is one JSON-RPC message.
+        for line in lines { assert line.starts_with("{\"jsonrpc\":\"2.0\",") && line.ends_with("}") }
+        assert lines[0].contains("\"serverInfo\":{\"name\":\"bonto\"")
+        assert lines[1].contains("\"id\":2") && lines[1].contains("\"text\":\"?x\\n<http://e/rex>\\n\"")
+        assert lines[2].contains("\"id\":3") && lines[2].contains(":rex a :Animal   [cax-sco]\\n  :Dog rdfs:subClassOf :Animal   [stated]\\n  :rex a :Dog   [stated]\\n")
+        assert lines[3].contains("\"id\":4") && lines[3].contains("\"isError\":true")
+        assert lines[4].contains("\"error\":{\"code\":-32700")
+        // The refused update changed nothing.
+        assert lines[5].contains("\"id\":5") && lines[5].contains("\"text\":\"true\\n\"")
+    }
+}
+
+test "mcp keeps to its limits, and without --reason has nothing inferred" {
+    provide { std.sys.MemFs } {
+        pipeline.write_file("/d/data.ttl", DATA)?
+        let all = tool_call(2, "sparql_query", "{\"query\":\"SELECT * WHERE { ?s ?p ?o }\"}")
+        let plain = conversed(["mcp", "/d/data.ttl"], [MCP_HELLO, all.clone(), tool_call(3, "explain_inference", "{\"triple\":\":rex a :Dog\"}"), tool_call(4, "sparql_query", "{\"query\":\"SELECT ?x WHERE { ?x a <http://e/Animal> }\"}")])
+        let lines = plain.out.trim().split("\n")
+        assert plain.code == 0 && lines.len() == 4
+        assert lines[1].contains("<http://e/rex>") && !lines[1].contains("\"isError\":true")
+        assert lines[2].contains("nothing is inferred: the server was started without reasoning")
+        assert lines[3].contains("\"text\":\"?x\\n\"")
+
+        let few = conversed(["mcp", "/d/data.ttl", "--max-rows", "2"], [MCP_HELLO, all.clone()])
+        assert few.out.trim().split("\n")[1].contains("\"isError\":true")
+        let short = conversed(["mcp", "/d/data.ttl", "--max-bytes", "20"], [MCP_HELLO, all])
+        assert short.out.trim().split("\n")[1].contains("more than the 20 this server sends")
+        // The clock of each call, not the moment the server started.
+        let clock = conversed(["mcp", "/d/data.ttl"], [MCP_HELLO, tool_call(2, "sparql_query", "{\"query\":\"SELECT (STR(NOW()) AS ?t) {}\"}")])
+        assert !clock.out.contains("2026-01-02T03:04:05Z") && clock.out.contains("\"text\":\"?t\\n\\\"")
+
+        // A file that does not parse is reported on standard error and nothing is served.
+        pipeline.write_file("/d/bad.ttl", "<http://e/a> <http://e/p> .")?
+        let bad = conversed(["mcp", "/d/bad.ttl"], [MCP_HELLO])
+        assert bad.code == 1 && bad.out == "" && bad.err.starts_with("bonto: /d/bad.ttl:1:")
+        // No input at all ends the conversation quietly.
+        let silent = conversed(["mcp", "/d/data.ttl"], [])
+        assert silent.code == 0 && silent.out == "" && silent.err == ""
+    }
+}
+
+test "mcp over the demo pipeline explains the pipeline's own inferences" {
+    provide { std.sys.Host } {
+        let r = conversed(["mcp", "-p", "demo/pipeline.toml"], [MCP_HELLO, tool_call(2, "explain_inference", "{\"triple\":\":Stockholm a :Operator\"}"), tool_call(3, "schema_summary", "{}")])
+        let lines = r.out.trim().split("\n")
+        assert r.code == 0 && r.err == "" && lines.len() == 3
+        assert lines[1].contains(":Stockholm a :Operator   [prp-dom]\\n  :operates rdfs:domain :Operator   [stated]\\n  :Stockholm :operates :ArlandaExpress   [stated]\\n")
+        assert lines[2].contains("statements: 336 (97 stated, 239 inferred)\\nconsistency: 1 contradiction\\n")
     }
 }

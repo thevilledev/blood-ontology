@@ -76,6 +76,7 @@ test "a query that is missing, doubled, malformed or too large is refused with t
     assert get(mut s, "/sparql", "query=${enc("SELECT ?x WHERE { ?x a }")}", "") == Reply { status: 400, body: "1:24: expected a variable or a term\n" }
     assert get(mut s, "/sparql", "update=x", "").body == "this is the query endpoint: send updates to /update\n"
     assert get(mut s, "/sparql", "query=ASK%7B%7D&default-graph-uri=relative", "").status == 400
+    assert get(mut s, "/sparql", "query=ASK%7B%7D&named-graph-uri=http%3A%2F%2Fe%2Fa%20b", "").status == 400
     // Bytes that are not UTF-8 once unescaped do not trap: the text is refused as a query.
     assert get(mut s, "/sparql", "query=%FF%FE", "").status == 400
     s.settings.max_rows = 2
@@ -195,6 +196,13 @@ test "whole graphs are read, replaced, added to and deleted" {
     for query in ["", "default&graph=${enc("http://e/g")}", "graph=a&graph=b", "graph=relative", "graph="] {
         assert get(mut s, "/data", query, "").status == 400
     }
+    // A name that could not be written back as an IRI names no graph, to read or to make.
+    let size = s.kg.st.len()
+    for name in ["http://e/a b", "http://e/a>b", "http://e/a\"b", "http://e/a\nb", "http://e/{a}", "http://e/a\\b"] {
+        assert get(mut s, "/data", "graph=${enc(name)}", "").status == 400
+        assert send(mut s, "PUT", "/data", "graph=${enc(name)}", "text/turtle", "<http://e/a> <http://e/p> <http://e/b> .").status == 400
+    }
+    assert s.kg.st.len() == size
     let wrong = send(mut s, "PATCH", "/data", "default", "", "")
     assert wrong.status == 405 && wrong.allow == "GET, HEAD, PUT, POST, DELETE"
 }
