@@ -45,6 +45,11 @@ Run commands from the repository root: conformance tests read fixtures by relati
 | `demo` | | railway ontology, data, queries and expected answers; `bonto run demo/pipeline.toml` |
 | `third_party/rdf-tests` | (submodule) | W3C conformance suites, pinned |
 
+## Docs
+
+`README.md` is the front page; `CONTRIBUTING.md` has the workflow and where common changes go;
+`docs/architecture.md` says how the packages fit together.
+
 ## Rules
 
 - Everything semantic-web is implemented here against the W3C specs. Blood's own packages are
@@ -57,3 +62,6 @@ Run commands from the repository root: conformance tests read fixtures by relati
 - Conformance numbers in `README.md` come from the test runner, not from hand edits.
 - Commit subjects follow Conventional Commits (`feat(sparql): ...`, `fix`, `ci`, `docs`, `chore`),
   scoped by package. No session links in commits or pull requests.
+- User-facing behaviour is documented in `docs/` (`cli.md`, `pipelines.md`, `reasoner.md`, `http.md`,
+  `mcp.md`, `store.md`, `limits.md`). A change to a command, option, route, tool or limit updates
+  its page in the same commit. Output shown in the docs is copied from a real run.
