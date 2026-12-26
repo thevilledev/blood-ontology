@@ -1,0 +1,116 @@
+/// Randomized tests: the optimizer never changes an answer, and no text makes the engine trap.
+namespace sparql
+
+priv const PREFIX: str = "PREFIX : <http://e/> "
+
+/// A small random store: five nodes, three predicates, a few numbers, two named graphs.
+priv fn random_store(mut t: std.Tape) -> rdf.store.Store {
+    let st = rdf.store.Store.new()
+    let count = 4 + t.pick(24)
+    for _ in 0..count {
+        let s = st.dict.iri("http://e/n${t.pick(5)}")
+        let p = st.dict.iri("http://e/p${t.pick(3)}")
+        let o = if t.pick(4) == 0 { st.dict.typed("${t.pick(4)}", rdf.vocab.XSD_INTEGER) } else { st.dict.iri("http://e/n${t.pick(5)}") }
+        let pick = t.pick(4)
+        let g = if pick < 2 { rdf.DEFAULT_GRAPH } else { st.dict.iri("http://e/g${pick - 2}") }
+        let _ = st.insert(rdf.Quad { s, p, o, g })
+    }
+    st
+}
+
+priv fn random_term(mut t: std.Tape) -> str {
+    let pick = t.pick(8)
+    if pick < 5 { return ["?a", "?b", "?c", "?d", "?a"][pick].clone() }
+    ":n${t.pick(5)}"
+}
+
+priv fn random_triple(mut t: std.Tape) -> str {
+    let s = random_term(mut t)
+    let o = if t.pick(8) == 0 { "${t.pick(4)}" } else { random_term(mut t) }
+    let verbs: Vec<str> = [":p0", ":p1", ":p2", "?p", ":p0+", ":p1*", ":p2?", "^:p0", ":p0/:p1", ":p0|:p2", "!:p1"]
+    let verb = verbs[t.pick(verbs.len())]
+    "$s $verb $o . "
+}
+
+/// `fresh` numbers the variables `BIND` introduces, which must each be new.
+priv fn random_group(mut t: std.Tape, depth: u64, mut fresh: u64) -> str {
+    let out: str = ""
+    let parts = 1 + t.pick(3)
+    for _ in 0..parts {
+        let kind = if depth >= 2 { 0 } else { t.pick(12) }
+        if kind < 5 {
+            out.push(random_triple(mut t))
+        } else if kind == 5 {
+            out.push("OPTIONAL { ${random_group(mut t, depth + 1, mut fresh)} } ")
+        } else if kind == 6 {
+            out.push("{ ${random_group(mut t, depth + 1, mut fresh)} } UNION { ${random_group(mut t, depth + 1, mut fresh)} } ")
+        } else if kind == 7 {
+            out.push("MINUS { ${random_group(mut t, depth + 1, mut fresh)} } ")
+        } else if kind == 8 {
+            out.push("GRAPH ?g { ${random_group(mut t, depth + 1, mut fresh)} } ")
+        } else if kind == 9 {
+            let filters: Vec<str> = ["FILTER(?a != ?b) ", "FILTER(bound(?c)) ", "FILTER(isIRI(?b) || ?b > 1) ", "FILTER NOT EXISTS { ?a :p1 ?z } ", "FILTER EXISTS { ?b ?q ?a } "]
+            out.push(filters[t.pick(filters.len())])
+        } else if kind == 10 {
+            out.push("BIND(str(?a) AS ?s$fresh) ")
+            fresh += 1
+        } else {
+            out.push("VALUES ?b { :n0 :n1 2 } ")
+        }
+    }
+    out
+}
+
+/// The rows of a query as sorted text, so two runs compare whatever order they answer in.
+priv fn answer(st: rdf.store.Store, text: str, naive: bool) -> str {
+    try {
+        match query(st, text, "http://e/", Options { naive, max_rows: 200000 })? {
+            .Solutions { vars, rows } => {
+                let lines: Vec<str> = []
+                for row in keyed(vars, vars, rows) { lines.push(std.text.join(row, " ")) }
+                lines.sort()
+                let head = std.text.join(vars, " ")
+                let body = std.text.join(lines, "\n")
+                "$head\n$body"
+            }
+            .Boolean(b) => if b { "yes" } else { "no" },
+            .Graph(ds) => "graph of ${ds.len()}",
+        }
+    } catch {
+        rdf.io.SyntaxError { msg, .. } => "syntax: $msg",
+        QueryError { msg } => "error: $msg",
+    }
+}
+
+test "the optimizer never changes an answer" {
+    verify.property(seed: 11, trials: 400) { mut t =>
+        let st = random_store(mut t)
+        let heads: Vec<str> = ["SELECT * ", "SELECT DISTINCT ?a ?b ", "SELECT ?a (COUNT(*) AS ?n) ", "ASK "]
+        let head = t.pick(heads.len())
+        let fresh: u64 = 0
+        let pattern = random_group(mut t, 0, mut fresh)
+        let text = "$PREFIX${heads[head]}WHERE { $pattern}"
+        if head == 2 { text.push(" GROUP BY ?a") }
+        let fast = answer(st, text, false)
+        let plain = answer(st, text, true)
+        fast == plain && !fast.starts_with("syntax")
+    }
+}
+
+test "arbitrary query text parses and runs, or fails cleanly" (seed: u64, mut random: std.Tape) {
+    let pieces: Vec<str> = [
+        "SELECT", "ASK", "CONSTRUCT", "DESCRIBE", "WHERE", "{", "}", "(", ")", "?a", "?b", "*", ".", ";", ",", ":n0", ":p0", ":p1", "<http://e/n1>",
+        "OPTIONAL", "UNION", "MINUS", "GRAPH", "FILTER", "BIND", "AS", "VALUES", "UNDEF", "GROUP BY", "HAVING", "ORDER BY", "DESC", "LIMIT", "OFFSET", "1",
+        "2.5", "1e3", "\"x\"", "'y'@en", "\"1\"^^<http://www.w3.org/2001/XMLSchema#integer>", "true", "+", "-", "/", "|", "^", "!", "=", "<", ">", "&&", "||",
+        "COUNT", "SUM", "GROUP_CONCAT", "DISTINCT", "REGEX", "STR", "IF", "COALESCE", "EXISTS", "NOT", "IN", "a", "_:b", "[", "]", "\\u0041", "#", "\n", " ",
+    ]
+    let text: str = PREFIX.clone()
+    let count = random.pick(40)
+    for _ in 0..count {
+        text.push(pieces[random.pick(pieces.len())])
+        text.push(" ")
+    }
+    let st = random_store(mut random)
+    let out = answer(st, text, random.pick(2) == 0)
+    assert out.len() > 0 || out == ""
+}

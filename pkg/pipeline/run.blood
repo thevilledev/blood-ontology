@@ -1,0 +1,225 @@
+/// Running a pipeline: load, update, check, reason, check, export.
+namespace pipeline
+
+/// How one check came out.
+pub struct CheckResult {
+    pub name: str
+    pub passed: bool
+    /// The file that holds the expected answer.
+    pub expect: str
+    pub expected: str
+    pub actual: str
+    /// The expected answer was written or rewritten from the actual one.
+    pub blessed: bool = false
+}
+
+/// A source and how many new statements it brought.
+pub struct LoadedSource {
+    pub path: str
+    pub added: u64
+}
+
+/// What a run did.
+pub struct Outcome {
+    pub name: str = ""
+    pub loaded: Vec<LoadedSource> = []
+    pub updates: u64 = 0
+    pub stated: u64 = 0
+    pub reasoned: bool = false
+    pub inferred: u64 = 0
+    pub rounds: u64 = 0
+    pub contradictions: u64 = 0
+    /// List axioms the rules could not use, and why.
+    pub skipped: Vec<str> = []
+    pub checks: Vec<CheckResult> = []
+    pub exported: Vec<str> = []
+}
+
+/// True when every check passed.
+pub fn Outcome.ok(o: Outcome) -> bool {
+    for c in o.checks {
+        if !c.passed { return false }
+    }
+    true
+}
+
+/// Where two texts first differ, for a failed check: the line number and both lines.
+pub fn first_difference(expected: str, actual: str) -> str {
+    let want = std.text.split(expected, "\n")
+    let got = std.text.split(actual, "\n")
+    let at: u64 = 0
+    while at < want.len() && at < got.len() && want[at] == got[at] { at += 1 }
+    let line = at + 1
+    if at >= want.len() && at >= got.len() { return "the texts are the same" }
+    if at >= want.len() { return "line $line: nothing expected, got `${got[at]}`" }
+    if at >= got.len() { return "line $line: expected `${want[at]}`, got nothing" }
+    "line $line: expected `${want[at]}`, got `${got[at]}`"
+}
+
+/// A report of the run for a person to read. It ends with a line that says how many checks
+/// passed.
+pub fn Outcome.summary(o: Outcome) -> str {
+    let out: str = ""
+    if o.name.len() > 0 { out.push("pipeline  ${o.name}\n") }
+    for s in o.loaded { out.push("loaded    ${s.path}: ${s.added} statements\n") }
+    if o.updates > 0 { out.push("updated   ${o.updates} update ${if o.updates == 1 { "file" } else { "files" }} applied\n") }
+    out.push("stated    ${o.stated} statements\n")
+    if o.reasoned {
+        out.push("inferred  ${o.inferred} triples in ${o.rounds} rounds\n")
+        for why in o.skipped { out.push("skipped   $why\n") }
+        if o.contradictions == 0 { out.push("consistent\n") } else { out.push("contradictions ${o.contradictions}\n") }
+    }
+    let passed: u64 = 0
+    for c in o.checks {
+        if c.passed {
+            passed += 1
+            out.push(if c.blessed { "  written ${c.name} -> ${c.expect}\n" } else { "  ok      ${c.name}\n" })
+        } else {
+            out.push("  FAILED  ${c.name} (${c.expect})\n")
+            out.push("          ${first_difference(c.expected, c.actual)}\n")
+        }
+    }
+    for path in o.exported { out.push("exported  $path\n") }
+    out.push("$passed of ${o.checks.len()} checks passed\n")
+    out
+}
+
+/// The answer a check must give: the check's name, and the file that holds the answer, as
+/// the pipeline names it and as a path that can be opened.
+priv struct Wanted {
+    name: str
+    expect: str
+    path: str
+}
+
+/// Compares an answer with the expected one in a file. With `bless`, a missing or different
+/// file is written from the answer and the check passes.
+priv fn compare(want: Wanted, actual: str, bless: bool) -> CheckResult needs { std.sys.Fs } fails { Failure } {
+    let there = try { std.sys.Fs.exists(want.path)? } catch {
+        std.sys.IoError { kind, .. } => fail Failure { msg: "${want.path}: cannot read: $kind" },
+    }
+    // A missing file is a failed check, not a failed run: it holds no answer, not an empty one.
+    let expected: str = if there { read_file(want.path)? } else { "" }
+    let same = there && expected == actual
+    if !same && bless {
+        write_file(want.path, actual)?
+        return CheckResult { name: want.name.clone(), passed: true, expect: want.expect.clone(), expected: actual.clone(), actual: actual.clone(), blessed: true }
+    }
+    CheckResult { name: want.name.clone(), passed: same, expect: want.expect.clone(), expected, actual: actual.clone() }
+}
+
+priv fn run_check(kg: Kg, config: Config, c: Check, dir: str, bless: bool) -> CheckResult needs { std.sys.Fs } fails { Failure } {
+    let path = std.path.join(dir, c.query)
+    let text = read_file(path)?
+    let options = sparql.Options { now: config.now.clone(), union_default: true }
+    let answer = if config.base.len() > 0 { kg.query(text, path, config.base, options)? } else { kg.query(text, path, file_iri(path), options)? }
+    let actual = try { render(answer, c.format, kg.prefixes)? } catch {
+        Failure { msg } => fail Failure { msg: "check `${c.name}`: $msg" },
+    }
+    compare(Wanted { name: c.name.clone(), expect: c.expect.clone(), path: std.path.join(dir, c.expect) }, actual, bless)?
+}
+
+/// The rules of a rule file: one a line, blank lines and lines starting `#` left out.
+pub fn rules_of(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in std.text.split(text, "\n") {
+        let rule = line.trim()
+        if rule.len() > 0 && !rule.starts_with("#") { out.push(rule.clone()) }
+    }
+    out
+}
+
+/// Loads the sources and applies the updates.
+priv fn load_stage(config: Config, dir: str, mut kg: Kg, mut o: Outcome) needs { std.sys.Fs } fails { Failure } {
+    for s in config.sources {
+        let added = kg.load_file(std.path.join(dir, s.path), s.format, config.base, s.graph)?
+        o.loaded.push(LoadedSource { path: s.path.clone(), added })
+    }
+    let options = sparql.Options { now: config.now.clone(), union_default: true }
+    for u in config.updates {
+        let path = std.path.join(dir, u)
+        let text = read_file(path)?
+        if config.base.len() > 0 { kg.update_with_files(text, path, config.base, options)? } else { kg.update_with_files(text, path, file_iri(path), options)? }
+        o.updates += 1
+    }
+    o.stated = kg.stated()
+}
+
+/// How a pipeline runs the rules: its limit and the rules of its rule files, keeping how each
+/// triple came about. Paths are relative to `dir`.
+pub fn reasoning_of(config: Config, dir: str) -> Reasoning needs { std.sys.Fs } fails { Failure } {
+    let how = Reasoning { max_inferred: config.max_inferred, explain: true }
+    for file in config.rule_files {
+        for rule in rules_of(read_file(std.path.join(dir, file))?) { how.rules.push(rule.clone()) }
+    }
+    how
+}
+
+/// Runs the rules, the pipeline's own rule files included.
+priv fn reason_stage(config: Config, dir: str, mut kg: Kg, mut o: Outcome) needs { std.sys.Fs } fails { Failure } {
+    kg.reason(reasoning_of(config, dir)?)?
+    o.reasoned = true
+    if kg.report is .Some(report) {
+        o.inferred = report.inferred
+        o.rounds = report.rounds
+        o.contradictions = report.clashes.len()
+        for why in report.skipped { o.skipped.push(why.clone()) }
+    }
+}
+
+/// Builds the knowledge graph of a pipeline into `kg`: sources, updates and reasoning,
+/// without the checks and without writing a file. Paths are relative to `dir`.
+pub fn build(config: Config, dir: str, mut kg: Kg) -> Outcome needs { std.sys.Fs } fails { Failure } {
+    let o = Outcome { name: config.name.clone() }
+    load_stage(config, dir, mut kg, mut o)?
+    if config.reason { reason_stage(config, dir, mut kg, mut o)? }
+    o
+}
+
+/// Runs a pipeline into `kg`, with paths taken relative to `dir`, the directory of the
+/// pipeline file. A check that does not give its expected answer is recorded in the outcome,
+/// not a failure; a file that cannot be read or parsed, a query that cannot be answered and
+/// a runaway closure are failures. With `bless`, expected answers that are missing or
+/// different are written from the actual ones.
+pub fn run(config: Config, dir: str, bless: bool, mut kg: Kg) -> Outcome needs { std.sys.Fs } fails { Failure } {
+    let o = Outcome { name: config.name.clone() }
+    load_stage(config, dir, mut kg, mut o)?
+    for c in config.checks {
+        if c.stated || !config.reason { o.checks.push(run_check(kg, config, c, dir, bless)?) }
+    }
+    if config.reason {
+        reason_stage(config, dir, mut kg, mut o)?
+        if config.consistency.len() > 0 {
+            let want = Wanted { name: "consistency", expect: config.consistency.clone(), path: std.path.join(dir, config.consistency) }
+            o.checks.push(compare(want, kg.consistency(), bless)?)
+        } else {
+            o.checks.push(CheckResult { name: "consistency", passed: o.contradictions == 0, expect: "no contradiction", expected: "consistent\n", actual: kg.consistency() })
+        }
+        for c in config.checks {
+            if !c.stated { o.checks.push(run_check(kg, config, c, dir, bless)?) }
+        }
+    }
+    for e in config.exports {
+        write_file(std.path.join(dir, e.path), write_rdf(kg.dataset(e.part), e.format, kg.prefixes)?)?
+        o.exported.push(e.path.clone())
+    }
+    o
+}
+
+/// Reads a pipeline file: its settings and the directory its paths are relative to.
+pub fn read_config(path: str) -> (Config, str) needs { std.sys.Fs } fails { Failure } {
+    let config = try { parse_config(read_file(path)?)? } catch {
+        Failure { msg } => fail Failure { msg: if msg.starts_with(path) { msg.clone() } else { "$path: $msg" } },
+    }
+    let dir: str = match std.path.parent_view(path) {
+        .Some(d) => if d.len() > 0 { d.to_owned() } else { "." },
+        .None => ".",
+    }
+    (config, dir)
+}
+
+/// Reads a pipeline file and runs it. See `run`.
+pub fn run_file(path: str, bless: bool, mut kg: Kg) -> Outcome needs { std.sys.Fs } fails { Failure } {
+    let (config, dir) = read_config(path)?
+    run(config, dir, bless, mut kg)?
+}

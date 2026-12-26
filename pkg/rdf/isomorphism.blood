@@ -1,0 +1,249 @@
+/// Dataset isomorphism: equality up to renaming blank nodes (RDF 1.1 Concepts section 3.6).
+///
+/// The method is colour refinement with individualisation. Every blank node gets a colour
+/// from the statements it is in; colours are refined until they stop splitting; if a colour
+/// still covers several nodes, one node is paired with each candidate in turn and refinement
+/// runs again. A pairing is accepted only after every statement is checked, so a hash
+/// collision can cost time but cannot give a wrong answer.
+namespace rdf
+
+/// True when `a` and `b` hold the same statements once blank nodes are renamed. The two may
+/// use different dictionaries. Blank nodes that are graph names are matched too.
+pub fn isomorphic(a: Dataset, b: Dataset) -> bool {
+    if a.len() != b.len() { return false }
+    // Put both sides in one id space. Blank labels get a side prefix so they stay apart.
+    let common = Dictionary.new()
+    let qa = rebase(a, mut common, "a")
+    let qb = rebase(b, mut common, "b")
+    let n = common.len()
+    let is_blank: Vec<bool> = Vec.filled(n, false)
+    let colors: Vec<u64> = Vec.filled(n, 0)
+    for i in 0..n {
+        let id = TermId { raw: i.to_u32() }
+        if common.is_blank(id) {
+            is_blank[i] = true
+            colors[i] = BLANK
+        } else {
+            colors[i] = mix(GROUND, i)
+        }
+    }
+    let side = Side { quads_a: qa, quads_b: qb, blanks_a: [], blanks_b: [], is_blank, in_b: Set.new() }
+    collect_blanks(side.quads_a, side.is_blank, mut side.blanks_a)
+    collect_blanks(side.quads_b, side.is_blank, mut side.blanks_b)
+    if side.blanks_a.len() != side.blanks_b.len() { return false }
+    for q in side.quads_b {
+        let _ = side.in_b.insert(q)
+    }
+    search(side, move colors, 0)
+}
+
+priv const BLANK: u64 = 0x62_6c_61_6e_6b
+priv const GROUND: u64 = 0x67_72_6f_75_6e_64
+priv const SELF: u64 = 0x73_65_6c_66
+
+/// Both datasets in one id space.
+priv struct Side {
+    quads_a: Vec<Quad>
+    quads_b: Vec<Quad>
+    /// The blank nodes of each side, each listed once.
+    blanks_a: Vec<u32>
+    blanks_b: Vec<u32>
+    /// Indexed by id.
+    is_blank: Vec<bool>
+    in_b: Set<Quad>
+}
+
+/// The quads of `ds` with their ids moved to `common`.
+priv fn rebase(ds: Dataset, mut common: Dictionary, side: str) -> Vec<Quad> {
+    let out: Vec<Quad> = Vec.with_capacity(ds.len())
+    for q in ds.quads() {
+        out.push(Quad {
+            s: rebase_term(ds.dict, q.s, mut common, side),
+            p: rebase_term(ds.dict, q.p, mut common, side),
+            o: rebase_term(ds.dict, q.o, mut common, side),
+            g: rebase_term(ds.dict, q.g, mut common, side),
+        })
+    }
+    out
+}
+
+priv fn rebase_term(from: Dictionary, id: TermId, mut common: Dictionary, side: str) -> TermId {
+    match from.kind(id) {
+        .DefaultGraph => DEFAULT_GRAPH,
+        .Iri => common.iri(from.value(id)),
+        .Blank => {
+            let label = side.clone()
+            label.push(from.value(id))
+            common.blank(label)
+        }
+        .Literal => {
+            let lang: view str = from.lang(id)
+            if lang.len() > 0 {
+                common.lang_string(from.value(id), lang)
+            } else {
+                common.typed(from.value(id), from.datatype(id))
+            }
+        }
+    }
+}
+
+priv fn position(q: Quad, k: u64) -> u64 {
+    match k {
+        0 => q.s.raw.to_u64(),
+        1 => q.p.raw.to_u64(),
+        2 => q.o.raw.to_u64(),
+        _ => q.g.raw.to_u64(),
+    }
+}
+
+priv fn collect_blanks(quads: Vec<Quad>, is_blank: Vec<bool>, mut out: Vec<u32>) {
+    let seen: Set<u32> = Set.new()
+    for q in quads {
+        for k in 0..4 {
+            let t = position(q, k)
+            if is_blank[t] && seen.insert(t.to_u32()) { out.push(t.to_u32()) }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn mix(h: u64, x: u64) -> u64 {
+    let z = (h ^ x) * 0x9E3779B97F4A7C15
+    let y = (z ^ (z >> 32)) * 0xBF58476D1CE4E5B9
+    y ^ (y >> 29)
+}
+
+/// What one statement says about the node in position `k`: the colours of the other three
+/// positions, with a marker wherever the node itself appears again.
+priv fn statement_color(colors: Vec<u64>, q: Quad, k: u64) -> u64 {
+    let me = position(q, k)
+    let h = mix(SELF, k)
+    for j in 0..4 {
+        let t = position(q, j)
+        h = mix(h, if t == me { SELF } else { colors[t] })
+    }
+    h
+}
+
+/// How many distinct colours the blank nodes of both sides have.
+priv fn distinct_colors(side: Side, colors: Vec<u64>) -> u64 {
+    let seen: Set<u64> = Set.new()
+    for b in side.blanks_a {
+        let _ = seen.insert(colors[b.to_u64()])
+    }
+    for b in side.blanks_b {
+        let _ = seen.insert(colors[b.to_u64()])
+    }
+    seen.len()
+}
+
+/// Refines blank node colours until no colour class splits. A node's next colour folds its
+/// current one with what its statements say, so classes only ever split.
+priv fn refine(side: Side, mut colors: Vec<u64>) {
+    let classes = distinct_colors(side, colors)
+    loop {
+        let said: Vec<Vec<u64>> = Vec.filled(colors.len(), [])
+        note_statements(side.quads_a, side.is_blank, colors, mut said)
+        note_statements(side.quads_b, side.is_blank, colors, mut said)
+        recolor(side.blanks_a, mut said, mut colors)
+        recolor(side.blanks_b, mut said, mut colors)
+        let now = distinct_colors(side, colors)
+        if now == classes { break }
+        classes = now
+    }
+}
+
+priv fn note_statements(quads: Vec<Quad>, is_blank: Vec<bool>, colors: Vec<u64>, mut said: Vec<Vec<u64>>) {
+    for q in quads {
+        for k in 0..4 {
+            let t = position(q, k)
+            if is_blank[t] { said[t].push(statement_color(colors, q, k)) }
+        }
+    }
+}
+
+priv fn recolor(blanks: Vec<u32>, mut said: Vec<Vec<u64>>, mut colors: Vec<u64>) {
+    for b in blanks {
+        let i = b.to_u64()
+        said[i].sort()
+        let c = mix(colors[i], said[i].len())
+        for h in said[i] { c = mix(c, h) }
+        colors[i] = c
+    }
+}
+
+/// The colours of these nodes, sorted.
+priv fn sorted_colors(blanks: Vec<u32>, colors: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(blanks.len())
+    for b in blanks { out.push(colors[b.to_u64()]) }
+    out.sort()
+    out
+}
+
+/// Refines, then either checks the pairing the colours give or splits the smallest ambiguous
+/// class and recurses. `depth` makes each individualised colour new.
+priv fn search(side: Side, move colors: Vec<u64>, depth: u64) -> bool {
+    refine(side, mut colors)
+    let ca = sorted_colors(side.blanks_a, colors)
+    let cb = sorted_colors(side.blanks_b, colors)
+    if ca != cb { return false }
+    // Find the smallest class with more than one node. `ca` is sorted, so a class is a run.
+    let pick: u64 = 0
+    let pick_size: u64 = 0
+    let i: u64 = 0
+    while i < ca.len() {
+        let j = i
+        while j < ca.len() && ca[j] == ca[i] { j += 1 }
+        let size = j - i
+        if size > 1 && (pick_size == 0 || size < pick_size) {
+            pick = ca[i]
+            pick_size = size
+        }
+        i = j
+    }
+    if pick_size == 0 { return pairing_holds(side, colors) }
+    let x: u64 = 0
+    for b in side.blanks_a {
+        if colors[b.to_u64()] == pick {
+            x = b.to_u64()
+            break
+        }
+    }
+    let fresh = mix(mix(pick, SELF), depth)
+    for b in side.blanks_b {
+        let y = b.to_u64()
+        if colors[y] == pick {
+            let next = colors.clone()
+            next[x] = fresh
+            next[y] = fresh
+            if search(side, move next, depth + 1) { return true }
+        }
+    }
+    false
+}
+
+/// With every blank node in a class of its own, pairs each node of `a` with the node of `b`
+/// that has its colour and checks that every statement of `a` then appears in `b`. The sides
+/// hold equally many statements, so that is enough.
+priv fn pairing_holds(side: Side, colors: Vec<u64>) -> bool {
+    let by_color: Map<u64, u32> = Map.new()
+    for b in side.blanks_b { by_color.insert(colors[b.to_u64()], b) }
+    let image: Vec<u32> = Vec.filled(colors.len(), 0)
+    for i in 0..colors.len() { image[i] = i.to_u32() }
+    for b in side.blanks_a {
+        match by_color.lookup(colors[b.to_u64()]) {
+            .Some(to) => image[b.to_u64()] = to,
+            .None => return false,
+        }
+    }
+    for q in side.quads_a {
+        let mapped = Quad {
+            s: TermId { raw: image[q.s.raw.to_u64()] },
+            p: TermId { raw: image[q.p.raw.to_u64()] },
+            o: TermId { raw: image[q.o.raw.to_u64()] },
+            g: TermId { raw: image[q.g.raw.to_u64()] },
+        }
+        if !side.in_b.contains(mapped) { return false }
+    }
+    true
+}

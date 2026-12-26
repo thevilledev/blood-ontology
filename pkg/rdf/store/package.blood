@@ -1,0 +1,9 @@
+/// `rdf.store`: an indexed in-memory quad store with pattern scans and cardinality counts.
+/// Pure Blood: no capabilities and no FFI.
+Package {
+    name: "rdf.store"
+    src: "."
+    caps: []
+    deps: [Dep { name: "rdf" }, Dep { name: "rdf.io" }]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

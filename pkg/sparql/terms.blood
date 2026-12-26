@@ -1,0 +1,80 @@
+/// The terms of one running query: every term of the store, plus the terms the query makes
+/// itself, which the store's dictionary never sees.
+namespace sparql
+
+/// Ids below `base_len` belong to the store's dictionary. An id at or above it names a term
+/// of `extra`, offset by `base_len`. Every function takes the store's dictionary as `base`.
+priv struct Terms {
+    extra: rdf.Dictionary
+    base_len: u32
+    /// How many blank nodes the query has made.
+    blanks: u64 = 0
+}
+
+priv fn terms_over(base: rdf.Dictionary) -> Terms {
+    Terms { extra: rdf.Dictionary.new(), base_len: base.len().to_u32() }
+}
+
+priv fn lift(ts: Terms, id: rdf.TermId) -> rdf.TermId { rdf.TermId { raw: id.raw + ts.base_len } }
+
+priv fn term_kind(ts: Terms, base: rdf.Dictionary, id: rdf.TermId) -> rdf.Kind {
+    if id.raw < ts.base_len { base.kind(id) } else { ts.extra.kind(rdf.TermId { raw: id.raw - ts.base_len }) }
+}
+
+priv fn term_value(ts: Terms, base: rdf.Dictionary, id: rdf.TermId) -> view str {
+    if id.raw < ts.base_len { return base.value(id) }
+    ts.extra.value(rdf.TermId { raw: id.raw - ts.base_len })
+}
+
+priv fn term_lang(ts: Terms, base: rdf.Dictionary, id: rdf.TermId) -> view str {
+    if id.raw < ts.base_len { return base.lang(id) }
+    ts.extra.lang(rdf.TermId { raw: id.raw - ts.base_len })
+}
+
+priv fn term_datatype(ts: Terms, base: rdf.Dictionary, id: rdf.TermId) -> view str {
+    if id.raw < ts.base_len { return base.datatype(id) }
+    ts.extra.datatype(rdf.TermId { raw: id.raw - ts.base_len })
+}
+
+priv fn term_of(ts: Terms, base: rdf.Dictionary, id: rdf.TermId) -> Option<rdf.Term> {
+    if id.raw < ts.base_len { base.term(id) } else { ts.extra.term(rdf.TermId { raw: id.raw - ts.base_len }) }
+}
+
+priv fn intern_iri(mut ts: Terms, base: rdf.Dictionary, value: str) -> rdf.TermId {
+    if base.find_iri(value) is .Some(id) { return id }
+    let made = ts.extra.iri(value)
+    lift(ts, made)
+}
+
+priv fn intern_literal(mut ts: Terms, base: rdf.Dictionary, lexical: str, datatype: str, lang: str) -> rdf.TermId {
+    if base.find_literal(lexical, datatype, lang) is .Some(id) { return id }
+    let made = if lang.len() > 0 { ts.extra.lang_string(lexical, lang) } else { ts.extra.typed(lexical, datatype) }
+    lift(ts, made)
+}
+
+/// The id of a blank node with this label: the store's when it has one, else the query's own.
+priv fn intern_blank(mut ts: Terms, base: rdf.Dictionary, label: str) -> rdf.TermId {
+    if base.find_blank(label) is .Some(id) { return id }
+    let made = ts.extra.blank(label)
+    lift(ts, made)
+}
+
+/// A blank node that is in neither the store nor the query so far.
+priv fn fresh_blank(mut ts: Terms, base: rdf.Dictionary) -> rdf.TermId {
+    loop {
+        let label = "b${ts.blanks}"
+        ts.blanks += 1
+        if base.find_blank(label).is_none() && ts.extra.find_blank(label).is_none() {
+            let made = ts.extra.blank(label)
+            break lift(ts, made)
+        }
+    }
+}
+
+priv fn intern_term(mut ts: Terms, base: rdf.Dictionary, t: rdf.Term) -> rdf.TermId {
+    match t {
+        .Iri(value) => intern_iri(mut ts, base, value),
+        .Blank(label) => intern_blank(mut ts, base, label),
+        .Literal { lexical, datatype, lang } => intern_literal(mut ts, base, lexical, datatype, lang),
+    }
+}

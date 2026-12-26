@@ -1,0 +1,6 @@
+?line	?operator	?label
+<http://example.org/rail#MainLine>	<http://example.org/rail#VR>	"VR"
+<http://example.org/rail#RingRail>	<http://example.org/rail#HSL>	"HSL"
+<http://example.org/rail#RingRail>	<http://example.org/rail#HSL>	"Helsinki Region Transport"@en
+<http://example.org/rail#RingRail>	<http://example.org/rail#HelsinkiRegionTransport>	"HSL"
+<http://example.org/rail#RingRail>	<http://example.org/rail#HelsinkiRegionTransport>	"Helsinki Region Transport"@en

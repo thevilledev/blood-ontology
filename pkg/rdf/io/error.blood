@@ -1,0 +1,9 @@
+namespace rdf.io
+
+/// Why a document did not parse, and where. `line` and `col` count from 1; `col` counts bytes.
+@derive(Eq, Show)
+pub struct SyntaxError {
+    pub line: u64
+    pub col: u64
+    pub msg: str
+}

@@ -1,0 +1,276 @@
+/// A knowledge graph in memory: load, reason, query, update, write out.
+namespace pipeline
+
+/// The store, the prefixes its sources declared, and what the last run of the rules found.
+pub struct Kg {
+    pub st: rdf.store.Store
+    /// Prefixes from Turtle and TriG sources, the first declaration of a name winning. Used
+    /// for Turtle output and for showing terms.
+    pub prefixes: rdf.io.Prefixes
+    /// The named graph that holds inferred triples.
+    pub inferred_graph: str = owlrl.INFERRED_GRAPH
+    /// What the last `reason` found; `.None` before any.
+    pub report: Option<owlrl.Report> = .None
+}
+
+pub fn Kg.new() -> Kg {
+    Kg { st: rdf.store.Store.new(), prefixes: rdf.io.Prefixes.new() }
+}
+
+/// Which statements of a knowledge graph to take.
+pub enum Part {
+    /// Everything, each statement in its graph.
+    All
+    /// Everything but the inferred graph, each statement in its graph.
+    Stated
+    /// The inferred graph, as a default graph.
+    Inferred
+    /// The default graph.
+    Default
+    /// One named graph, as a default graph.
+    Graph(str)
+}
+
+/// How to run the rules.
+pub struct Reasoning {
+    /// Stop with a failure once more than this many triples are inferred; 0 for no limit.
+    pub max_inferred: u64 = 0
+    /// Extra rules, one per entry, in the reasoner's rule syntax.
+    pub rules: Vec<str> = []
+    /// Keep, for each inferred triple, the rule and premises that gave it.
+    pub explain: bool = false
+}
+
+/// Parses `text` and adds its statements, those of its default graph to the graph named
+/// `graph`, or to the default graph when `graph` is empty. `name` is what a failure calls
+/// the text, usually its path. Returns how many statements were new. Nothing is added when
+/// the text does not parse.
+pub fn Kg.load_text(mut kg: Kg, text: str, format: Format, base: str, graph: str, name: str) -> u64 fails { Failure } {
+    let ds = rdf.Dataset.new()
+    let found = rdf.io.Prefixes.new()
+    try {
+        match format {
+            .NTriples => rdf.io.parse_ntriples(text, mut ds)?,
+            .NQuads => rdf.io.parse_nquads(text, mut ds)?,
+            .Turtle => { found = rdf.io.parse_turtle(text, base, mut ds)? }
+            .TriG => { found = rdf.io.parse_trig(text, base, mut ds)? }
+            .RdfXml => rdf.io.parse_rdfxml(text, base, mut ds)?,
+        }
+    } catch {
+        rdf.io.SyntaxError { line, col, msg } => fail Failure { msg: "$name:$line:$col: $msg" },
+    }
+    let names = found.names()
+    let iris = found.iris()
+    for i in 0..names.len() {
+        if kg.prefixes.get(names[i]) is .None { kg.prefixes.set(names[i], iris[i]) }
+    }
+    let into = if graph.len() == 0 { rdf.DEFAULT_GRAPH } else { kg.st.dict.iri(graph) }
+    kg.st.add_dataset_into(ds, into)
+}
+
+/// The text of a file, or a failure that names it.
+pub fn read_file(path: str) -> str needs { std.sys.Fs } fails { Failure } {
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, .. } => fail Failure { msg: "$path: cannot read: $kind" },
+        std.Malformed { .. } => fail Failure { msg: "$path: not UTF-8 text" },
+    }
+}
+
+/// Writes a file, making the directories above it, or fails naming it.
+pub fn write_file(path: str, text: str) needs { std.sys.Fs } fails { Failure } {
+    try {
+        let dir: str = match std.path.parent_view(path) {
+            .Some(d) => d.to_owned(),
+            .None => "",
+        }
+        if dir.len() > 0 { std.sys.Fs.make_dir_all(dir)? }
+        std.sys.write_text(path, text)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail Failure { msg: "$path: cannot write: $kind" },
+    }
+}
+
+/// A `file:` IRI for a path, made absolute first. The base of a file that is given none.
+pub fn file_iri(path: str) -> str needs { std.sys.Fs } {
+    let whole: str = try { std.sys.Fs.resolve(path)? } catch {
+        std.sys.IoError { .. } => path.clone(),
+    }
+    let out: str = "file://"
+    if !whole.starts_with("/") { out.push("/") }
+    // Bytes that need no escape are copied in runs. A run ends at an ASCII byte, so it never
+    // cuts a character in two.
+    let from: u64 = 0
+    for i in 0..whole.len() {
+        let b = whole.byte(i)
+        let plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '/' || b == '.' || b == '-' || b == '_' || b == '~' || b >= 0x80
+        if plain { continue }
+        out.push(whole[from..i])
+        from = i + 1
+        let digits = "0123456789ABCDEF"
+        let hi = (b >> 4).to_u64()
+        let lo = (b & 15).to_u64()
+        out.push("%")
+        out.push(digits[hi..hi + 1])
+        out.push(digits[lo..lo + 1])
+    }
+    out.push(whole[from..whole.len()])
+    out
+}
+
+/// The path a `file:` IRI names, or `.None` for any other IRI and for one with a host.
+pub fn path_of_file_iri(iri: str) -> Option<str> {
+    if !iri.starts_with("file:///") { return .None }
+    let out: str = ""
+    let at: u64 = 7
+    while at < iri.len() {
+        let b = iri.byte(at)
+        if b == '#' || b == '?' { break }
+        if b == '%' && at + 2 < iri.len() && hex_value(iri.byte(at + 1)) is .Some(hi) && hex_value(iri.byte(at + 2)) is .Some(lo) {
+            let pair: Vec<u8> = [hi * 16 + lo]
+            // A decoded byte may be part of a UTF-8 sequence: collect the run and decode once.
+            at += 3
+            while at + 2 < iri.len() && iri.byte(at) == '%' && hex_value(iri.byte(at + 1)) is .Some(h) && hex_value(iri.byte(at + 2)) is .Some(l) {
+                pair.push(h * 16 + l)
+                at += 3
+            }
+            let piece = try { std.bytes.to_str(pair.view_of())? } catch {
+                std.Malformed { .. } => return .None,
+            }
+            out.push(piece)
+            continue
+        }
+        // Copy up to the next escape or the end: a stretch that starts and ends at ASCII.
+        let from = at
+        at += 1
+        while at < iri.len() && iri.byte(at) != '%' && iri.byte(at) != '#' && iri.byte(at) != '?' { at += 1 }
+        out.push(iri[from..at])
+    }
+    .Some(out)
+}
+
+priv fn hex_value(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10) }
+    .None
+}
+
+/// Reads a file and adds its statements. The syntax is `format`, or what the extension says.
+/// Relative IRIs resolve against `base`, or against the file's own `file:` IRI when `base`
+/// is empty. See `load_text` for `graph`.
+pub fn Kg.load_file(mut kg: Kg, path: str, format: Option<Format>, base: str, graph: str) -> u64 needs { std.sys.Fs } fails { Failure } {
+    let how = format ?? format_of(path) ?? fail Failure { msg: "$path: cannot tell the syntax from the name; say which with a format" }
+    let text = read_file(path)?
+    let against = if base.len() > 0 { base.clone() } else { file_iri(path) }
+    kg.load_text(text, how, against, graph, path)?
+}
+
+/// Runs the OWL 2 RL rules over everything stated and puts what follows in the inferred
+/// graph, replacing what an earlier run put there. The report is kept in `kg.report`.
+pub fn Kg.reason(mut kg: Kg, how: Reasoning) fails { Failure } {
+    let options = owlrl.Options { graph: kg.inferred_graph.clone(), explain: how.explain, max_inferred: how.max_inferred, rules: how.rules.clone() }
+    let _ = owlrl.forget(mut kg.st, options)
+    let report = try { owlrl.materialize(mut kg.st, options)? } catch {
+        owlrl.RuleError { msg } => fail Failure { msg: "rule: $msg" },
+        owlrl.TooLarge { inferred } => fail Failure { msg: "reasoning stopped: more than $inferred triples were inferred" },
+    }
+    kg.report = .Some(report)
+}
+
+/// Drops the inferred graph and the report of the run that filled it.
+pub fn Kg.forget(mut kg: Kg) {
+    let _ = owlrl.forget(mut kg.st, owlrl.Options { graph: kg.inferred_graph.clone() })
+    kg.report = .None
+}
+
+/// Answers a query. `name` is what a failure calls the query text.
+pub fn Kg.query(kg: Kg, text: str, name: str, base: str, options: sparql.Options) -> sparql.Results fails { Failure } {
+    try { sparql.query(kg.st, text, base, options)? } catch {
+        rdf.io.SyntaxError { line, col, msg } => fail Failure { msg: "$name:$line:$col: $msg" },
+        sparql.QueryError { msg } => fail Failure { msg: "$name: $msg" },
+    }
+}
+
+/// Applies an update request whose `LOAD`s, if any, read from `documents`. All of it is
+/// applied or none. The inferred graph is not brought up to date: call `reason` after.
+pub fn Kg.update(mut kg: Kg, text: str, name: str, base: str, options: sparql.Options, documents: [sparql.Loaded]) fails { Failure } {
+    try { sparql.update(mut kg.st, text, base, options, documents)? } catch {
+        rdf.io.SyntaxError { line, col, msg } => fail Failure { msg: "$name:$line:$col: $msg" },
+        sparql.QueryError { msg } => fail Failure { msg: "$name: $msg" },
+    }
+}
+
+/// Applies an update request, reading the local files its `LOAD`s name by `file:` IRI.
+/// A `LOAD` of anything else fails, unless it is `LOAD SILENT`.
+pub fn Kg.update_with_files(mut kg: Kg, text: str, name: str, base: str, options: sparql.Options) needs { std.sys.Fs } fails { Failure } {
+    let request = try { sparql.parse_update(text, base)? } catch {
+        rdf.io.SyntaxError { line, col, msg } => fail Failure { msg: "$name:$line:$col: $msg" },
+    }
+    let documents: Vec<sparql.Loaded> = []
+    for source in sparql.load_sources(request) {
+        let .Some(path) = path_of_file_iri(source) else { continue }
+        let .Some(format) = format_of(path) else { continue }
+        // A file that is missing or does not parse is left out: the engine then reports the
+        // LOAD as failed, or carries on when the request says SILENT.
+        let text_of = try { read_file(path)? } catch {
+            Failure { .. } => continue,
+        }
+        let loaded = Kg.new()
+        let _ = try { loaded.load_text(text_of, format, source, "", path)? } catch {
+            Failure { .. } => continue,
+        }
+        documents.push(sparql.Loaded { iri: source.clone(), data: loaded.dataset(.All) })
+    }
+    try { sparql.apply_update(mut kg.st, request, options, documents)? } catch {
+        sparql.QueryError { msg } => fail Failure { msg: "$name: $msg" },
+    }
+}
+
+/// The id in `to` of the term `id` names in `from`.
+priv fn carry(mut to: rdf.Dictionary, from: rdf.Dictionary, id: rdf.TermId) -> rdf.TermId {
+    match from.term(id) {
+        .Some(t) => to.intern(t),
+        .None => rdf.DEFAULT_GRAPH,
+    }
+}
+
+/// Some or all of the statements as a dataset of its own.
+pub fn Kg.dataset(kg: Kg, part: Part) -> rdf.Dataset {
+    let ds = rdf.Dataset.new()
+    let inferred = kg.st.dict.find_iri(kg.inferred_graph)
+    let pattern = rdf.store.Pattern {}
+    let flatten = false
+    match part {
+        .All | .Stated => {}
+        .Inferred => {
+            let .Some(g) = inferred else { return ds }
+            pattern.g = .Some(g)
+            flatten = true
+        }
+        .Default => { pattern.g = .Some(rdf.DEFAULT_GRAPH) }
+        .Graph(name) => {
+            let .Some(g) = kg.st.dict.find_iri(name) else { return ds }
+            pattern.g = .Some(g)
+            flatten = true
+        }
+    }
+    let leave_out: Option<rdf.TermId> = if part is .Stated { inferred } else { .None }
+    for q in kg.st.matching(pattern) {
+        if leave_out is .Some(g) && q.g == g { continue }
+        let moved = rdf.Quad {
+            s: carry(mut ds.dict, kg.st.dict, q.s),
+            p: carry(mut ds.dict, kg.st.dict, q.p),
+            o: carry(mut ds.dict, kg.st.dict, q.o),
+            g: if flatten { rdf.DEFAULT_GRAPH } else { carry(mut ds.dict, kg.st.dict, q.g) },
+        }
+        let _ = ds.insert(moved)
+    }
+    ds
+}
+
+/// How many statements there are outside the inferred graph.
+pub fn Kg.stated(kg: Kg) -> u64 {
+    let all = kg.st.len()
+    let .Some(g) = kg.st.dict.find_iri(kg.inferred_graph) else { return all }
+    all - kg.st.count_up_to(rdf.store.Pattern { g: .Some(g) }, all)
+}

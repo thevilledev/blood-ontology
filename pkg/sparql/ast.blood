@@ -1,0 +1,217 @@
+/// A parsed query, as the grammar structures it. Nothing here depends on a store.
+namespace sparql
+
+/// The four query forms.
+@derive(Copy, Eq, Show)
+pub enum Form {
+    Select
+    Construct
+    Ask
+    Describe
+}
+
+/// A parsed SPARQL query. A subquery is a `Query` of form `Select` inside a `Pattern`.
+pub struct Query {
+    pub form: Form
+    /// The base IRI in force at the end of the prologue.
+    pub base: str = ""
+    pub distinct: bool = false
+    pub reduced: bool = false
+    /// `SELECT *` or `DESCRIBE *`.
+    pub star: bool = false
+    /// What `SELECT` lists, in order.
+    pub projection: Vec<Projected> = []
+    /// The `CONSTRUCT` template.
+    pub template: Vec<TriplePattern> = []
+    /// The resources `DESCRIBE` names.
+    pub describe: Vec<Node> = []
+    /// `FROM` graphs, as absolute IRIs.
+    pub default_graphs: Vec<str> = []
+    /// `FROM NAMED` graphs, as absolute IRIs.
+    pub named_graphs: Vec<str> = []
+    /// The elements of the `WHERE` group.
+    pub pattern: Vec<Pattern> = []
+    pub group: Vec<GroupKey> = []
+    pub having: Vec<Expr> = []
+    pub order: Vec<OrderKey> = []
+    pub limit: Option<u64> = .None
+    pub offset: u64 = 0
+    /// The `VALUES` block after the query body.
+    pub values: Option<Data> = .None
+}
+
+/// One item of a `SELECT` list: a variable, or `(expr AS ?var)`.
+pub struct Projected {
+    pub name: str
+    /// Zero or one expression.
+    pub expr: Vec<Expr> = []
+}
+
+/// One `GROUP BY` condition, with the variable of `(expr AS ?var)` when there is one.
+pub struct GroupKey {
+    pub expr: Expr
+    pub name: str = ""
+}
+
+/// One `ORDER BY` condition.
+pub struct OrderKey {
+    pub expr: Expr
+    pub descending: bool = false
+}
+
+/// A `VALUES` block. A `.None` cell is `UNDEF`.
+pub struct Data {
+    pub vars: Vec<str>
+    pub rows: Vec<Vec<Option<rdf.Term>>>
+}
+
+/// A variable or a term where a pattern expects one. A blank node in a graph pattern is
+/// parsed as a variable whose name no query can write: `_:label`, or `[]N` for an anonymous one.
+@derive(Eq, Show)
+pub enum Node {
+    Var(str)
+    Term(rdf.Term)
+}
+
+/// One triple pattern. `p` is a `Path.Link` or `Path.Var` unless the query wrote a property path.
+pub struct TriplePattern {
+    pub s: Node
+    pub p: Path
+    pub o: Node
+}
+
+/// A property path.
+@derive(Eq, Show)
+pub enum Path {
+    /// A variable in the predicate position.
+    Var(str)
+    /// One IRI.
+    Link(str)
+    Inverse(Vec<Path>)
+    Sequence(Vec<Path>)
+    Alternative(Vec<Path>)
+    ZeroOrMore(Vec<Path>)
+    OneOrMore(Vec<Path>)
+    ZeroOrOne(Vec<Path>)
+    /// `!(a|^b)`: any IRI but `forward` going forward, any but `backward` going backward.
+    Negated { forward: Vec<str>, backward: Vec<str> }
+}
+
+/// One element of a group graph pattern, in the order written.
+pub enum Pattern {
+    Triples(Vec<TriplePattern>)
+    Group(Vec<Pattern>)
+    Optional(Vec<Pattern>)
+    /// Two or more alternatives.
+    Union(Vec<Vec<Pattern>>)
+    Minus(Vec<Pattern>)
+    Graph { name: Node, pattern: Vec<Pattern> }
+    Service { name: Node, silent: bool, pattern: Vec<Pattern> }
+    Filter(Expr)
+    Bind { expr: Expr, name: str }
+    Values(Data)
+    SubSelect(Vec<Query>)
+}
+
+/// An expression.
+pub enum Expr {
+    Var(str)
+    Term(rdf.Term)
+    /// An operator or built-in function.
+    Call { f: Func, args: Vec<Expr> }
+    /// A function named by IRI, which includes the XSD casts.
+    Function { iri: str, args: Vec<Expr> }
+    Exists { pattern: Vec<Pattern>, negated: bool }
+    /// `arg` is empty for `COUNT(*)` and holds one expression otherwise.
+    Aggregate { kind: Agg, distinct: bool, arg: Vec<Expr>, separator: str }
+}
+
+/// The aggregate functions.
+@derive(Copy, Eq, Show)
+pub enum Agg {
+    Count
+    Sum
+    Min
+    Max
+    Avg
+    Sample
+    GroupConcat
+}
+
+/// Every operator and built-in function.
+@derive(Copy, Eq, Show)
+pub enum Func {
+    Or
+    And
+    Not
+    Eq
+    Ne
+    Lt
+    Gt
+    Le
+    Ge
+    /// `args[0] IN (args[1..])`.
+    In
+    NotIn
+    Add
+    Sub
+    Mul
+    Div
+    Neg
+    Pos
+    Str
+    Lang
+    LangMatches
+    Datatype
+    Bound
+    Iri
+    BNode
+    Rand
+    Abs
+    Ceil
+    Floor
+    Round
+    Concat
+    Substr
+    StrLen
+    Replace
+    UCase
+    LCase
+    EncodeForUri
+    Contains
+    StrStarts
+    StrEnds
+    StrBefore
+    StrAfter
+    Year
+    Month
+    Day
+    Hours
+    Minutes
+    Seconds
+    Timezone
+    Tz
+    Now
+    Uuid
+    StrUuid
+    Md5
+    Sha1
+    Sha256
+    Sha384
+    Sha512
+    Coalesce
+    If
+    StrLang
+    StrDt
+    SameTerm
+    IsIri
+    IsBlank
+    IsLiteral
+    IsNumeric
+    Regex
+}
+
+/// True for the name of a variable that stands for a blank node of the query.
+pub fn is_hidden_var(name: str) -> bool {
+    name.starts_with("_:") || name.starts_with("[]") || name.starts_with("//")
+}

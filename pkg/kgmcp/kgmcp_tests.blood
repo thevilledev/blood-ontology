@@ -1,0 +1,261 @@
+/// The tools called directly, and through a session fed JSON-RPC lines.
+namespace kgmcp
+
+priv const DATA: str = "@prefix : <http://e/> . @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+:Dog rdfs:subClassOf :Animal . :rex a :Dog ; :name \"Rex\" ; :chases :tom . :tom a :Cat .
+"
+
+priv fn graph(reason: bool) -> pipeline.Kg fails { pipeline.Failure } {
+    let kg = pipeline.Kg.new()
+    let _ = kg.load_text(DATA, .Turtle, "", "", "data")?
+    let _ = kg.load_text("<http://e/fido> a <http://e/Dog> .", .Turtle, "", "http://e/g/more", "more")?
+    if reason { kg.reason(pipeline.Reasoning { explain: true })? }
+    kg
+}
+
+/// The text of a tool's answer, with `ERROR: ` in front when the call failed.
+priv fn said(kg: pipeline.Kg, limits: Limits, name: str, arguments: str) -> str {
+    let r = call(kg, limits, name, arguments)
+    let out: str = if r.is_error() { "ERROR: " } else { "" }
+    for part in r.content {
+        if part is .Text(text) { out.push(text) }
+    }
+    out
+}
+
+test "a query is answered as text, in the format asked for" {
+    let kg = graph(true)?
+    let l = Limits {}
+    assert said(kg, l, "sparql_query", "{\"query\":\"SELECT ?x WHERE { ?x a <http://e/Animal> } ORDER BY ?x\"}") == "?x\n<http://e/fido>\n<http://e/rex>\n"
+    assert said(kg, l, "sparql_query", "{\"query\":\"ASK { <http://e/rex> a <http://e/Animal> }\"}") == "true\n"
+    assert said(kg, l, "sparql_query", "{\"query\":\"ASK { <http://e/rex> a <http://e/Animal> }\",\"format\":\"json\"}") == "{\"head\":{},\"boolean\":true}\n"
+    assert said(kg, l, "sparql_query", "{\"query\":\"SELECT ?n WHERE { ?x <http://e/name> ?n }\",\"format\":\"csv\"}") == "n\r\nRex\r\n"
+    assert said(kg, l, "sparql_query", "{\"query\":\"CONSTRUCT WHERE { ?x <http://e/name> ?n }\"}") == "@prefix : <http://e/> .\n@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n\n:rex :name \"Rex\" .\n"
+    assert said(kg, l, "sparql_query", "{\"query\":\"CONSTRUCT WHERE { ?x <http://e/name> ?n }\",\"format\":\"nt\"}") == "<http://e/rex> <http://e/name> \"Rex\" .\n"
+    // Inferred triples sit in a graph of their own, so a query can tell them apart.
+    assert said(kg, l, "sparql_query", "{\"query\":\"SELECT ?x WHERE { GRAPH <urn:blood-ontology:inferred> { ?x a <http://e/Animal> } } ORDER BY ?x\"}") == "?x\n<http://e/fido>\n<http://e/rex>\n"
+    // Without reasoning there is nothing inferred to find.
+    assert said(graph(false)?, l, "sparql_query", "{\"query\":\"SELECT ?x WHERE { ?x a <http://e/Animal> }\"}") == "?x\n"
+}
+
+test "a query that is wrong, an update, or too much is refused with the reason" {
+    let kg = graph(true)?
+    let l = Limits {}
+    let before = kg.st.to_nquads()
+    assert said(kg, l, "sparql_query", "{\"query\":\"SELECT ?x WHERE { ?x a }\"}") == "ERROR: query:1:24: expected a variable or a term"
+    for update in ["CLEAR ALL", "INSERT DATA { <http://e/a> <http://e/p> 1 }", "DELETE WHERE { ?s ?p ?o }", "DROP ALL ; SELECT * { ?s ?p ?o }"] {
+        assert said(kg, l, "sparql_query", "{\"query\":\"$update\"}").starts_with("ERROR: query:1:")
+    }
+    assert kg.st.to_nquads() == before
+    assert said(kg, l, "sparql_query", "{}") == "ERROR: the `query` argument is missing"
+    assert said(kg, l, "sparql_query", "{\"query\":7}") == "ERROR: `query` must be a string"
+    assert said(kg, l, "sparql_query", "{\"query\":\"ASK {}\",\"format\":\"pdf\"}") == "ERROR: `format` is one of tsv, csv, json, xml, ttl, nt"
+    assert said(kg, l, "sparql_query", "{\"query\":\"ASK {}\",\"format\":\"ttl\"}").starts_with("ERROR: an ASK answer")
+    assert said(kg, l, "sparql_query", "[]") == "ERROR: the arguments must be a JSON object"
+    assert said(kg, l, "sparql_query", "{\"query\":") == "ERROR: the arguments are not JSON"
+    assert said(kg, l, "sparql_query", "") == "ERROR: the `query` argument is missing"
+    assert said(kg, l, "drop_everything", "{}").starts_with("ERROR: there is no tool `drop_everything`")
+
+    let all = "{\"query\":\"SELECT * WHERE { ?s ?p ?o }\"}"
+    assert said(kg, Limits { max_rows: 10 }, "sparql_query", all).starts_with("ERROR: query: ")
+    let long = said(kg, Limits { max_bytes: 200 }, "sparql_query", all)
+    assert long.starts_with("ERROR: the answer is ") && long.ends_with(" bytes, more than the 200 this server sends: ask for less, for example with LIMIT")
+    assert said(kg, Limits { max_bytes: 200 }, "sparql_query", "{\"query\":\"SELECT * WHERE { ?s ?p ?o } LIMIT 1\"}").starts_with("?s\t?p\t?o\n")
+    // NOW() is what the limits say it is.
+    assert said(kg, Limits { now: "2026-01-02T03:04:05Z" }, "sparql_query", "{\"query\":\"SELECT (YEAR(NOW()) AS ?y) {}\"}") == "?y\n2026\n"
+}
+
+test "describe shows what is said about a resource and what points at it" {
+    let kg = graph(true)?
+    let l = Limits {}
+    let rex = "@prefix : <http://e/> .\n@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n\n:rex a :Dog, :Animal ;\n    :name \"Rex\" ;\n    :chases :tom .\n"
+    assert said(kg, l, "describe", "{\"iri\":\":rex\"}") == rex
+    assert said(kg, l, "describe", "{\"iri\":\"http://e/rex\"}") == rex
+    assert said(kg, l, "describe", "{\"iri\":\" <http://e/rex> \"}") == rex
+    let tom = said(kg, l, "describe", "{\"iri\":\":tom\"}")
+    assert tom.ends_with(":tom a :Cat .\n\n# Statements that point at <http://e/tom>, by property:\n# ?property\t?statements\n# <http://e/chases>\t1\n")
+    assert said(kg, l, "describe", "{\"iri\":\"http://e/Animal\"}") == "# No statements have <http://e/Animal> as their subject.\n\n# Statements that point at <http://e/Animal>, by property:\n# ?property\t?statements\n# <http://www.w3.org/1999/02/22-rdf-syntax-ns#type>\t2\n# <http://www.w3.org/2000/01/rdf-schema#subClassOf>\t1\n"
+    // A common prefix the graph does not declare is still understood.
+    assert said(kg, l, "describe", "{\"iri\":\"owl:Thing\"}").contains("owl#Thing>")
+
+    assert said(kg, l, "describe", "{\"iri\":\":nobody\"}") == "ERROR: the graph says nothing about <http://e/nobody>"
+    assert said(kg, l, "describe", "{\"iri\":\"nobody\"}") == "ERROR: `nobody` is not an IRI or a prefixed name the graph knows"
+    assert said(kg, l, "describe", "{\"iri\":\"zz:rex\"}") == "ERROR: the graph says nothing about <zz:rex>"
+    assert said(kg, l, "describe", "{\"iri\":\"\"}") == "ERROR: expected an IRI or a prefixed name"
+    assert said(kg, l, "describe", "{}") == "ERROR: the `iri` argument is missing"
+    // An IRI that names two things at once, or one that could not be written back, is refused
+    // before any query is made from it.
+    assert said(kg, l, "describe", "{\"iri\":\"http://e/x> <http://e/rex\"}") == "ERROR: `http://e/x> <http://e/rex` is not an IRI or a prefixed name the graph knows"
+    assert said(kg, l, "describe", "{\"iri\":\"http://e/re x\"}") == "ERROR: `http://e/re x` is not an IRI or a prefixed name the graph knows"
+    // Text that would end the IRI and start something else is not a name.
+    for sly in ["http://e/rex> } ; DROP ALL #", "<http://e/rex> ?x", ":rex . :a :b :c", "\\\"x\\\"", "?x WHERE { ?x ?p ?o }", "<http://e/a\\\\u003E>"] {
+        assert said(kg, l, "describe", "{\"iri\":\"$sly\"}").starts_with("ERROR: ")
+    }
+}
+
+test "the summary counts graphs, classes and properties, stated and inferred" {
+    let reasoned = said(graph(true)?, Limits {}, "schema_summary", "{}")
+    assert reasoned == "statements: 56 (6 stated, 50 inferred)\nconsistency: consistent\n\ngraphs (statements):\n<urn:blood-ontology:inferred>\t50\nthe default graph\t5\n<http://e/g/more>\t1\n\nprefixes:\nPREFIX : <http://e/>\nPREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>\n\nclasses (instances, of which stated):\n:Animal\t2\t0\n:Dog\t2\t2\n:Cat\t1\t1\n\nproperties (statements, of which stated):\n<http://www.w3.org/1999/02/22-rdf-syntax-ns#type>\t5\t3\n:chases\t1\t1\n:name\t1\t1\nrdfs:subClassOf\t1\t1\n\nTerms of the RDF, RDFS, OWL and XSD vocabularies are not counted as subjects.\n"
+    let plain = said(graph(false)?, Limits {}, "schema_summary", "")
+    assert plain.starts_with("statements: 6 (6 stated, 0 inferred)\nconsistency: not checked, the rules have not run\n\ngraphs (statements):\nthe default graph\t5\n<http://e/g/more>\t1\n")
+    assert plain.contains("classes (instances, of which stated):\n:Dog\t2\t2\n:Cat\t1\t1\n\n")
+    let short = said(graph(true)?, Limits {}, "schema_summary", "{\"limit\":1}")
+    assert short.contains("stated):\n:Animal\t2\t0\n... and 2 more\n") && short.contains("#type>\t5\t3\n... and 3 more\n")
+    for wrong in ["{\"limit\":0}", "{\"limit\":501}", "{\"limit\":\"3\"}", "{\"limit\":-1}", "{\"limit\":1.5}"] {
+        assert said(graph(false)?, Limits {}, "schema_summary", wrong) == "ERROR: `limit` must be a whole number from 1 to 500"
+    }
+    let empty = said(pipeline.Kg.new(), Limits {}, "schema_summary", "{}")
+    assert empty.starts_with("statements: 0 (0 stated, 0 inferred)\n") && empty.contains("prefixes:\nnone declared\n\nclasses (instances, of which stated):\nnone\n")
+}
+
+test "a statement in several graphs counts once, and as stated if any graph states it" {
+    let kg = pipeline.Kg.new()
+    let fact = "<http://e/rex> a <http://e/Dog> ."
+    let _ = kg.load_text(fact, .Turtle, "", "", "one")?
+    let _ = kg.load_text(fact, .Turtle, "", "http://e/g/two", "two")?
+    // The inferred graph is walked last, wherever its statements sit in the store.
+    let _ = kg.load_text("<http://e/rex> a <http://e/Dog> , <http://e/Animal> .", .Turtle, "", "urn:blood-ontology:inferred", "inferred")?
+    let summary = said(kg, Limits {}, "schema_summary", "{}")
+    assert summary.starts_with("statements: 4 (2 stated, 2 inferred)\n")
+    assert summary.contains("classes (instances, of which stated):\n<http://e/Animal>\t1\t0\n<http://e/Dog>\t1\t1\n\n")
+    assert summary.contains("properties (statements, of which stated):\n<http://www.w3.org/1999/02/22-rdf-syntax-ns#type>\t2\t1\n\n")
+}
+
+test "the summary reports a contradiction" {
+    let kg = pipeline.Kg.new()
+    let _ = kg.load_text("@prefix : <http://e/> . @prefix owl: <http://www.w3.org/2002/07/owl#> . :Dog owl:disjointWith :Cat . :rex a :Dog , :Cat .", .Turtle, "", "", "data")?
+    kg.reason(pipeline.Reasoning { explain: true })?
+    let report = kg.consistency()
+    assert report == "1 contradiction\n\ncax-dw\n  :Dog owl:disjointWith :Cat .\n  :rex a :Cat .\n  :rex a :Dog .\n"
+    assert said(kg, Limits {}, "schema_summary", "{}").contains("\nconsistency: $report\ngraphs (statements):\n")
+}
+
+test "an inference is explained down to the stated triples" {
+    let kg = graph(true)?
+    let l = Limits {}
+    assert said(kg, l, "explain_inference", "{\"triple\":\":fido a :Animal\"}") == ":fido a :Animal   [cax-sco]\n  :Dog rdfs:subClassOf :Animal   [stated]\n  :fido a :Dog   [stated]\n"
+    assert said(kg, l, "explain_inference", "{\"triple\":\"<http://e/rex> a <http://e/Dog> .\"}") == ":rex a :Dog   [stated]\n"
+    assert said(kg, l, "explain_inference", "{\"triple\":\":tom a :Animal\"}").starts_with("ERROR: ")
+    assert said(kg, l, "explain_inference", "{\"triple\":\":rex a :Unknown\"}") == "ERROR: the graph has no term <http://e/Unknown>"
+    assert said(kg, l, "explain_inference", "{\"triple\":\"not a triple\"}").starts_with("ERROR: not a triple: ")
+    assert said(kg, l, "explain_inference", "{}") == "ERROR: the `triple` argument is missing"
+    assert said(graph(false)?, l, "explain_inference", "{\"triple\":\":rex a :Dog\"}") == "ERROR: nothing is inferred: the server was started without reasoning"
+}
+
+/// Feeds one line to a session, runs the tool it calls if any, and gives back what the
+/// session wants sent, one message a line.
+priv fn exchange(mut s: mcp.Session, kg: pipeline.Kg, line: str) -> str {
+    if s.feed(line) is .Some(event) { handle(mut s, kg, Limits {}, move event) }
+    let out: str = ""
+    for message in s.take_outbound() {
+        out.push(message.bytes.to_str() ?? "?")
+        out.push("\n")
+    }
+    out
+}
+
+/// The value at a path of keys and array positions, such as `result.content.0.text`.
+priv fn at_path(v: std.json.Value, path: str) -> std.json.Value fails { pipeline.Failure } {
+    let here = v.clone()
+    for step in path.split(".") {
+        let next: std.json.Value = if here.is_array() {
+            try { here.at(std.text.parse_u64(step) ?? 0)? } catch {
+                std.NotFound { .. } => fail pipeline.Failure { msg: "no item $step in $path" },
+            }
+        } else {
+            match here.get_view(step) {
+                .Some(found) => found.to_owned(),
+                .None => fail pipeline.Failure { msg: "no key $step in $path" },
+            }
+        }
+        here = next
+    }
+    here
+}
+
+priv fn text_at(v: std.json.Value, path: str) -> str fails { pipeline.Failure } {
+    at_path(v, path)?.as_str() ?? fail pipeline.Failure { msg: "$path is not text" }
+}
+
+priv const HELLO: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"test\",\"version\":\"1\"}}}"
+
+test "a session lists the four read-only tools and answers calls" {
+    let kg = graph(true)?
+    let s = session()?
+    let hello = exchange(mut s, kg, HELLO)
+    assert hello.contains("\"serverInfo\":{\"name\":\"bonto\"") && hello.contains("\"tools\":{")
+    assert exchange(mut s, kg, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}") == ""
+
+    let listed = std.json.Value.parse(exchange(mut s, kg, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}"))?
+    let tools = at_path(listed, "result.tools")?
+    assert tools.len() == 4
+    let names: Vec<str> = []
+    for i in 0..tools.len() {
+        let t = at_path(tools, "$i")?
+        names.push(text_at(t, "name")?)
+        // Every tool says it only reads.
+        assert at_path(t, "annotations.readOnlyHint")?.as_bool() == .Some(true)
+        assert text_at(t, "inputSchema.type")? == "object"
+        assert text_at(t, "description")?.len() > 40
+    }
+    assert names == ["sparql_query", "describe", "schema_summary", "explain_inference"]
+
+    let answer = std.json.Value.parse(exchange(mut s, kg, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"sparql_query\",\"arguments\":{\"query\":\"SELECT ?x WHERE { ?x a <http://e/Cat> }\"}}}"))?
+    assert at_path(answer, "id")?.as_u64() == .Some(3)
+    assert text_at(answer, "result.content.0.text")? == "?x\n<http://e/tom>\n"
+    assert at_path(answer, "result")?.get_view("isError") is .None
+
+    let failed = std.json.Value.parse(exchange(mut s, kg, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"sparql_query\",\"arguments\":{\"query\":\"CLEAR ALL\"}}}"))?
+    assert at_path(failed, "result.isError")?.as_bool() == .Some(true)
+    assert text_at(failed, "result.content.0.text")?.starts_with("query:1:")
+    // A call with no arguments at all still reaches the tool.
+    let summary = std.json.Value.parse(exchange(mut s, kg, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"schema_summary\"}}"))?
+    assert text_at(summary, "result.content.0.text")?.starts_with("statements: 56 ")
+    // A tool the catalog does not hold is the session's to refuse.
+    assert exchange(mut s, kg, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"sparql_update\",\"arguments\":{}}}").contains("\"error\":")
+    assert s.in_flight_len() == 0
+}
+
+test "any tool call gets an answer, any line gets handled, and the graph never changes" (seed: u64, mut random: std.Tape) {
+    let names: Vec<str> = ["sparql_query", "describe", "schema_summary", "explain_inference", "", "sparql_update", "SPARQL_QUERY"]
+    let keys: Vec<str> = ["query", "iri", "triple", "limit", "format", "x", ""]
+    let values: Vec<str> = [
+        "SELECT * WHERE { ?s ?p ?o }", "ASK {}", "CONSTRUCT WHERE { ?s ?p ?o }", "DESCRIBE <http://e/rex>", "CLEAR ALL", "INSERT DATA { <http://e/a> <http://e/p> 1 }", "SELECT (COUNT(*) AS ?n) { ?s ?p* ?o }",
+        ":rex", "http://e/rex", "<http://e/rex>", "rdfs:subClassOf", "zz:", ":", "<", ">", "a", ":rex a :Dog", ":fido a :Animal .", ":rex a :Dog ; :name \\\"Rex\\\"", "é", "\\n", "\\\"", "\\\\", "\\u0000", "{", "}", "?x",
+        "tsv", "csv", "json", "xml", "ttl", "nt", "pdf", "",
+    ]
+    let raw: Vec<str> = ["1", "0", "500", "501", "-1", "1.5", "1e9", "true", "null", "[]", "{}", "[1,2]", "99999999999999999999999"]
+    let arguments: str = "{"
+    for i in 0..random.pick(4) {
+        if i > 0 { arguments.push(",") }
+        arguments.push("\"${keys[random.pick(keys.len())]}\":")
+        if random.pick(4) == 0 {
+            arguments.push(raw[random.pick(raw.len())])
+        } else {
+            arguments.push("\"${values[random.pick(values.len())]}\"")
+        }
+    }
+    // Now and then the arguments are cut short, so that they are not JSON.
+    if random.pick(10) != 0 { arguments.push("}") }
+    let name: str = names[random.pick(names.len())].clone()
+    let rows: Vec<u64> = [0, 3, 100000]
+    let bytes: Vec<u64> = [0, 10, 262144]
+    let limits = Limits { max_rows: rows[random.pick(3)], max_bytes: bytes[random.pick(3)] }
+
+    let kg = graph(random.pick(2) == 0)?
+    let before = kg.st.to_nquads()
+    let r = call(kg, limits, name, arguments)
+    assert r.content.len() == 1
+    if limits.max_bytes > 0 {
+        if r.content[0] is .Text(text) { assert r.is_error() || text.len() <= limits.max_bytes }
+    }
+    assert kg.st.to_nquads() == before
+
+    // The same call as a line of the protocol: the session answers it one way or another.
+    let s = session()?
+    let _ = exchange(mut s, kg, HELLO)
+    let line: str = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"$name\",\"arguments\":$arguments}}"
+    let reply = exchange(mut s, kg, line)
+    assert reply.len() > 0 && reply.ends_with("\n") && s.in_flight_len() == 0
+    assert kg.st.to_nquads() == before
+}

@@ -1,0 +1,217 @@
+/// The pipeline file: TOML that names sources, updates, how to reason, the queries to check
+/// and what to export.
+namespace pipeline
+
+/// A file of RDF to load.
+pub struct Source {
+    pub path: str
+    /// The graph its default-graph statements go to; empty for the default graph.
+    pub graph: str = ""
+    /// The syntax, when the extension does not say.
+    pub format: Option<Format> = .None
+}
+
+/// A competency question: a query and the answer it must give.
+pub struct Check {
+    pub name: str
+    /// The file holding the query.
+    pub query: str
+    /// The file holding the expected answer, compared byte for byte.
+    pub expect: str
+    /// The form of the answer, from the extension of `expect`.
+    pub format: ResultFormat
+    /// Ask before the rules run, so only stated triples answer.
+    pub stated: bool = false
+}
+
+/// A file to write once everything else is done.
+pub struct Export {
+    pub path: str
+    pub format: Format
+    pub part: Part
+}
+
+pub struct Config {
+    pub name: str = ""
+    /// The base IRI of sources and queries; when empty, each file's own `file:` IRI.
+    pub base: str = ""
+    /// What `NOW()` answers, so a run can be repeated.
+    pub now: str = "1970-01-01T00:00:00Z"
+    pub sources: Vec<Source> = []
+    /// Files of SPARQL Update, applied in order after the sources are loaded.
+    pub updates: Vec<str> = []
+    /// Whether the OWL 2 RL rules run.
+    pub reason: bool = true
+    pub max_inferred: u64 = 0
+    /// Files of extra rules, one rule a line.
+    pub rule_files: Vec<str> = []
+    /// The file holding the expected consistency report. When empty the data must be
+    /// consistent.
+    pub consistency: str = ""
+    pub checks: Vec<Check> = []
+    pub exports: Vec<Export> = []
+}
+
+/// Fails unless every key of a table is one of `allowed`: a misspelt key is an error, not
+/// a setting silently ignored.
+priv fn only_keys(v: toml.Value, allowed: [str], place: str) fails { Failure } {
+    let .Table { entries } = v else { fail Failure { msg: "$place must be a table" } }
+    for e in entries {
+        let known = false
+        for name in allowed {
+            if name == e.key { known = true }
+        }
+        if !known { fail Failure { msg: "$place: unknown key `${e.key}`" } }
+    }
+}
+
+priv fn text_at(v: toml.Value, key: str, place: str) -> Option<str> fails { Failure } {
+    let .Some(x) = v.get(key) else { return .None }
+    let .Str { v: text } = x else { fail Failure { msg: "$place: `$key` must be a string" } }
+    .Some(text.clone())
+}
+
+priv fn needed_text(v: toml.Value, key: str, place: str) -> str fails { Failure } {
+    text_at(v, key, place)? ?? fail Failure { msg: "$place: `$key` is missing" }
+}
+
+priv fn flag_at(v: toml.Value, key: str, place: str, otherwise: bool) -> bool fails { Failure } {
+    let .Some(x) = v.get(key) else { return otherwise }
+    let .Bool { v: yes } = x else { fail Failure { msg: "$place: `$key` must be true or false" } }
+    yes
+}
+
+priv fn tables_at(v: toml.Value, key: str) -> Vec<toml.Value> fails { Failure } {
+    let .Some(x) = v.get(key) else { return [] }
+    let .Array { items } = x else { fail Failure { msg: "`$key` must be written as [[$key]] tables" } }
+    items
+}
+
+/// A path of the pipeline file: relative, and never leading out of the file's directory.
+priv fn path_at(v: toml.Value, key: str, place: str) -> str fails { Failure } {
+    let path = needed_text(v, key, place)?
+    check_path(path, place)?
+    path
+}
+
+priv fn check_path(path: str, place: str) fails { Failure } {
+    if path.len() == 0 { fail Failure { msg: "$place: a path is empty" } }
+    if path.starts_with("/") || path.starts_with("\\") || path.contains(":") { fail Failure { msg: "$place: `$path` must be a path relative to the pipeline file" } }
+    for part in std.text.split(std.text.replace(path, "\\", "/"), "/") {
+        if part == ".." { fail Failure { msg: "$place: `$path` leads out of the pipeline's directory" } }
+    }
+}
+
+priv fn graph_at(v: toml.Value, place: str) -> str fails { Failure } {
+    let .Some(name) = text_at(v, "graph", place)? else { return "" }
+    if !iri.is_writable(name) { fail Failure { msg: "$place: graph `$name` is not an absolute IRI" } }
+    name
+}
+
+/// Reads a pipeline file. Every problem is reported with the table it is in.
+pub fn parse_config(text: str) -> Config fails { Failure } {
+    let doc = try { toml.parse(text)? } catch {
+        toml.Error { line, col, msg, .. } => fail Failure { msg: "$line:$col: $msg" },
+    }
+    only_keys(doc, ["name", "base", "now", "source", "update", "reason", "check", "export"], "the pipeline")?
+    let config = Config {}
+    config.name = text_at(doc, "name", "the pipeline")? ?? ""
+    config.base = text_at(doc, "base", "the pipeline")? ?? ""
+    if config.base.len() > 0 && !iri.is_writable(config.base) { fail Failure { msg: "the pipeline: base `${config.base}` is not an absolute IRI" } }
+    if text_at(doc, "now", "the pipeline")? is .Some(now) { config.now = now }
+
+    let n: u64 = 0
+    for s in tables_at(doc, "source")? {
+        n += 1
+        let place = "source $n"
+        only_keys(s, ["path", "graph", "format"], place)?
+        let source = Source { path: path_at(s, "path", place)?, graph: graph_at(s, place)? }
+        if text_at(s, "format", place)? is .Some(name) {
+            source.format = .Some(format_named(name) ?? fail Failure { msg: "$place: unknown format `$name`" })
+        } else {
+            if format_of(source.path) is .None { fail Failure { msg: "$place: cannot tell the syntax of `${source.path}` from its name; add a format" } }
+        }
+        config.sources.push(source)
+    }
+    if config.sources.len() == 0 { fail Failure { msg: "the pipeline has no [[source]]" } }
+
+    n = 0
+    for u in tables_at(doc, "update")? {
+        n += 1
+        only_keys(u, ["path"], "update $n")?
+        config.updates.push(path_at(u, "path", "update $n")?)
+    }
+
+    if doc.get("reason") is .Some(r) {
+        only_keys(r, ["profile", "max_inferred", "rules", "report"], "reason")?
+        let profile = text_at(r, "profile", "reason")? ?? "owlrl"
+        if profile == "none" {
+            config.reason = false
+        } else {
+            if profile != "owlrl" { fail Failure { msg: "reason: profile `$profile` is not known; choose owlrl or none" } }
+        }
+        if r.get("max_inferred") is .Some(m) {
+            let .Int { v: limit } = m else { fail Failure { msg: "reason: `max_inferred` must be a whole number" } }
+            if limit < 0 { fail Failure { msg: "reason: `max_inferred` must not be negative" } }
+            config.max_inferred = limit.to_u64()
+        }
+        if r.get("rules") is .Some(files) {
+            let .Array { items } = files else { fail Failure { msg: "reason: `rules` must be a list of files" } }
+            for item in items {
+                let .Str { v: path } = item else { fail Failure { msg: "reason: `rules` must be a list of files" } }
+                check_path(path, "reason")?
+                config.rule_files.push(path.clone())
+            }
+        }
+        if text_at(r, "report", "reason")? is .Some(path) {
+            check_path(path, "reason")?
+            config.consistency = path
+        }
+        if !config.reason && (config.rule_files.len() > 0 || config.consistency.len() > 0) { fail Failure { msg: "reason: profile none takes no rules and gives no report" } }
+    }
+
+    n = 0
+    for c in tables_at(doc, "check")? {
+        n += 1
+        let place = "check $n"
+        only_keys(c, ["name", "query", "expect", "stated"], place)?
+        let expect = path_at(c, "expect", place)?
+        let format = result_format_of(expect) ?? fail Failure { msg: "$place: the extension of `$expect` names no result format; use tsv, csv, json, xml, nt or ttl" }
+        let query = path_at(c, "query", place)?
+        config.checks.push(Check { name: text_at(c, "name", place)? ?? query.clone(), query, expect, format, stated: flag_at(c, "stated", place, false)? })
+    }
+
+    n = 0
+    for e in tables_at(doc, "export")? {
+        n += 1
+        let place = "export $n"
+        only_keys(e, ["path", "format", "part", "graph"], place)?
+        let path = path_at(e, "path", place)?
+        let format: Format = match text_at(e, "format", place)? {
+            .Some(name) => format_named(name) ?? fail Failure { msg: "$place: unknown format `$name`" },
+            .None => format_of(path) ?? fail Failure { msg: "$place: cannot tell the syntax of `$path` from its name; add a format" },
+        }
+        if format is .RdfXml { fail Failure { msg: "$place: RDF/XML can be read but not written" } }
+        let graph = graph_at(e, place)?
+        let named = text_at(e, "part", place)?
+        if graph.len() > 0 && named is .Some(_) { fail Failure { msg: "$place: give `part` or `graph`, not both" } }
+        let part_name = named ?? "all"
+        let part: Part = if graph.len() > 0 {
+            .Graph(graph)
+        } else if part_name == "all" {
+            .All
+        } else if part_name == "stated" {
+            .Stated
+        } else if part_name == "inferred" {
+            .Inferred
+        } else if part_name == "default" {
+            .Default
+        } else {
+            fail Failure { msg: "$place: part `$part_name` is not known; choose all, stated, inferred or default" }
+        }
+        let one_graph = format is .NTriples || format is .Turtle
+        if one_graph && (part is .All || part is .Stated) { fail Failure { msg: "$place: this syntax holds one graph; choose nq or trig, or a part that is one graph" } }
+        config.exports.push(Export { path, format, part })
+    }
+    config
+}

@@ -1,4 +1,47 @@
+/// RDF terms as owned values. The store never holds these: it holds `TermId`s that a
+/// `Dictionary` maps back. `Term` is for building and inspecting single terms.
 namespace rdf
 
-/// Probe that a sibling package resolves.
-pub fn probe(s: str) -> bool { iri.is_absolute(s) }
+/// One RDF term.
+@derive(Eq, Hash, Show)
+pub enum Term {
+    /// An IRI, absolute and compared character by character.
+    Iri { value: str }
+    /// A blank node. The label is local to the dictionary that holds it.
+    Blank { label: str }
+    /// A literal. `datatype` is always set: `xsd:string` for a plain literal and
+    /// `rdf:langString` when `lang` is non-empty. `lang` is lower case.
+    Literal { lexical: str, datatype: str, lang: str }
+}
+
+/// What kind of term an id names.
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    Iri
+    Blank
+    Literal
+    /// The id of the default graph, which is a graph name and never a subject, predicate or object.
+    DefaultGraph
+}
+
+/// An IRI term.
+pub fn Term.iri(value: str) -> Term { .Iri(value.clone()) }
+
+/// A blank node term with this label.
+pub fn Term.blank(label: str) -> Term { .Blank(label.clone()) }
+
+/// A plain `xsd:string` literal.
+pub fn Term.string(lexical: str) -> Term {
+    .Literal { lexical: lexical.clone(), datatype: rdf.vocab.XSD_STRING, lang: "" }
+}
+
+/// A language-tagged string. The tag is stored in lower case, as RDF 1.1 Concepts permits,
+/// so tags that differ only in case give equal terms.
+pub fn Term.lang_string(lexical: str, lang: str) -> Term {
+    .Literal { lexical: lexical.clone(), datatype: rdf.vocab.RDF_LANG_STRING, lang: std.text.ascii_lower_str(lang) }
+}
+
+/// A literal with an explicit datatype IRI.
+pub fn Term.typed(lexical: str, datatype: str) -> Term {
+    .Literal { lexical: lexical.clone(), datatype: datatype.clone(), lang: "" }
+}

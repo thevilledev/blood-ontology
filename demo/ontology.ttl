@@ -1,0 +1,49 @@
+@prefix :     <http://example.org/rail#> .
+@prefix owl:  <http://www.w3.org/2002/07/owl#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+
+# A small railway network. Each block below uses one family of OWL 2 RL features.
+
+# Hierarchy.
+:Place           a owl:Class .
+:Country         a owl:Class ; rdfs:subClassOf :Place .
+:Region          a owl:Class ; rdfs:subClassOf :Place .
+:City            a owl:Class ; rdfs:subClassOf :Place .
+:Station         a owl:Class ; rdfs:subClassOf :Place .
+:AirportStation  a owl:Class ; rdfs:subClassOf :Station .
+:CommuterStation a owl:Class ; rdfs:subClassOf :Station .
+:Line            a owl:Class .
+:CommuterLine    a owl:Class ; rdfs:subClassOf :Line .
+:AirportLine     a owl:Class ; rdfs:subClassOf :Line .
+:Operator        a owl:Class .
+
+# Disjointness: nothing is both an operator and a place, or both a line and a place.
+:Operator owl:disjointWith :Place .
+:Line     owl:disjointWith :Place .
+
+# Domain and range.
+:callsAt  a owl:ObjectProperty ; rdfs:domain :Line ;     rdfs:range :Station .
+:operates a owl:ObjectProperty ; rdfs:domain :Operator ; rdfs:range :Line .
+
+# Inverse and functional: a line has one operator.
+:operatedBy a owl:ObjectProperty , owl:FunctionalProperty ; owl:inverseOf :operates .
+
+# Transitive: a station is in its city, the city's region and the region's country.
+:locatedIn a owl:ObjectProperty , owl:TransitiveProperty ; rdfs:domain :Place ; rdfs:range :Place .
+
+# Symmetric: neighbouring stations.
+:adjacentTo a owl:ObjectProperty , owl:SymmetricProperty ; rdfs:domain :Station ; rdfs:range :Station .
+
+# Property chain: a line serves every place one of its stations is in.
+:serves a owl:ObjectProperty ; owl:propertyChainAxiom ( :callsAt :locatedIn ) .
+
+# Restrictions.
+# hasValue: a Finnish place is one located in Finland.
+:FinnishPlace a owl:Class ;
+    owl:equivalentClass [ a owl:Restriction ; owl:onProperty :locatedIn ; owl:hasValue :Finland ] .
+# someValuesFrom: a line that calls at an airport station is an airport line.
+[ a owl:Restriction ; owl:onProperty :callsAt ; owl:someValuesFrom :AirportStation ]
+    rdfs:subClassOf :AirportLine .
+# allValuesFrom: a commuter line calls only at commuter stations.
+:CommuterLine rdfs:subClassOf
+    [ a owl:Restriction ; owl:onProperty :callsAt ; owl:allValuesFrom :CommuterStation ] .

@@ -1,0 +1,471 @@
+/// RDF/XML, read per the RDF 1.1 XML Syntax recommendation. The XML tokens come from the
+/// `xml` package; namespaces, `xml:base`, `xml:lang` and the RDF grammar are handled here.
+namespace rdf.io
+
+priv const XML_NS: str = "http://www.w3.org/XML/1998/namespace"
+/// How deep elements may nest. The readers recurse once per level, and a document is not
+/// allowed to exhaust the stack.
+priv const MAX_XML_DEPTH: u64 = 256
+priv const RDF_XML_LITERAL: str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#XMLLiteral"
+
+priv struct XAttr {
+    ns: str
+    local: str
+    /// The name as written, prefix included.
+    name: str
+    value: str
+}
+
+/// One node of the document tree: an element, or character data when `local` is empty.
+priv struct XNode {
+    ns: str
+    local: str
+    /// The name as written, prefix included.
+    name: str
+    text: str = ""
+    attrs: Vec<XAttr> = []
+    children: Vec<u64> = []
+    /// Where the node starts in the text.
+    at: u64 = 0
+}
+
+priv struct Binding {
+    prefix: str
+    uri: str
+}
+
+priv fn namespace_of(bindings: [Binding], prefix: str) -> Option<str> {
+    if prefix == "xml" { return .Some(XML_NS) }
+    for back in 0..bindings.len() {
+        let b = bindings[bindings.len() - 1 - back]
+        if b.prefix == prefix { return .Some(b.uri.clone()) }
+    }
+    if prefix.len() == 0 { return .Some("") }
+    .None
+}
+
+priv fn is_space(text: str) -> bool {
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c != ' ' && c != '\t' && c != '\n' && c != '\r' { return false }
+    }
+    true
+}
+
+priv fn xml_fault(text: str, e: xml.Error) -> SyntaxError {
+    let at = match e {
+        .Malformed { at, .. } => at,
+        .Truncated { at } => at,
+        .TooLarge { at, .. } => at,
+        .TooManyAttributes { at, .. } => at,
+        .WrongState { at } => at,
+    }
+    error_at(text, std.num.min(at, text.len()), "not well-formed XML")
+}
+
+/// Reads the document into a tree. Node 0 stands for the document itself.
+priv fn read_xml(text: str) -> Vec<XNode> fails { SyntaxError } {
+    let nodes: Vec<XNode> = [XNode { ns: "", local: "#document", name: "" }]
+    let open: Vec<u64> = [0]
+    // Namespace declarations in force, and how many there were before each open element.
+    let bindings: Vec<Binding> = []
+    let marks: Vec<u64> = []
+    let s = xml.Scanner.new()
+    s.push(text)
+    s.finish()
+    loop {
+        let step = try {
+            s.next()?
+        } catch {
+            e => fail xml_fault(text, e),
+        }
+        let .Token { token } = step else { break }
+        let buf = s.buffer()
+        let parent = open[open.len() - 1]
+        if token.kind == .Text || token.kind == .Cdata {
+            let content = if token.kind == .Text { xml.decode(token.content(buf)) } else { std.text.from_utf8_lossy(token.content(buf)) }
+            if parent == 0 {
+                if !is_space(content) { fail error_at(text, token.start, "text outside the root element") }
+            } else {
+                nodes.push(XNode { ns: "", local: "", name: "", text: content, at: token.start })
+                nodes[parent].children.push(nodes.len() - 1)
+            }
+        } else if token.kind == .StartTag || token.kind == .EmptyTag {
+            let mark = bindings.len()
+            let declared = token.attrs(buf)
+            while declared.next(buf) is .Some(a) {
+                let prefix = std.text.from_utf8_lossy(a.prefix(buf))
+                let local = std.text.from_utf8_lossy(a.local(buf))
+                if prefix == "xmlns" {
+                    bindings.push(Binding { prefix: local, uri: a.value(buf) })
+                } else if prefix.len() == 0 && local == "xmlns" {
+                    bindings.push(Binding { prefix: "", uri: a.value(buf) })
+                }
+            }
+            let prefix = std.text.from_utf8_lossy(token.prefix(buf))
+            let .Some(ns) = namespace_of(bindings, prefix) else { fail error_at(text, token.start, "undeclared namespace prefix") }
+            let node = XNode {
+                ns,
+                local: std.text.from_utf8_lossy(token.local(buf)),
+                name: std.text.from_utf8_lossy(token.qualified(buf)),
+                at: token.start,
+            }
+            let attrs = token.attrs(buf)
+            while attrs.next(buf) is .Some(a) {
+                let a_prefix = std.text.from_utf8_lossy(a.prefix(buf))
+                let a_local = std.text.from_utf8_lossy(a.local(buf))
+                if a_prefix != "xmlns" && !(a_prefix.len() == 0 && a_local == "xmlns") {
+                    // An attribute without a prefix is in no namespace, whatever the default is.
+                    let a_ns: str = ""
+                    if a_prefix.len() > 0 {
+                        let .Some(found) = namespace_of(bindings, a_prefix) else { fail error_at(text, token.start, "undeclared namespace prefix") }
+                        a_ns = found
+                    }
+                    node.attrs.push(XAttr { ns: a_ns, local: a_local, name: std.text.from_utf8_lossy(a.qualified(buf)), value: a.value(buf) })
+                }
+            }
+            nodes.push(node)
+            let index = nodes.len() - 1
+            if parent == 0 && nodes[0].children.len() > 0 { fail error_at(text, token.start, "more than one root element") }
+            nodes[parent].children.push(index)
+            if token.kind == .StartTag {
+                if open.len() > MAX_XML_DEPTH { fail error_at(text, token.start, "elements nest too deeply") }
+                open.push(index)
+                marks.push(mark)
+            } else {
+                bindings.truncate(mark)
+            }
+        } else if token.kind == .EndTag {
+            if open.len() < 2 || nodes[parent].name != std.text.from_utf8_lossy(token.qualified(buf)) {
+                fail error_at(text, token.start, "end tag does not match the open element")
+            }
+            open.truncate(open.len() - 1)
+            bindings.truncate(marks[marks.len() - 1])
+            marks.truncate(marks.len() - 1)
+        }
+    }
+    if open.len() != 1 { fail error_at(text, text.len(), "an element is never closed") }
+    if nodes[0].children.len() == 0 { fail error_at(text, text.len(), "no root element") }
+    nodes
+}
+
+/// What is inherited down the tree.
+priv struct Context {
+    base: str
+    lang: str
+}
+
+priv struct RdfXml {
+    scope: rdf.BlankScope
+    /// The IRIs made from `rdf:ID`, each of which may be used once.
+    ids: Set<str>
+}
+
+priv fn xml_attr(n: XNode, ns: str, local: str) -> Option<str> {
+    for a in n.attrs {
+        if a.ns == ns && a.local == local { return .Some(a.value.clone()) }
+    }
+    .None
+}
+
+/// The context inside an element: its own `xml:base` and `xml:lang` over the inherited ones.
+priv fn context_of(n: XNode, outer: Context) -> Context {
+    let cx = Context { base: outer.base.clone(), lang: outer.lang.clone() }
+    if xml_attr(n, XML_NS, "base") is .Some(b) { cx.base = iri.resolve(outer.base, b) }
+    if xml_attr(n, XML_NS, "lang") is .Some(l) { cx.lang = l }
+    cx
+}
+
+/// Appends character data with the characters canonical XML escapes. `attribute` selects the
+/// rules for an attribute value.
+priv fn push_canonical_text(mut out: str, text: str, attribute: bool) {
+    let run: u64 = 0
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        let entity: str = if c == '&' {
+            "&amp;"
+        } else if c == '<' {
+            "&lt;"
+        } else if c == '>' && !attribute {
+            "&gt;"
+        } else if c == '\r' {
+            "&#xD;"
+        } else if c == '"' && attribute {
+            "&quot;"
+        } else if c == '\t' && attribute {
+            "&#x9;"
+        } else if c == '\n' && attribute {
+            "&#xA;"
+        } else {
+            ""
+        }
+        if entity.len() > 0 {
+            out.push(text[run..i])
+            out.push(entity)
+            run = i + 1
+        }
+    }
+    out.push(text[run..])
+}
+
+priv fn prefix_of(name: str) -> str {
+    for i in 0..name.len() {
+        if name.byte(i) == ':' { return name[0..i].clone() }
+    }
+    ""
+}
+
+/// Notes that the output needs `prefix` bound to `uri` at this element, unless an element
+/// already written binds it so.
+priv fn need_binding(rendered: [Binding], mut needed: Vec<Binding>, prefix: str, uri: str) {
+    if prefix == "xml" { return }
+    for b in needed {
+        if b.prefix == prefix { return }
+    }
+    let current: str = ""
+    for b in rendered {
+        if b.prefix == prefix { current = b.uri.clone() }
+    }
+    if current != uri { needed.push(Binding { prefix: prefix.clone(), uri: uri.clone() }) }
+}
+
+/// Appends an element or text node as exclusive canonical XML: empty elements written as a
+/// pair of tags, each namespace declared where it is first used, attributes in order.
+priv fn push_canonical(nodes: [XNode], i: u64, mut out: str, mut rendered: Vec<Binding>) {
+    let n = nodes[i]
+    if n.local.len() == 0 {
+        push_canonical_text(mut out, n.text, false)
+        return
+    }
+    let mark = rendered.len()
+    let needed: Vec<Binding> = []
+    need_binding(rendered, mut needed, prefix_of(n.name), n.ns)
+    for a in n.attrs {
+        if a.ns.len() > 0 { need_binding(rendered, mut needed, prefix_of(a.name), a.ns) }
+    }
+    needed.sort_by { a, b => std.text.cmp(a.prefix, b.prefix) }
+    out.push("<")
+    out.push(n.name)
+    for b in needed {
+        out.push(if b.prefix.len() > 0 { " xmlns:" } else { " xmlns" })
+        out.push(b.prefix)
+        out.push("=\"")
+        push_canonical_text(mut out, b.uri, true)
+        out.push("\"")
+        rendered.push(Binding { prefix: b.prefix.clone(), uri: b.uri.clone() })
+    }
+    let order: Vec<u64> = []
+    for k in 0..n.attrs.len() { order.push(k) }
+    order.sort_by { a, b =>
+        let by_ns = std.text.cmp(n.attrs[a].ns, n.attrs[b].ns)
+        if by_ns is .Equal { std.text.cmp(n.attrs[a].local, n.attrs[b].local) } else { by_ns }
+    }
+    for k in order {
+        out.push(" ")
+        out.push(n.attrs[k].name)
+        out.push("=\"")
+        push_canonical_text(mut out, n.attrs[k].value, true)
+        out.push("\"")
+    }
+    out.push(">")
+    for child in n.children { push_canonical(nodes, child, mut out, mut rendered) }
+    out.push("</")
+    out.push(n.name)
+    out.push(">")
+    rendered.truncate(mark)
+}
+
+/// True for the names of the RDF namespace that are syntax and can never be a class, a
+/// property or a property attribute.
+priv fn is_core_syntax(local: str) -> bool {
+    local == "RDF" || local == "ID" || local == "about" || local == "parseType" || local == "resource" || local == "nodeID" || local == "datatype" || local == "aboutEach" || local == "aboutEachPrefix" || local == "bagID"
+}
+
+priv fn xml_literal(mut ds: rdf.Dataset, value: str, lang: str) -> rdf.TermId {
+    if lang.len() > 0 { ds.dict.lang_string(value, lang) } else { ds.dict.string(value) }
+}
+
+priv fn xml_emit(mut ds: rdf.Dataset, s: rdf.TermId, p: str, o: rdf.TermId) {
+    let _ = ds.insert(rdf.Quad.triple(s, ds.dict.iri(p), o))
+}
+
+/// The IRI an `rdf:ID` names. Using the same one twice is an error.
+priv fn id_iri(text: str, n: XNode, mut x: RdfXml, cx: Context, id: str) -> str fails { SyntaxError } {
+    if !rdf.is_ncname(id) { fail error_at(text, n.at, "rdf:ID is not an XML name") }
+    let value = iri.resolve(cx.base, "#$id")
+    if !x.ids.insert(value.clone()) { fail error_at(text, n.at, "the same rdf:ID is used twice") }
+    value
+}
+
+/// The attributes of an element that state properties of `s`.
+priv fn property_attributes(text: str, n: XNode, mut ds: rdf.Dataset, cx: Context, s: rdf.TermId) fails { SyntaxError } {
+    for a in n.attrs {
+        if a.ns == XML_NS || (a.ns.len() == 0 && a.local.starts_with("xml")) { continue }
+        if a.ns == rdf.vocab.RDF && (a.local == "about" || a.local == "ID" || a.local == "nodeID" || a.local == "resource" || a.local == "parseType" || a.local == "datatype") { continue }
+        if a.ns.len() == 0 { fail error_at(text, n.at, "an attribute needs a namespace") }
+        if a.ns == rdf.vocab.RDF && (is_core_syntax(a.local) || a.local == "li" || a.local == "Description") {
+            fail error_at(text, n.at, "this RDF name cannot be a property attribute")
+        }
+        if a.ns == rdf.vocab.RDF && a.local == "type" {
+            xml_emit(mut ds, s, rdf.vocab.RDF_TYPE, ds.dict.iri(iri.resolve(cx.base, a.value)))
+        } else {
+            xml_emit(mut ds, s, "${a.ns}${a.local}", xml_literal(mut ds, a.value, cx.lang))
+        }
+    }
+}
+
+priv fn has_property_attributes(n: XNode) -> bool {
+    for a in n.attrs {
+        let syntax = a.ns == rdf.vocab.RDF && (a.local == "about" || a.local == "ID" || a.local == "nodeID" || a.local == "resource" || a.local == "parseType" || a.local == "datatype")
+        if a.ns != XML_NS && !(a.ns.len() == 0 && a.local.starts_with("xml")) && !syntax { return true }
+    }
+    false
+}
+
+/// Reads a node element and returns the node it describes.
+priv fn node_element(text: str, nodes: [XNode], i: u64, mut ds: rdf.Dataset, mut x: RdfXml, outer: Context) -> rdf.TermId fails { SyntaxError } {
+    let n = nodes[i]
+    let cx = context_of(n, outer)
+    if n.ns == rdf.vocab.RDF && (is_core_syntax(n.local) || n.local == "li") { fail error_at(text, n.at, "this RDF name cannot be a node element") }
+    let id = xml_attr(n, rdf.vocab.RDF, "ID")
+    let node_id = xml_attr(n, rdf.vocab.RDF, "nodeID")
+    let about = xml_attr(n, rdf.vocab.RDF, "about")
+    let given: u64 = 0
+    if id.is_some() { given += 1 }
+    if node_id.is_some() { given += 1 }
+    if about.is_some() { given += 1 }
+    if given > 1 { fail error_at(text, n.at, "only one of rdf:ID, rdf:nodeID and rdf:about may be given") }
+    if xml_attr(n, rdf.vocab.RDF, "resource").is_some() || xml_attr(n, rdf.vocab.RDF, "parseType").is_some() || xml_attr(n, rdf.vocab.RDF, "datatype").is_some() {
+        fail error_at(text, n.at, "this attribute belongs on a property element")
+    }
+    let s = ds.dict.fresh_blank()
+    if id is .Some(value) {
+        s = ds.dict.iri(id_iri(text, n, mut x, cx, value)?)
+    } else if node_id is .Some(label) {
+        if !rdf.is_ncname(label) { fail error_at(text, n.at, "rdf:nodeID is not an XML name") }
+        s = x.scope.node(mut ds.dict, label)
+    } else if about is .Some(value) {
+        s = ds.dict.iri(iri.resolve(cx.base, value))
+    }
+    if !(n.ns == rdf.vocab.RDF && n.local == "Description") { xml_emit(mut ds, s, rdf.vocab.RDF_TYPE, ds.dict.iri("${n.ns}${n.local}")) }
+    property_attributes(text, n, mut ds, cx, s)?
+    property_elements(text, nodes, i, mut ds, mut x, cx, s)?
+    s
+}
+
+/// Reads the children of an element as property elements of `s`.
+priv fn property_elements(text: str, nodes: [XNode], i: u64, mut ds: rdf.Dataset, mut x: RdfXml, cx: Context, s: rdf.TermId) fails { SyntaxError } {
+    // `rdf:li` numbers itself within its parent.
+    let li: u64 = 1
+    for child in nodes[i].children {
+        if nodes[child].local.len() == 0 {
+            if !is_space(nodes[child].text) { fail error_at(text, nodes[child].at, "text where a property element was expected") }
+        } else {
+            property_element(text, nodes, child, mut ds, mut x, cx, s, mut li)?
+        }
+    }
+}
+
+priv fn property_element(text: str, nodes: [XNode], i: u64, mut ds: rdf.Dataset, mut x: RdfXml, outer: Context, s: rdf.TermId, mut li: u64) fails { SyntaxError } {
+    let n = nodes[i]
+    let cx = context_of(n, outer)
+    if n.ns.len() == 0 { fail error_at(text, n.at, "a property element needs a namespace") }
+    let p: str = "${n.ns}${n.local}"
+    if n.ns == rdf.vocab.RDF {
+        if is_core_syntax(n.local) || n.local == "Description" { fail error_at(text, n.at, "this RDF name cannot be a property element") }
+        if n.local == "li" {
+            p = "${rdf.vocab.RDF}_$li"
+            li += 1
+        }
+    }
+    let resource = xml_attr(n, rdf.vocab.RDF, "resource")
+    let node_id = xml_attr(n, rdf.vocab.RDF, "nodeID")
+    let datatype = xml_attr(n, rdf.vocab.RDF, "datatype")
+    let parse_type = xml_attr(n, rdf.vocab.RDF, "parseType")
+    if xml_attr(n, rdf.vocab.RDF, "about").is_some() { fail error_at(text, n.at, "rdf:about belongs on a node element") }
+    let extra = has_property_attributes(n)
+    let elements: Vec<u64> = []
+    let chars: str = ""
+    for child in n.children {
+        if nodes[child].local.len() == 0 { chars.push(nodes[child].text) } else { elements.push(child) }
+    }
+    let o = rdf.DEFAULT_GRAPH
+    if parse_type is .Some(how) {
+        if resource.is_some() || node_id.is_some() || datatype.is_some() || extra { fail error_at(text, n.at, "rdf:parseType allows no other RDF attribute but rdf:ID") }
+        if how == "Resource" {
+            o = ds.dict.fresh_blank()
+            property_elements(text, nodes, i, mut ds, mut x, cx, o)?
+        } else if how == "Collection" {
+            if !is_space(chars) { fail error_at(text, n.at, "text inside a collection") }
+            let items: Vec<rdf.TermId> = []
+            for child in elements { items.push(node_element(text, nodes, child, mut ds, mut x, cx)?) }
+            o = ds.dict.iri(rdf.vocab.RDF_NIL)
+            for back in 0..items.len() {
+                let cell = ds.dict.fresh_blank()
+                xml_emit(mut ds, cell, rdf.vocab.RDF_FIRST, items[items.len() - 1 - back])
+                xml_emit(mut ds, cell, rdf.vocab.RDF_REST, o)
+                o = cell
+            }
+        } else {
+            // "Literal", and any value not known, keep the content as canonical XML.
+            let content: str = ""
+            let rendered: Vec<Binding> = []
+            for child in n.children { push_canonical(nodes, child, mut content, mut rendered) }
+            o = ds.dict.typed(content, RDF_XML_LITERAL)
+        }
+    } else if elements.len() > 0 {
+        if elements.len() > 1 { fail error_at(text, nodes[elements[1]].at, "a property element holds at most one node element") }
+        if !is_space(chars) { fail error_at(text, n.at, "text beside a node element") }
+        if resource.is_some() || node_id.is_some() || datatype.is_some() || extra { fail error_at(text, n.at, "a property element with a nested node takes no RDF attribute but rdf:ID") }
+        o = node_element(text, nodes, elements[0], mut ds, mut x, cx)?
+    } else if resource.is_some() || node_id.is_some() || extra {
+        if resource.is_some() && node_id.is_some() { fail error_at(text, n.at, "rdf:resource and rdf:nodeID exclude each other") }
+        if datatype.is_some() || !is_space(chars) { fail error_at(text, n.at, "an empty property element is expected here") }
+        o = ds.dict.fresh_blank()
+        if resource is .Some(value) {
+            o = ds.dict.iri(iri.resolve(cx.base, value))
+        } else if node_id is .Some(label) {
+            if !rdf.is_ncname(label) { fail error_at(text, n.at, "rdf:nodeID is not an XML name") }
+            o = x.scope.node(mut ds.dict, label)
+        }
+        property_attributes(text, n, mut ds, cx, o)?
+    } else if datatype is .Some(dt) {
+        o = ds.dict.typed(chars, iri.resolve(cx.base, dt))
+    } else {
+        o = xml_literal(mut ds, chars, cx.lang)
+    }
+    xml_emit(mut ds, s, p, o)
+    if xml_attr(n, rdf.vocab.RDF, "ID") is .Some(id) {
+        // An rdf:ID on a property element names the statement itself.
+        let r = ds.dict.iri(id_iri(text, n, mut x, cx, id)?)
+        xml_emit(mut ds, r, rdf.vocab.RDF_TYPE, ds.dict.iri("${rdf.vocab.RDF}Statement"))
+        xml_emit(mut ds, r, "${rdf.vocab.RDF}subject", s)
+        xml_emit(mut ds, r, "${rdf.vocab.RDF}predicate", ds.dict.iri(p))
+        xml_emit(mut ds, r, "${rdf.vocab.RDF}object", o)
+    }
+}
+
+/// Parses an RDF/XML document into the default graph of `ds`. `base` is the IRI the document
+/// was read from; `xml:base` overrides it. The document is either an `rdf:RDF` element
+/// holding node elements, or a single node element.
+pub fn parse_rdfxml(text: str, base: str, mut ds: rdf.Dataset) fails { SyntaxError } {
+    let nodes = read_xml(text)?
+    let x = RdfXml { scope: rdf.BlankScope.new(), ids: Set.new() }
+    let root = nodes[0].children[0]
+    let cx = Context { base: base.clone(), lang: "" }
+    if nodes[root].ns == rdf.vocab.RDF && nodes[root].local == "RDF" {
+        let inner = context_of(nodes[root], cx)
+        for a in nodes[root].attrs {
+            if a.ns != XML_NS && !(a.ns.len() == 0 && a.local.starts_with("xml")) { fail error_at(text, nodes[root].at, "rdf:RDF takes no attributes") }
+        }
+        for child in nodes[root].children {
+            if nodes[child].local.len() == 0 {
+                if !is_space(nodes[child].text) { fail error_at(text, nodes[child].at, "text where a node element was expected") }
+            } else {
+                let _ = node_element(text, nodes, child, mut ds, mut x, inner)?
+            }
+        }
+    } else {
+        let _ = node_element(text, nodes, root, mut ds, mut x, cx)?
+    }
+}

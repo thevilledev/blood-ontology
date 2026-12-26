@@ -1,0 +1,211 @@
+/// Turtle and TriG output. Statements are grouped by subject and predicate in the order they
+/// were first seen, IRIs are shortened with the given prefixes, and numbers and booleans use
+/// their bare form when their lexical form allows. Blank nodes are always written as
+/// `_:label`: lists and nested `[ ]` are not folded back.
+namespace rdf.io
+
+/// The default graph of `ds` as Turtle. Quads in named graphs are left out.
+pub fn write_turtle(ds: rdf.Dataset, prefixes: Prefixes) -> str {
+    let out: str = ""
+    push_prefixes(mut out, prefixes)
+    let own: Vec<rdf.Quad> = []
+    for q in ds.quads() {
+        if q.g == rdf.DEFAULT_GRAPH { own.push(q) }
+    }
+    push_graph(mut out, ds.dict, prefixes, own, "")
+    out
+}
+
+/// All of `ds` as TriG: the default graph first, then each named graph in a block of its own.
+pub fn write_trig(ds: rdf.Dataset, prefixes: Prefixes) -> str {
+    let out: str = ""
+    push_prefixes(mut out, prefixes)
+    let graphs = group(ds.quads(), 3)
+    // The default graph goes first and without braces, wherever it was first seen.
+    for quads in graphs {
+        if quads[0].g == rdf.DEFAULT_GRAPH { push_graph(mut out, ds.dict, prefixes, quads, "") }
+    }
+    for quads in graphs {
+        if quads[0].g != rdf.DEFAULT_GRAPH {
+            if out.len() > 0 { out.push("\n") }
+            push_turtle_term(mut out, ds.dict, prefixes, quads[0].g)
+            out.push(" {\n")
+            push_graph(mut out, ds.dict, prefixes, quads, "    ")
+            out.push("}\n")
+        }
+    }
+    out
+}
+
+/// Splits quads into runs that share position `by` (0 subject, 1 predicate, 2 object,
+/// 3 graph), keeping first-seen order between runs and insertion order inside each.
+priv fn group(quads: [rdf.Quad], by: u64) -> Vec<Vec<rdf.Quad>> {
+    let slots: Map<u32, ()> = Map.new()
+    let rows: Vec<Vec<rdf.Quad>> = []
+    for q in quads {
+        let key = match by {
+            0 => q.s.raw,
+            1 => q.p.raw,
+            2 => q.o.raw,
+            _ => q.g.raw,
+        }
+        let slot = slots.ensure(key, ())
+        if slot == rows.len() { rows.push([]) }
+        rows[slot].push(q)
+    }
+    rows
+}
+
+priv fn push_prefixes(mut out: str, prefixes: Prefixes) {
+    let names = prefixes.names()
+    let iris = prefixes.iris()
+    for i in 0..names.len() {
+        if is_safe_prefix(names[i]) {
+            out.push("@prefix ")
+            out.push(names[i])
+            out.push(": ")
+            push_iri(mut out, iris[i])
+            out.push(" .\n")
+        }
+    }
+    if out.len() > 0 { out.push("\n") }
+}
+
+/// Writes the statements of one graph, one block per subject, each line starting with `indent`.
+priv fn push_graph(mut out: str, d: rdf.Dictionary, prefixes: Prefixes, quads: Vec<rdf.Quad>, indent: str) {
+    let type_id = d.find_iri(rdf.vocab.RDF_TYPE)
+    let first = true
+    for of_subject in group(quads, 0) {
+        if !first { out.push("\n") }
+        first = false
+        out.push(indent)
+        push_turtle_term(mut out, d, prefixes, of_subject[0].s)
+        let predicates = group(of_subject, 1)
+        // `a` reads best first.
+        let ordered: Vec<u64> = []
+        for i in 0..predicates.len() {
+            if type_id == .Some(predicates[i][0].p) { ordered.push(i) }
+        }
+        for i in 0..predicates.len() {
+            if type_id != .Some(predicates[i][0].p) { ordered.push(i) }
+        }
+        for k in 0..ordered.len() {
+            let of_predicate: view Vec<rdf.Quad> = predicates[ordered[k]]
+            if k == 0 {
+                out.push(" ")
+            } else {
+                out.push(" ;\n")
+                out.push(indent)
+                out.push("    ")
+            }
+            if type_id == .Some(of_predicate[0].p) {
+                out.push("a")
+            } else {
+                push_turtle_term(mut out, d, prefixes, of_predicate[0].p)
+            }
+            for j in 0..of_predicate.len() {
+                out.push(if j == 0 { " " } else { ", " })
+                push_turtle_term(mut out, d, prefixes, of_predicate[j].o)
+            }
+        }
+        out.push(" .\n")
+    }
+}
+
+/// Appends one term in Turtle syntax: an IRI as `prefix:local` when a prefix of `prefixes`
+/// covers it, a number or boolean bare, and a blank node as `_:label`.
+pub fn push_turtle_term(mut out: str, d: rdf.Dictionary, prefixes: Prefixes, id: rdf.TermId) {
+    match d.kind(id) {
+        .Iri => push_short_iri(mut out, prefixes, d.value(id)),
+        .Blank => {
+            out.push("_:")
+            out.push(d.value(id))
+        }
+        .Literal => {
+            let lexical: view str = d.value(id)
+            let datatype: view str = d.datatype(id)
+            if is_bare_literal(lexical, datatype) {
+                out.push(lexical)
+                return
+            }
+            out.push("\"")
+            push_escaped_string(mut out, lexical)
+            out.push("\"")
+            let lang: view str = d.lang(id)
+            if lang.len() > 0 {
+                out.push("@")
+                out.push(lang)
+            } else {
+                if datatype != rdf.vocab.XSD_STRING {
+                    out.push("^^")
+                    push_short_iri(mut out, prefixes, datatype)
+                }
+            }
+        }
+        .DefaultGraph => {}
+    }
+}
+
+/// Appends `prefix:local` when a declared prefix covers the IRI and the rest is a plain
+/// local name, and `<iri>` otherwise. The longest matching prefix wins.
+priv fn push_short_iri(mut out: str, prefixes: Prefixes, value: str) {
+    let names = prefixes.names()
+    let iris = prefixes.iris()
+    let best = names.len()
+    for i in 0..names.len() {
+        if value.starts_with(iris[i]) && is_safe_prefix(names[i]) && is_safe_local(value, iris[i].len()) {
+            if best == names.len() || iris[i].len() > iris[best].len() { best = i }
+        }
+    }
+    if best == names.len() {
+        push_iri(mut out, value)
+        return
+    }
+    out.push(names[best])
+    out.push(":")
+    let local: view str = value[iris[best].len()..]
+    out.push(local)
+}
+
+/// True when `value[from..]` can follow a prefix as it is: ASCII letters, digits, `_` and,
+/// after the first character, `-`. Narrower than the grammar, so nothing needs escaping.
+priv fn is_safe_local(value: str, from: u64) -> bool {
+    for i in from..value.len() {
+        let c = value.byte(i)
+        let plain = is_ascii_alpha(c) || is_ascii_digit(c) || c == '_'
+        if !(plain || (c == '-' && i > from)) { return false }
+    }
+    true
+}
+
+/// True for a prefix name that is empty or ASCII letters then letters, digits, `_` and `-`,
+/// not ending in `-`.
+priv fn is_safe_prefix(name: str) -> bool {
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        let ok = is_ascii_alpha(c) || (i > 0 && (is_ascii_digit(c) || c == '_' || c == '-'))
+        if !ok { return false }
+    }
+    name.len() == 0 || name.byte(name.len() - 1) != '-'
+}
+
+/// True when the literal can be written without quotes and read back as the same term.
+priv fn is_bare_literal(lexical: str, datatype: str) -> bool {
+    if datatype == rdf.vocab.XSD_BOOLEAN { return lexical == "true" || lexical == "false" }
+    let at: u64 = 0
+    let sign = peek(lexical, 0)
+    if sign == '+' || sign == '-' { at = 1 }
+    let whole_end = digits_end(lexical, at)
+    let has_whole = whole_end > at
+    if datatype == rdf.vocab.XSD_INTEGER { return has_whole && whole_end == lexical.len() }
+    let fraction_end = whole_end
+    let has_dot = peek(lexical, whole_end) == '.'
+    if has_dot { fraction_end = digits_end(lexical, whole_end + 1) }
+    let has_fraction = has_dot && fraction_end > whole_end + 1
+    if datatype == rdf.vocab.XSD_DECIMAL { return has_fraction && fraction_end == lexical.len() }
+    if datatype == rdf.vocab.XSD_DOUBLE {
+        let end = exponent_end(lexical, fraction_end)
+        return (has_whole || has_fraction) && end > fraction_end && end == lexical.len()
+    }
+    false
+}

@@ -1,0 +1,422 @@
+/// `bonto`: RDF, SPARQL and OWL 2 RL from the command line.
+///
+/// Exit status: 0 when the command did what was asked, 1 when a file could not be read or
+/// parsed, a query could not be answered or a check failed, 2 for a command line that makes
+/// no sense.
+namespace bonto
+
+pub const VERSION: str = "bonto 0.1.0"
+
+/// The data a command works on.
+@derive(cli.Command)
+pub struct Input {
+    @cli.Command(positional: true, value_name: "FILE", help: "RDF files to load: .nt .nq .ttl .trig .rdf .owl")
+    files: Vec<str>,
+    @cli.Command(short: "p", last_wins: true, value_name: "TOML", help: "Build the graph a pipeline file describes (sources, updates, reasoning)")
+    pipeline: Option<str>,
+    @cli.Command(last_wins: true, value_name: "IRI", help: "Base for relative IRIs (default: each file's own file: IRI)")
+    base: Option<str>,
+    @cli.Command(last_wins: true, value_name: "DIR", help: "Start from the graph kept in this store directory; load, update and serve write to it")
+    store: Option<str>,
+}
+
+@derive(cli.Command)
+pub enum Cmd {
+    @cli.Command(help: "Check RDF files and count their statements")
+    Parse {
+        input: Input,
+    },
+    @cli.Command(help: "Read RDF files and write them in another syntax")
+    Convert {
+        input: Input,
+        @cli.Command(last_wins: true, value_name: "FORMAT", help: "nt, nq, ttl or trig (default: from --output, else nq)")
+        to: Option<str>,
+        @cli.Command(short: "o", last_wins: true, value_name: "PATH", help: "Write here instead of standard output")
+        output: Option<str>,
+    },
+    @cli.Command(help: "Run the OWL 2 RL rules and write what follows")
+    Reason {
+        input: Input,
+        @cli.Command(last_wins: true, default: "inferred", value_name: "PART", help: "What to write: inferred, stated or all")
+        part: str,
+        @cli.Command(value_name: "FILE", help: "A file of extra rules, one a line (repeatable)")
+        rules: Vec<str>,
+        @cli.Command(long: "max-inferred", last_wins: true, default: "0", value_name: "N", help: "Give up once more than N triples are inferred (0: no limit)")
+        max_inferred: u64,
+        @cli.Command(help: "Exit with status 1 when the data holds a contradiction")
+        strict: bool,
+        @cli.Command(last_wins: true, value_name: "FORMAT", help: "nt, nq, ttl or trig (default: from --output, else ttl, or nq for all)")
+        to: Option<str>,
+        @cli.Command(short: "o", last_wins: true, value_name: "PATH", help: "Write here instead of standard output")
+        output: Option<str>,
+    },
+    @cli.Command(help: "Answer a SPARQL query")
+    Query {
+        input: Input,
+        @cli.Command(short: "e", last_wins: true, value_name: "TEXT", help: "The query itself")
+        query: Option<str>,
+        @cli.Command(short: "f", last_wins: true, value_name: "PATH", help: "A file holding the query")
+        file: Option<str>,
+        @cli.Command(help: "Run the OWL 2 RL rules first, so inferred triples answer too")
+        reason: bool,
+        @cli.Command(last_wins: true, value_name: "FORMAT", help: "tsv, csv, json or xml; nt or ttl for a graph (default: tsv, ttl)")
+        format: Option<str>,
+        @cli.Command(short: "o", last_wins: true, value_name: "PATH", help: "Write here instead of standard output")
+        output: Option<str>,
+    },
+    @cli.Command(help: "Add RDF files or a pipeline's graph to a store directory, making it if needed")
+    Load {
+        input: Input,
+        @cli.Command(last_wins: true, value_name: "IRI", help: "Put the files' default graph into this named graph")
+        graph: Option<str>,
+        @cli.Command(help: "Run the OWL 2 RL rules and keep what follows in the store")
+        reason: bool,
+    },
+    @cli.Command(help: "Apply a SPARQL update and write the result, or save it with --store")
+    Update {
+        input: Input,
+        @cli.Command(short: "e", last_wins: true, value_name: "TEXT", help: "The update request itself")
+        update: Option<str>,
+        @cli.Command(short: "f", last_wins: true, value_name: "PATH", help: "A file holding the update request")
+        file: Option<str>,
+        @cli.Command(last_wins: true, value_name: "FORMAT", help: "nt, nq, ttl or trig (default: from --output, else nq)")
+        to: Option<str>,
+        @cli.Command(short: "o", last_wins: true, value_name: "PATH", help: "Write here instead of standard output")
+        output: Option<str>,
+    },
+    @cli.Command(help: "Show how a triple was inferred")
+    Explain {
+        input: Input,
+        @cli.Command(short: "t", last_wins: true, value_name: "TRIPLE", help: "The triple, written the Turtle way: ':rex a :Dog'")
+        triple: str,
+    },
+    @cli.Command(help: "Run a pipeline file and check its expected answers")
+    Run {
+        @cli.Command(positional: true, value_name: "TOML", help: "The pipeline file")
+        pipeline: str,
+        @cli.Command(help: "Write expected answers that are missing or different from the actual ones")
+        bless: bool,
+    },
+    @cli.Command(help: "Serve a graph over HTTP on this machine only: SPARQL queries, updates, graphs")
+    Serve {
+        input: Input,
+        @cli.Command(last_wins: true, default: "3030", value_name: "PORT", help: "The port to listen on, on 127.0.0.1")
+        port: u16,
+        @cli.Command(long: "allow-update", help: "Accept SPARQL updates and graph writes (default: read-only)")
+        allow_update: bool,
+        @cli.Command(help: "Run the OWL 2 RL rules, and again after each change")
+        reason: bool,
+        @cli.Command(long: "max-rows", last_wins: true, default: "1000000", value_name: "N", help: "Refuse a query that produces more than N rows in all (0: no limit)")
+        max_rows: u64,
+        @cli.Command(long: "max-body", last_wins: true, default: "8388608", value_name: "BYTES", help: "The largest request body accepted")
+        max_body: u64,
+    },
+    @cli.Command(help: "Offer a graph to an AI assistant as read-only tools: Model Context Protocol on standard input and output")
+    Mcp {
+        input: Input,
+        @cli.Command(help: "Run the OWL 2 RL rules first")
+        reason: bool,
+        @cli.Command(long: "max-rows", last_wins: true, default: "100000", value_name: "N", help: "Refuse a query that produces more than N rows in all (0: no limit)")
+        max_rows: u64,
+        @cli.Command(long: "max-bytes", last_wins: true, default: "262144", value_name: "BYTES", help: "Refuse to send an answer longer than this (0: no limit)")
+        max_bytes: u64,
+    },
+}
+
+/// What a command line leads to: an exit status, an HTTP server to run, or tools to offer.
+pub enum Next {
+    Exit(u8)
+    Serve { server: endpoint.Server, port: u16, max_body: u64 }
+    Tools { kg: pipeline.Kg, limits: kgmcp.Limits }
+}
+
+/// RDF, SPARQL and OWL 2 RL from the command line.
+@derive(cli.Command)
+pub struct Cli {
+    cmd: Cmd,
+}
+
+/// Writes to standard output. A reader that has gone away is not an error.
+priv fn print(text: str) needs { std.sys.Stdio } fails { pipeline.Failure } {
+    try { let _ = std.sys.Stdio.write_out_or_broken_pipe(text)? } catch {
+        std.sys.IoError { kind, .. } => fail pipeline.Failure { msg: "cannot write to standard output: $kind" },
+    }
+}
+
+/// Writes to a file when one is named, to standard output otherwise.
+priv fn emit(text: str, output: Option<str>) needs { std.sys.Fs, std.sys.Stdio } fails { pipeline.Failure } {
+    match output {
+        .Some(path) => pipeline.write_file(path, text)?,
+        .None => print(text)?,
+    }
+}
+
+/// The RDF syntax to write: the one named, else the one the output file's extension names,
+/// else `otherwise`.
+priv fn syntax(to: Option<str>, output: Option<str>, otherwise: pipeline.Format) -> pipeline.Format fails { pipeline.Failure } {
+    if to is .Some(name) { return pipeline.format_named(name) ?? fail pipeline.Failure { msg: "unknown format `$name`: choose nt, nq, ttl or trig" } }
+    if output is .Some(path) {
+        if pipeline.format_of(path) is .Some(f) { return f }
+    }
+    otherwise
+}
+
+/// Loads what a command line names: a pipeline's graph, then the files.
+priv fn open(input: Input, mut kg: pipeline.Kg) -> Option<persist.Synced> needs { std.sys.Fs } fails { pipeline.Failure } {
+    open_into(input, "", false, mut kg)?
+}
+
+/// Reads the store directory, the pipeline and the files a command line names, in that
+/// order, into an empty graph. The files' default graph goes to `graph`. Gives back the
+/// store directory, when there is one, for saving to later. Only with `create` is a store
+/// directory made when there is none.
+priv fn open_into(input: Input, graph: str, create: bool, mut kg: pipeline.Kg) -> Option<persist.Synced> needs { std.sys.Fs } fails { pipeline.Failure } {
+    let disk: Option<persist.Synced> = match input.store {
+        .Some(dir) => .Some(try { persist.open(dir, create, mut kg.st, mut kg.prefixes)? } catch {
+            persist.Failure { msg } => fail pipeline.Failure { msg },
+        }),
+        .None => .None,
+    }
+    if input.pipeline is .Some(path) {
+        let (config, dir) = pipeline.read_config(path)?
+        let _ = pipeline.build(config, dir, mut kg)?
+    }
+    for path in input.files {
+        let _ = kg.load_file(path, .None, input.base ?? "", graph)?
+    }
+    if input.pipeline is .None && input.files.len() == 0 && input.store is .None { fail pipeline.Failure { msg: "no data: name RDF files, a pipeline with --pipeline or a store with --store" } }
+    disk
+}
+
+/// Whether the graph holds inferred triples: a store that was reasoned over keeps its
+/// inferences up to date, so commands that change it run the rules again without being asked.
+priv fn has_inferences(kg: pipeline.Kg) -> bool {
+    match kg.st.dict.find_iri(kg.inferred_graph) {
+        .Some(g) => kg.st.has_graph(g),
+        .None => false,
+    }
+}
+
+/// Writes the graph to its store directory and says what changed there.
+priv fn save(mut disk: persist.Synced, kg: pipeline.Kg) needs { std.sys.Fs, std.sys.Stdio } fails { pipeline.Failure } {
+    let saved = try { disk.save(kg.st, kg.prefixes)? } catch {
+        persist.Failure { msg } => fail pipeline.Failure { msg },
+    }
+    print("${disk.dir}: ${kg.st.len()} statements (${saved.added} added, ${saved.removed} removed)\n")?
+}
+
+/// One of `--query`/`--update` and `--file`: the text and what to call it in a message.
+priv fn request(text: Option<str>, file: Option<str>, what: str) -> (str, str) needs { std.sys.Fs } fails { pipeline.Failure } {
+    if text is .Some(_) && file is .Some(_) { fail pipeline.Failure { msg: "give the $what as text or as a file, not both" } }
+    if text is .Some(t) { return (t.clone(), what.clone()) }
+    let .Some(path) = file else { fail pipeline.Failure { msg: "no $what: give one with -e or a file with -f" } }
+    (pipeline.read_file(path)?, path.clone())
+}
+
+priv fn parse_files(input: Input) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { pipeline.Failure } {
+    if input.pipeline is .Some(_) { fail pipeline.Failure { msg: "parse takes RDF files, not a pipeline" } }
+    if input.files.len() == 0 { fail pipeline.Failure { msg: "no files to parse" } }
+    let bad: u8 = 0
+    for path in input.files {
+        let kg = pipeline.Kg.new()
+        try {
+            let count = kg.load_file(path, .None, input.base ?? "", "")?
+            print("$path: $count statements\n")?
+        } catch {
+            pipeline.Failure { msg } => {
+                std.sys.Stdio.eprintln("bonto: $msg")
+                bad = 1
+            }
+        }
+    }
+    bad
+}
+
+priv fn part_named(name: str) -> pipeline.Part fails { pipeline.Failure } {
+    if name == "inferred" { return .Inferred }
+    if name == "stated" { return .Stated }
+    if name == "all" { return .All }
+    fail pipeline.Failure { msg: "unknown part `$name`: choose inferred, stated or all" }
+}
+
+/// The server a `serve` command line describes: the graph loaded, reasoned over if asked
+/// or if the pipeline says so, and the settings.
+priv fn server_of(input: Input, allow_update: bool, reason: bool, max_rows: u64) -> endpoint.Server needs { std.sys.Fs } fails { pipeline.Failure } {
+    let kg = pipeline.Kg.new()
+    let how = pipeline.Reasoning {}
+    if input.pipeline is .Some(path) {
+        // After a change the rules run again the way the pipeline ran them.
+        let (config, dir) = pipeline.read_config(path)?
+        if config.reason { how = pipeline.reasoning_of(config, dir)? }
+    }
+    let disk = open(input, mut kg)?
+    if (reason || has_inferences(kg)) && kg.report is .None { kg.reason(how)? }
+    let reasons = kg.report is .Some(_)
+    // A read-only server never writes to its store directory, so it does not hold on to it.
+    endpoint.Server { kg, settings: endpoint.Settings { allow_update, max_rows, reason: reasons, reasoning: how }, disk: if allow_update { disk } else { .None } }
+}
+
+/// Runs one command, or prepares the server for `serve`. `now` is what `NOW()` answers in a
+/// query.
+priv fn run_command(c: Cli, now: str) -> Next needs { std.sys.Fs, std.sys.Stdio } fails { pipeline.Failure } {
+    let kg = pipeline.Kg.new()
+    match c.cmd {
+        .Serve { input, port, allow_update, reason, max_rows, max_body } => return .Serve { server: server_of(input, allow_update, reason, max_rows)?, port, max_body },
+        .Mcp { input, reason, max_rows, max_bytes } => {
+            let _ = open(input, mut kg)?
+            // Reasons are kept, so that an inference can be explained.
+            if (reason || has_inferences(kg)) && kg.report is .None { kg.reason(pipeline.Reasoning { explain: true })? }
+            return .Tools { kg, limits: kgmcp.Limits { max_rows, max_bytes, now: now.clone() } }
+        }
+        .Parse { input } => return .Exit(parse_files(input)?),
+        .Load { input, graph, reason } => {
+            let .Some(_) = input.store else { fail pipeline.Failure { msg: "load needs a store directory: --store DIR" } }
+            if graph is .Some(name) {
+                if !iri.is_writable(name) { fail pipeline.Failure { msg: "--graph `$name` is not an absolute IRI" } }
+            }
+            let disk = open_into(input, graph ?? "", true, mut kg)?
+            if (reason || has_inferences(kg)) && kg.report is .None { kg.reason(pipeline.Reasoning {})? }
+            if disk is .Some(d) { save(mut d, kg)? }
+        }
+        .Convert { input, to, output } => {
+            let _ = open(input, mut kg)?
+            let format = syntax(to, output, .NQuads)?
+            let part: pipeline.Part = if format is .NTriples || format is .Turtle { .Default } else { .All }
+            emit(pipeline.write_rdf(kg.dataset(part), format, kg.prefixes)?, output)?
+        }
+        .Reason { input, part, rules, max_inferred, strict, to, output } => {
+            let which = part_named(part)?
+            let _ = open(input, mut kg)?
+            let how = pipeline.Reasoning { max_inferred }
+            for file in rules {
+                for rule in pipeline.rules_of(pipeline.read_file(file)?) { how.rules.push(rule.clone()) }
+            }
+            // A pipeline has run the rules already, with its own rule files.
+            if kg.report is .None || rules.len() > 0 { kg.reason(how)? }
+            let format = syntax(to, output, if which is .Inferred { .Turtle } else { .NQuads })?
+            if (format is .NTriples || format is .Turtle) && !(which is .Inferred) { fail pipeline.Failure { msg: "this syntax holds one graph: choose nq or trig, or --part inferred" } }
+            emit(pipeline.write_rdf(kg.dataset(which), format, kg.prefixes)?, output)?
+            let found = kg.consistency()
+            if found != "consistent\n" {
+                std.sys.Stdio.eprintln(found.trim_end())
+                if strict { return .Exit(1) }
+            }
+        }
+        .Query { input, query, file, reason, format, output } => {
+            let (text, name) = request(query, file, "query")?
+            let _ = open(input, mut kg)?
+            if reason && kg.report is .None { kg.reason(pipeline.Reasoning {})? }
+            let base = input.base ?? if file is .Some(path) { pipeline.file_iri(path) } else { "" }
+            let answer = kg.query(text, name, base, sparql.Options { now: now.clone(), union_default: true })?
+            let how: pipeline.ResultFormat = match format {
+                .Some(f) => pipeline.result_format_named(f) ?? fail pipeline.Failure { msg: "unknown format `$f`: choose tsv, csv, json, xml, nt or ttl" },
+                .None => if answer is .Graph(_) { .Turtle } else { .Tsv },
+            }
+            emit(pipeline.render(answer, how, kg.prefixes)?, output)?
+        }
+        .Update { input, update, file, to, output } => {
+            let (text, name) = request(update, file, "update")?
+            let disk = open(input, mut kg)?
+            let had_rules = kg.report is .Some(_) || has_inferences(kg)
+            let base = input.base ?? if file is .Some(path) { pipeline.file_iri(path) } else { "" }
+            kg.update_with_files(text, name, base, sparql.Options { now: now.clone(), union_default: true })?
+            // What was inferred before the change may no longer follow: infer again.
+            if had_rules { kg.reason(pipeline.Reasoning {})? }
+            // With a store the result is saved there; it is also written out only when asked.
+            if disk is .None || to is .Some(_) || output is .Some(_) {
+                let format = syntax(to, output, .NQuads)?
+                let part: pipeline.Part = if format is .NTriples || format is .Turtle { .Default } else { .All }
+                emit(pipeline.write_rdf(kg.dataset(part), format, kg.prefixes)?, output)?
+            }
+            if disk is .Some(d) { save(mut d, kg)? }
+        }
+        .Explain { input, triple } => {
+            let _ = open(input, mut kg)?
+            // A pipeline keeps how each triple came about; otherwise run the rules keeping it.
+            if kg.report is .None { kg.reason(pipeline.Reasoning { explain: true })? }
+            let t = kg.find_triple(triple, input.base ?? "")?
+            print(kg.explain(t)?)?
+        }
+        .Run { pipeline: path, bless } => {
+            let o = pipeline.run_file(path, bless, mut kg)?
+            print(o.summary())?
+            if !o.ok() { return .Exit(1) }
+        }
+    }
+    .Exit(0)
+}
+
+/// What the words of a command line lead to, the program's name left out. Everything but
+/// `serve` is done here; a server is handed back for `main` to run, since only it holds
+/// the network.
+pub fn step(words: Vec<str>, now: str) -> Next needs { std.sys.Fs, std.sys.Stdio } {
+    let c: Cli = try { cli.parse_versioned<Cli>("bonto", VERSION, words)? } catch {
+        u => return .Exit(cli.report(u)),
+    }
+    try { run_command(c, now)? } catch {
+        pipeline.Failure { msg } => {
+            std.sys.Stdio.eprintln("bonto: $msg")
+            .Exit(1)
+        }
+    }
+}
+
+/// Serves until the process is stopped. Binds 127.0.0.1 only.
+priv fn serve(move server: endpoint.Server, port: u16, max_body: u64) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
+    let mode = if server.settings.allow_update { "updates allowed" } else { "read-only" }
+    let rules = if server.settings.reason { ", OWL 2 RL rules on" } else { "" }
+    std.sys.Stdio.eprintln("bonto: serving ${server.kg.st.len()} statements at http://127.0.0.1:$port/sparql ($mode$rules)")
+    provide { endpoint.Sparql(move server) } {
+        try {
+            http.serve_with(port, http.ServeOptions { config: http.Config { max_body } }, { _ => .Continue })?
+            0
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("bonto: cannot serve on port $port: $kind")
+                1
+            }
+            http.RouteConflict.Duplicate { .. } => {
+                std.sys.Stdio.eprintln("bonto: two routes of the endpoint are the same")
+                1
+            }
+            _ => {
+                std.sys.Stdio.eprintln("bonto: the routes of the endpoint clash")
+                1
+            }
+        }
+    }
+}
+
+/// Offers the tools on standard input and output until the input ends. Standard output
+/// carries the protocol and nothing else; a problem goes to standard error.
+pub fn converse(kg: pipeline.Kg, move limits: kgmcp.Limits) -> u8 needs { std.sys.Stdio, std.sys.Clock } {
+    try {
+        let session = kgmcp.session()?
+        let runner = mcp.stdio.Runner.new()
+        while runner.next(mut session)? is .Some(event) {
+            limits.now = std.time.format_rfc3339(std.sys.Clock.wall())
+            kgmcp.handle(mut session, kg, limits, move event)
+        }
+        0
+    } catch {
+        mcp.Error { message, .. } => {
+            std.sys.Stdio.eprintln("bonto: $message")
+            1
+        }
+        mcp.stdio.Error { message, .. } => {
+            std.sys.Stdio.eprintln("bonto: $message")
+            1
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        std.sys.Process.ignore_sigpipe()
+        match step(std.os.args(), std.time.format_rfc3339(std.sys.Clock.wall())) {
+            .Exit(code) => code,
+            .Serve { server, port, max_body } => serve(move server, port, max_body),
+            .Tools { kg, limits } => converse(kg, move limits),
+        }
+    }
+}

@@ -1,0 +1,13 @@
+/// `persist`: a quad store kept on disk. The graph is queried in memory; every change is
+/// written to a `kv` database as one atomic batch, and reopening reads it back.
+Package {
+    name: "persist"
+    src: "."
+    caps: [.Fs]
+    deps: [
+        Dep { name: "rdf" },
+        Dep { name: "rdf.io" },
+        Dep { name: "rdf.store" },
+        Dep { name: "kv", source: .Blood, caps: [.Fs] },
+    ]
+}

@@ -1,5 +1,0 @@
-namespace rdf.io
-
-test "rdf.io sees rdf" {
-    assert probe("urn:a")
-}

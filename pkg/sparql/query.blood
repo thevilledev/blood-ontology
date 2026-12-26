@@ -1,0 +1,215 @@
+/// The public face of the query engine.
+namespace sparql
+
+/// What a query returns.
+pub enum Results {
+    /// `SELECT`: the variables in projection order, and one row per solution with `.None`
+    /// where a variable is unbound.
+    Solutions { vars: Vec<str>, rows: Vec<Vec<Option<rdf.Term>>> }
+    /// `ASK`.
+    Boolean(bool)
+    /// `CONSTRUCT` and `DESCRIBE`: triples in the default graph of a new dataset.
+    Graph(rdf.Dataset)
+}
+
+/// Parses and runs a query against a store. `base` resolves relative IRIs until the query
+/// sets its own `BASE`. The store is not changed.
+pub fn query(st: rdf.store.Store, text: str, base: str, options: Options) -> Results fails { rdf.io.SyntaxError, QueryError } {
+    let q = parse_query(text, base)?
+    run_query(st, q, options)?
+}
+
+/// A query's solutions, with what is needed to read them.
+priv struct Solved {
+    plan: Plan
+    run: Run
+    table: Table
+}
+
+/// Translates and evaluates a query up to its solutions. `default_graph`, when given, is the
+/// default graph for a query that names no dataset of its own (the `WITH` of an update).
+priv fn solve(st: rdf.store.Store, q: Query, options: Options, default_graph: Option<rdf.TermId>) -> Solved fails { QueryError } {
+    let terms = terms_over(st.dict)
+    let tr = new_translator()
+    let root = translate_query(mut tr, mut terms, st.dict, q, false)?
+    let plan = std.mem.replace(mut tr.plan, Plan { ops: [], vars: [] })
+    plan.root = root
+    let run = Run {
+        terms,
+        width: plan.vars.len(),
+        base: q.base.clone(),
+        now: options.now.clone(),
+        rng: options.seed | 1,
+        naive: options.naive,
+        max_rows: options.max_rows,
+        default_graphs: [rdf.DEFAULT_GRAPH],
+        union_default: options.union_default,
+        named_graphs: [],
+        matchers: matcher_map(),
+        labels: Map.new(),
+    }
+    if q.default_graphs.len() > 0 || q.named_graphs.len() > 0 {
+        // The query names its dataset. A graph the store does not have is an empty graph.
+        run.union_default = false
+        run.default_graphs = []
+        for name in q.default_graphs {
+            if st.dict.find_iri(name) is .Some(g) && st.has_graph(g) && !run.default_graphs.contains(g) { run.default_graphs.push(g) }
+        }
+        for name in q.named_graphs {
+            if st.dict.find_iri(name) is .Some(g) && st.has_graph(g) && !run.named_graphs.contains(g) { run.named_graphs.push(g) }
+        }
+    } else {
+        run.named_graphs = st.graphs()
+        if default_graph is .Some(g) {
+            run.union_default = false
+            run.default_graphs = [g]
+        }
+    }
+    let table = eval(plan, mut run, st, plan.root)?
+    Solved { plan, run, table }
+}
+
+/// Runs a parsed query.
+pub fn run_query(st: rdf.store.Store, q: Query, options: Options) -> Results fails { QueryError } {
+    let solved = solve(st, q, options, .None)?
+    let plan = solved.plan
+    let run = solved.run
+    let t = solved.table
+    match q.form {
+        .Select => {
+            let scope = names()
+            projected_vars(q, mut scope)
+            let vars: Vec<str> = []
+            let columns: Vec<u64> = []
+            for name in scope.keys_view() {
+                vars.push(name.clone())
+                columns.push(column_of(plan, name))
+            }
+            let rows: Vec<Vec<Option<rdf.Term>>> = []
+            for i in 0..t.rows {
+                let row = row_of(t, i)
+                let cells: Vec<Option<rdf.Term>> = []
+                for c in columns {
+                    let id = if c == NO_ROW { 0 } else { row[c] }
+                    cells.push(if id == 0 { .None } else { term_of(run.terms, st.dict, rdf.TermId { raw: id }) })
+                }
+                rows.push(cells)
+            }
+            .Solutions { vars, rows }
+        }
+        .Ask => .Boolean(t.rows > 0),
+        .Construct => .Graph(construct(plan, mut run, st, q, t)),
+        .Describe => .Graph(describe(plan, run, st, q, t)),
+    }
+}
+
+/// The column of the outermost variable with this name, or `NO_ROW` when no pattern uses it.
+priv fn column_of(plan: Plan, name: str) -> u64 {
+    for i in 0..plan.vars.len() {
+        if plan.vars[i] == name { return i }
+    }
+    NO_ROW
+}
+
+/// Copies a term of the query into the dictionary of a result graph.
+priv fn export(run: Run, st: rdf.store.Store, mut ds: rdf.Dataset, id: u32) -> Option<rdf.TermId> {
+    let t = term_of(run.terms, st.dict, rdf.TermId { raw: id })?
+    .Some(ds.dict.intern(t))
+}
+
+/// The id a template position takes for a row, or 0 when its variable is unbound. A blank
+/// node of the template is a new node for every row.
+priv fn template_value(plan: Plan, mut run: Run, st: rdf.store.Store, n: Node, row: [u32], mut fresh: Map<str, u32>) -> u32 {
+    match n {
+        .Var(name) => {
+            let c = column_of(plan, name)
+            if c == NO_ROW { 0 } else { row[c] }
+        }
+        .Term(t) => {
+            if t is .Blank(label) {
+                if fresh.lookup_str(label) is .Some(id) { return id }
+                let id = fresh_blank(mut run.terms, st.dict).raw
+                fresh.insert(label.clone(), id)
+                return id
+            }
+            intern_term(mut run.terms, st.dict, t).raw
+        }
+    }
+}
+
+/// Fills the template once per solution. A triple with an unbound variable, a literal as
+/// subject, or anything but an IRI as predicate is left out.
+priv fn construct(plan: Plan, mut run: Run, st: rdf.store.Store, q: Query, t: Table) -> rdf.Dataset {
+    let ds = rdf.Dataset.new()
+    for i in 0..t.rows {
+        let row = row_of(t, i)
+        let fresh: Map<str, u32> = Map.new()
+        for tp in q.template {
+            let s = template_value(plan, mut run, st, tp.s, row, mut fresh)
+            let o = template_value(plan, mut run, st, tp.o, row, mut fresh)
+            let p: u32 = match tp.p {
+                .Var(name) => template_value(plan, mut run, st, Node.Var(name.clone()), row, mut fresh),
+                .Link(link) => intern_iri(mut run.terms, st.dict, link).raw,
+                _ => 0,
+            }
+            if s != 0 && p != 0 && o != 0 {
+                let sk = term_kind(run.terms, st.dict, rdf.TermId { raw: s })
+                let pk = term_kind(run.terms, st.dict, rdf.TermId { raw: p })
+                if sk != .Literal && pk == .Iri {
+                    if export(run, st, mut ds, s) is .Some(es) && export(run, st, mut ds, p) is .Some(ep) && export(run, st, mut ds, o) is .Some(eo) {
+                        let _ = ds.insert(rdf.Quad.triple(es, ep, eo))
+                    }
+                }
+            }
+        }
+    }
+    ds
+}
+
+/// `DESCRIBE`: for each resource named or bound, the triples it is the subject of, followed
+/// through blank nodes (its concise bounded description).
+priv fn describe(plan: Plan, run: Run, st: rdf.store.Store, q: Query, t: Table) -> rdf.Dataset {
+    let ds = rdf.Dataset.new()
+    let pending: Vec<u32> = []
+    let targets: Vec<Node> = []
+    if q.star {
+        let scope = names()
+        visible_vars(q.pattern, mut scope)
+        for name in scope.keys_view() { targets.push(.Var(name.clone())) }
+    } else {
+        for n in q.describe { targets.push(n.clone()) }
+    }
+    for n in targets {
+        match n {
+            .Var(name) => {
+                let c = column_of(plan, name)
+                if c != NO_ROW {
+                    for i in 0..t.rows {
+                        let id = row_of(t, i)[c]
+                        if id != 0 { pending.push(id) }
+                    }
+                }
+            }
+            .Term(term) => {
+                if st.dict.find(term) is .Some(id) { pending.push(id.raw) }
+            }
+        }
+    }
+    let seen: Set<u32> = Set.new()
+    while pending.len() > 0 {
+        let next: Vec<u32> = []
+        for id in pending {
+            // Only a term of the store can be the subject of one of its triples.
+            if id < run.terms.base_len && seen.insert(id) {
+                scan_active(run, st, id, 0, 0) { quad =>
+                    if export(run, st, mut ds, quad.s.raw) is .Some(es) && export(run, st, mut ds, quad.p.raw) is .Some(ep) && export(run, st, mut ds, quad.o.raw) is .Some(eo) {
+                        let _ = ds.insert(rdf.Quad.triple(es, ep, eo))
+                    }
+                    if st.dict.is_blank(quad.o) { next.push(quad.o.raw) }
+                }
+            }
+        }
+        pending = next
+    }
+    ds
+}

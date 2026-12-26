@@ -1,0 +1,179 @@
+/// Property paths: `*`, `+`, `?`, alternatives, negated sets, and whatever the translator
+/// could not rewrite to plain triple patterns.
+namespace sparql
+
+/// Extends every row of `seed` by the pairs of nodes the path connects.
+priv fn eval_path(mut run: Run, st: rdf.store.Store, s: Slot, path: CPath, o: Slot, move seed: Table) -> Table fails { QueryError } {
+    let out = empty_table(seed.width)
+    // Every node of the active graph, found the first time both ends are open.
+    let nodes: Vec<u32> = []
+    let have_nodes = false
+    for r in 0..seed.rows {
+        let row = row_of(seed, r)
+        let from = slot_value(s, row)
+        let to = slot_value(o, row)
+        if from != 0 {
+            let reached = walk(run, st, path, from, false)
+            if !(s is .Var(_)) || in_graph(run, st, reached, from) { emit_ends(mut out, row, o, reached, to) }
+        } else if to != 0 {
+            let reached = walk(run, st, path, to, true)
+            if !(o is .Var(_)) || in_graph(run, st, reached, to) { emit_ends(mut out, row, s, reached, 0) }
+        } else {
+            if !have_nodes {
+                nodes = graph_nodes(run, st)
+                have_nodes = true
+            }
+            for n in nodes {
+                let reached = walk(run, st, path, n, false)
+                for end in reached {
+                    let start = out.cells.len()
+                    for v in row { out.cells.push(v) }
+                    if bind(mut out.cells, start, s, rdf.TermId { raw: n }) && bind(mut out.cells, start, o, rdf.TermId { raw: end }) {
+                        out.rows += 1
+                    } else {
+                        out.cells.truncate(start)
+                    }
+                }
+                if run.max_rows > 0 && run.made + out.rows > run.max_rows { fail too_many() }
+            }
+        }
+        if run.max_rows > 0 && run.made + out.rows > run.max_rows { fail too_many() }
+    }
+    out
+}
+
+/// A path of no steps connects a term written in the query to itself, but a variable only
+/// ranges over the nodes of the graph. This is true unless `node` got nowhere but to itself
+/// and is in no triple. `reached` is where the path led from it.
+priv fn in_graph(run: Run, st: rdf.store.Store, reached: [u32], node: u32) -> bool {
+    for end in reached {
+        if end != node { return true }
+    }
+    if reached.len() == 0 { return true }
+    let found = false
+    scan_active(run, st, node, 0, 0) { _ => found = true }
+    if !found {
+        scan_active(run, st, 0, 0, node) { _ => found = true }
+    }
+    found
+}
+
+/// Adds one row per reached node: bound to `open` when `fixed` is 0, kept only when equal to
+/// `fixed` otherwise.
+priv fn emit_ends(mut out: Table, row: [u32], open: Slot, reached: Vec<u32>, fixed: u32) {
+    for end in reached {
+        if fixed != 0 {
+            if end == fixed { push_row(mut out, row) }
+        } else {
+            let start = out.cells.len()
+            for v in row { out.cells.push(v) }
+            if bind(mut out.cells, start, open, rdf.TermId { raw: end }) {
+                out.rows += 1
+            } else {
+                out.cells.truncate(start)
+            }
+        }
+    }
+}
+
+/// Every subject and object of the active graph, each once.
+priv fn graph_nodes(run: Run, st: rdf.store.Store) -> Vec<u32> {
+    let seen: Set<u32> = Set.new()
+    let out: Vec<u32> = []
+    scan_active(run, st, 0, 0, 0) { q =>
+        if seen.insert(q.s.raw) { out.push(q.s.raw) }
+        if seen.insert(q.o.raw) { out.push(q.o.raw) }
+    }
+    out
+}
+
+/// The nodes the path leads to from `node`, or leads from when `back` is set. `*`, `+` and
+/// `?` give each node once; the other forms give one entry per way of getting there.
+priv fn walk(run: Run, st: rdf.store.Store, path: CPath, node: u32, back: bool) -> Vec<u32> {
+    let out: Vec<u32> = []
+    match path {
+        .Link(p) => {
+            if back {
+                scan_active(run, st, 0, p.raw, node) { q => out.push(q.s.raw) }
+            } else {
+                scan_active(run, st, node, p.raw, 0) { q => out.push(q.o.raw) }
+            }
+        }
+        .Inverse(inner) => {
+            out = walk(run, st, inner[0], node, !back)
+        }
+        .Sequence(parts) => {
+            out.push(node)
+            for i in 0..parts.len() {
+                let part = if back { parts[parts.len() - 1 - i] } else { parts[i] }
+                let next: Vec<u32> = []
+                for n in out {
+                    for end in walk(run, st, part, n, back) { next.push(end) }
+                }
+                out = next
+            }
+        }
+        .Alternative(parts) => {
+            for part in parts {
+                for end in walk(run, st, part, node, back) { out.push(end) }
+            }
+        }
+        .ZeroOrMore(inner) => {
+            out = closure(run, st, inner[0], node, back, true)
+        }
+        .OneOrMore(inner) => {
+            out = closure(run, st, inner[0], node, back, false)
+        }
+        .ZeroOrOne(inner) => {
+            let seen: Set<u32> = Set.new()
+            let _ = seen.insert(node)
+            out.push(node)
+            for end in walk(run, st, inner[0], node, back) {
+                if seen.insert(end) { out.push(end) }
+            }
+        }
+        .Negated { forward, backward } => {
+            // `!(:a|^:b)` follows any link but `:a` forwards, and any link but `:b` backwards.
+            let with = if back { backward } else { forward }
+            let against = if back { forward } else { backward }
+            if with.len() > 0 || against.len() == 0 || (forward.len() == 0 && backward.len() == 0) {
+                if !back || forward.len() > 0 || backward.len() == 0 {
+                    scan_active(run, st, node, 0, 0) { q =>
+                        if !with.contains(q.p) { out.push(q.o.raw) }
+                    }
+                }
+            }
+            if against.len() > 0 {
+                scan_active(run, st, 0, 0, node) { q =>
+                    if !against.contains(q.p) { out.push(q.s.raw) }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Every node reachable from `node` by repeating the path, breadth first; `node` itself is
+/// included from the start when `zero` is set, and otherwise only if a walk returns to it.
+priv fn closure(run: Run, st: rdf.store.Store, path: CPath, node: u32, back: bool, zero: bool) -> Vec<u32> {
+    let seen: Set<u32> = Set.new()
+    let out: Vec<u32> = []
+    let frontier: Vec<u32> = [node]
+    if zero {
+        let _ = seen.insert(node)
+        out.push(node)
+    }
+    while frontier.len() > 0 {
+        let next: Vec<u32> = []
+        for n in frontier {
+            for end in walk(run, st, path, n, back) {
+                if seen.insert(end) {
+                    out.push(end)
+                    next.push(end)
+                }
+            }
+        }
+        frontier = next
+    }
+    out
+}

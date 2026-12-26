@@ -1,0 +1,124 @@
+/// Runs the W3C SPARQL 1.1 Update evaluation suites: each test gives a store before, a
+/// request, and the store after.
+namespace sparql
+
+priv const UT: str = "http://www.w3.org/2009/sparql/tests/test-update#"
+priv const RDFS_LABEL: str = "http://www.w3.org/2000/01/rdf-schema#label"
+
+/// A graph of a test's dataset: the file with its triples, and its name (empty for the
+/// default graph).
+priv struct GraphFile {
+    path: str
+    name: str
+}
+
+priv struct UpdateCase {
+    name: str
+    request: str
+    before: Vec<GraphFile>
+    after: Vec<GraphFile>
+}
+
+/// The graphs a `mf:action` or `mf:result` node describes.
+priv fn graph_files(ds: rdf.Dataset, node: rdf.TermId) -> Vec<GraphFile> {
+    let out: Vec<GraphFile> = []
+    for g in objects(ds, node, "${UT}data") { out.push(GraphFile { path: path_of(ds.dict, g), name: "" }) }
+    for g in objects(ds, node, "${UT}graphData") {
+        let labels = objects(ds, g, RDFS_LABEL)
+        if labels.len() > 0 {
+            let label: view str = ds.dict.value(labels[0])
+            out.push(GraphFile { path: first_path(ds, g, "${UT}graph"), name: label.to_owned() })
+        }
+    }
+    out
+}
+
+priv fn load_update_cases(dir: str) -> Vec<UpdateCase> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, rdf.io.SyntaxError } {
+    let manifest = std.sys.Fs.read_text(std.path.join(std.path.join(ROOT, dir), "manifest.ttl"))?
+    let ds = rdf.Dataset.new()
+    let _ = rdf.io.parse_turtle(manifest, "$ROOT_IRI$dir/manifest.ttl", mut ds)?
+    let cases: Vec<UpdateCase> = []
+    let .Some(rdf_type) = ds.dict.find_iri(rdf.vocab.RDF_TYPE) else { return cases }
+    let .Some(class) = ds.dict.find_iri("${MF}UpdateEvaluationTest") else { return cases }
+    for q in ds.quads() {
+        if q.p == rdf_type && q.o == class {
+            let subject: view str = ds.dict.value(q.s)
+            let hash = subject.find("#") ?? 0
+            let name: view str = subject[hash + 1..]
+            let t = UpdateCase { name: name.to_owned(), request: "", before: [], after: [] }
+            for action in objects(ds, q.s, "${MF}action") {
+                t.request = first_path(ds, action, "${UT}request")
+                t.before = graph_files(ds, action)
+            }
+            for result in objects(ds, q.s, "${MF}result") { t.after = graph_files(ds, result) }
+            cases.push(t)
+        }
+    }
+    cases
+}
+
+priv fn fill(mut st: rdf.store.Store, files: [GraphFile]) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, rdf.io.SyntaxError, Skip } {
+    for f in files {
+        let ds = rdf.Dataset.new()
+        parse_data(f.path, mut ds)?
+        let graph = if f.name.len() > 0 { st.dict.iri(f.name) } else { rdf.DEFAULT_GRAPH }
+        let _ = st.add_dataset_into(ds, graph)
+    }
+}
+
+priv fn as_dataset(st: rdf.store.Store) -> rdf.Dataset fails { rdf.io.SyntaxError } {
+    let ds = rdf.Dataset.new()
+    rdf.io.parse_nquads(st.to_nquads(), mut ds)?
+    ds
+}
+
+/// Runs one test. True when the store after the request is the expected one.
+priv fn updates(t: UpdateCase, naive: bool) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, rdf.io.SyntaxError, Skip, QueryError } {
+    let st = rdf.store.Store.new()
+    fill(mut st, t.before)?
+    let text = read_file(t.request)?
+    update(mut st, text, "$ROOT_IRI${t.request}", Options { naive }, [])?
+    let want = rdf.store.Store.new()
+    fill(mut want, t.after)?
+    rdf.isomorphic(as_dataset(st)?, as_dataset(want)?)
+}
+
+priv const UPDATE_DIRS: [str; 11] = ["add", "basic-update", "clear", "copy", "delete", "delete-data", "delete-insert", "delete-where", "drop", "move", "update-silent"]
+
+priv fn run_updates(naive: bool) -> Tally needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, rdf.io.SyntaxError } {
+    let tally = Tally {}
+    for dir in UPDATE_DIRS {
+        for t in load_update_cases("sparql11/$dir")? {
+            tally.ran += 1
+            let ok = try {
+                updates(t, naive)?
+            } catch {
+                Skip { why } => {
+                    tally.skipped.push("$dir/${t.name} ($why)")
+                    true
+                }
+                rdf.io.SyntaxError { line, col, msg } => {
+                    tally.wrong.push("$dir/${t.name} (syntax $line:$col $msg)")
+                    true
+                }
+                QueryError { msg } => {
+                    tally.wrong.push("$dir/${t.name} ($msg)")
+                    true
+                }
+                _ => ?,
+            }
+            if !ok { tally.wrong.push("$dir/${t.name}") }
+        }
+    }
+    tally
+}
+
+@tag("w3c")
+test "W3C SPARQL 1.1 update evaluation suites" {
+    provide { std.sys.Host } {
+        let tally = run_updates(false)?
+        assert std.text.join(tally.wrong, "\n") == ""
+        assert std.text.join(tally.skipped, "\n") == ""
+        assert tally.ran == 94
+    }
+}

@@ -1,0 +1,260 @@
+/// Four tools over one knowledge graph. None of them changes the graph, opens a file or
+/// reaches the network: a tool call reads the graph in memory and answers with text.
+namespace kgmcp
+
+/// Bounds on what one tool call may cost and return.
+pub struct Limits {
+    /// A query that produces more rows than this in all is refused; 0 for no limit.
+    pub max_rows: u64 = 100000
+    /// An answer longer than this many bytes is refused rather than cut short.
+    pub max_bytes: u64 = 262144
+    /// What `NOW()` answers in a query.
+    pub now: str = "1970-01-01T00:00:00Z"
+}
+
+priv const QUERY_SCHEMA: str = "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"A SPARQL 1.1 SELECT, ASK, CONSTRUCT or DESCRIBE query. Declare every prefix it uses.\"},\"format\":{\"type\":\"string\",\"enum\":[\"tsv\",\"csv\",\"json\",\"xml\",\"ttl\",\"nt\"],\"description\":\"How to write the answer. Default: tsv for SELECT and ASK, ttl for CONSTRUCT and DESCRIBE.\"}},\"required\":[\"query\"],\"additionalProperties\":false}"
+priv const DESCRIBE_SCHEMA: str = "{\"type\":\"object\",\"properties\":{\"iri\":{\"type\":\"string\",\"description\":\"The resource: an absolute IRI, with or without angle brackets, or a prefixed name the graph declares.\"}},\"required\":[\"iri\"],\"additionalProperties\":false}"
+priv const SUMMARY_SCHEMA: str = "{\"type\":\"object\",\"properties\":{\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":500,\"description\":\"How many classes and how many properties to list, most used first. Default 40.\"}},\"additionalProperties\":false}"
+priv const EXPLAIN_SCHEMA: str = "{\"type\":\"object\",\"properties\":{\"triple\":{\"type\":\"string\",\"description\":\"One triple written the Turtle way, for example: ex:rex a ex:Animal\"}},\"required\":[\"triple\"],\"additionalProperties\":false}"
+
+priv fn tool(name: str, description: str, schema: str) -> mcp.Tool fails { mcp.Error } {
+    mcp.Tool.new(name.clone(), description.clone(), mcp.Schema.parse(schema)?).with_annotations(mcp.Tool.Annotations { read_only_hint: .Some(true), open_world_hint: .Some(false) })
+}
+
+/// The tools this server offers.
+pub fn catalog() -> mcp.Catalog fails { mcp.Error } {
+    mcp.Catalog.new(tools: [
+        tool("sparql_query", "Answer a SPARQL 1.1 query over the knowledge graph. Read-only: updates are refused. The query sees every graph, stated and inferred triples alike; inferred triples are in the graph <urn:blood-ontology:inferred>. Call schema_summary first for the prefixes, classes and properties.", QUERY_SCHEMA)?,
+        tool("describe", "Everything the graph says about one resource, as Turtle, followed by the properties that point at it and how often.", DESCRIBE_SCHEMA)?,
+        tool("schema_summary", "What is in the graph: statement counts, graphs, prefixes ready to paste into a query, the classes with their instance counts and the properties with their statement counts, each with how many are stated rather than inferred, and whether the graph is consistent.", SUMMARY_SCHEMA)?,
+        tool("explain_inference", "Why an inferred triple holds: the OWL 2 RL rules that derived it and the stated triples they started from, as an indented tree.", EXPLAIN_SCHEMA)?,
+    ])?
+}
+
+/// A session that offers the tools.
+pub fn session() -> mcp.Session fails { mcp.Error } {
+    let config = mcp.Session.Config.new("bonto", "0.1.0")
+    config.instructions = .Some("A read-only RDF knowledge graph with OWL 2 RL inference. Start with schema_summary, then query with sparql_query.")
+    mcp.Session.new(move config, catalog()?)?
+}
+
+priv fn bad(msg: str) -> pipeline.Failure {
+    pipeline.Failure { msg: msg.clone() }
+}
+
+/// A text argument; `.None` when it is absent.
+priv fn text_of(args: std.json.Value, key: str) -> Option<str> fails { pipeline.Failure } {
+    let .Some(value) = args.get_view(key) else { return .None }
+    let .Some(text) = value.as_str() else { fail bad("`$key` must be a string") }
+    .Some(text)
+}
+
+priv fn required_text(args: std.json.Value, key: str) -> str fails { pipeline.Failure } {
+    text_of(args, key)? ?? fail bad("the `$key` argument is missing")
+}
+
+priv fn limits_of(l: Limits) -> sparql.Options {
+    sparql.Options { now: l.now.clone(), union_default: true, max_rows: l.max_rows }
+}
+
+priv fn query_tool(kg: pipeline.Kg, limits: Limits, args: std.json.Value) -> str fails { pipeline.Failure } {
+    let text = required_text(args, "query")?
+    let wanted: Option<pipeline.ResultFormat> = match text_of(args, "format")? {
+        .Some(name) => .Some(pipeline.result_format_named(name) ?? fail bad("`format` is one of tsv, csv, json, xml, ttl, nt")),
+        .None => .None,
+    }
+    let answer = kg.query(text, "query", "", limits_of(limits))?
+    let format: pipeline.ResultFormat = wanted ?? if answer is .Graph(_) { .Turtle } else { .Tsv }
+    pipeline.render(answer, format, kg.prefixes)?
+}
+
+priv fn describe_tool(kg: pipeline.Kg, limits: Limits, args: std.json.Value) -> str fails { pipeline.Failure } {
+    let target = kg.find_iri(required_text(args, "iri")?)?
+    let options = limits_of(limits)
+    let about = kg.query("DESCRIBE <$target>", "describe", "", options)?
+    let said: u64 = match about {
+        .Graph(ds) => ds.len(),
+        _ => 0,
+    }
+    let pointing = kg.query("SELECT ?property (COUNT(*) AS ?statements) WHERE { ?s ?property <$target> } GROUP BY ?property ORDER BY DESC(?statements) ?property LIMIT 100", "describe", "", options)?
+    let pointed: u64 = match pointing {
+        .Solutions { rows, .. } => rows.len(),
+        _ => 0,
+    }
+    if said == 0 && pointed == 0 { fail bad("the graph says nothing about <$target>") }
+    let out: str = if said == 0 { "# No statements have <$target> as their subject.\n" } else { pipeline.render(about, .Turtle, kg.prefixes)? }
+    if pointed > 0 {
+        out.push("\n# Statements that point at <$target>, by property:\n")
+        let table = pipeline.render(pointing, .Tsv, kg.prefixes)?
+        for line in table.split("\n") {
+            if line.len() > 0 { out.push("# $line\n") }
+        }
+    }
+    out
+}
+
+/// A name, how often it was counted, and how many of those were stated rather than inferred.
+priv struct Tally {
+    name: str
+    count: u64
+    stated: u64 = 0
+}
+
+@derive(Copy)
+priv struct Count {
+    all: u64 = 0
+    stated: u64 = 0
+}
+
+/// The `limit` most counted, most first, names in order on a tie, as lines of the name, the
+/// count and, when `with_stated`, the stated part of it, tab-separated.
+priv fn top(mut tallies: Vec<Tally>, limit: u64, with_stated: bool, mut out: str) {
+    tallies.sort_by({ a, b => if a.count != b.count { b.count.cmp(a.count) } else { a.name.cmp(b.name) } })
+    for i in 0..tallies.len() {
+        if i >= limit {
+            out.push("... and ${tallies.len() - limit} more\n")
+            break
+        }
+        out.push("${tallies[i].name}\t${tallies[i].count}")
+        if with_stated { out.push("\t${tallies[i].stated}") }
+        out.push("\n")
+    }
+}
+
+priv fn tallies_of(kg: pipeline.Kg, counts: std.Map<u32, Count>) -> Vec<Tally> {
+    let out: Vec<Tally> = []
+    for (id, c) in counts.entries() { out.push(Tally { name: kg.show(rdf.TermId { raw: id }), count: c.all, stated: c.stated }) }
+    out
+}
+
+priv fn bump(mut counts: std.Map<u32, Count>, id: u32, stated: bool) {
+    let c = counts.get(id) ?? Count {}
+    counts.insert(id, Count { all: c.all + 1, stated: c.stated + if stated { 1 } else { 0 } })
+}
+
+priv const BUILT_IN: [str; 4] = ["http://www.w3.org/1999/02/22-rdf-syntax-ns#", "http://www.w3.org/2000/01/rdf-schema#", "http://www.w3.org/2002/07/owl#", "http://www.w3.org/2001/XMLSchema#"]
+
+/// Whether a term belongs to the RDF, RDFS, OWL or XSD vocabulary. The rules infer many
+/// facts about those terms themselves, which say nothing about the data.
+priv fn built_in(kg: pipeline.Kg, id: rdf.TermId) -> bool {
+    if kg.st.dict.term(id) is .Some(.Iri(name)) {
+        for ns in BUILT_IN {
+            if name.starts_with(ns) { return true }
+        }
+    }
+    false
+}
+
+priv fn summary_tool(kg: pipeline.Kg, args: std.json.Value) -> str fails { pipeline.Failure } {
+    let limit: u64 = match args.get_view("limit") {
+        .Some(value) => value.as_u64() ?? fail bad("`limit` must be a whole number from 1 to 500"),
+        .None => 40,
+    }
+    if limit < 1 || limit > 500 { fail bad("`limit` must be a whole number from 1 to 500") }
+
+    let inferred_graph = kg.st.dict.find_iri(kg.inferred_graph)
+    let type_id = kg.st.dict.find_iri(rdf.vocab.RDF_TYPE)
+    let per_graph: std.Map<u32, u64> = std.Map.new()
+    let per_property: std.Map<u32, Count> = std.Map.new()
+    let per_class: std.Map<u32, Count> = std.Map.new()
+    // An instance counts once for a class, and a statement once for a property, however
+    // many graphs say so. Stated graphs are walked first, so a statement that is both
+    // stated and inferred counts as stated.
+    let seen: std.Set<(u32, u32, u32)> = std.Set.new()
+    let inferred: u64 = 0
+    let quads = kg.st.matching(rdf.store.Pattern {})
+    for pass in 0..2 {
+        for q in quads {
+            let is_inferred = match inferred_graph {
+                .Some(g) => g == q.g,
+                .None => false,
+            }
+            if is_inferred != (pass == 1) { continue }
+            per_graph.insert(q.g.raw, (per_graph.get(q.g.raw) ?? 0) + 1)
+            if is_inferred { inferred += 1 }
+            if built_in(kg, q.s) || !seen.insert((q.s.raw, q.p.raw, q.o.raw)) { continue }
+            bump(mut per_property, q.p.raw, !is_inferred)
+            if type_id is .Some(t) {
+                if t == q.p { bump(mut per_class, q.o.raw, !is_inferred) }
+            }
+        }
+    }
+
+    let total = kg.st.len()
+    let out: str = "statements: $total (${total - inferred} stated, $inferred inferred)\n"
+    let verdict = kg.consistency()
+    if verdict.len() == 0 {
+        out.push("consistency: not checked, the rules have not run\n")
+    } else {
+        out.push("consistency: $verdict")
+    }
+
+    out.push("\ngraphs (statements):\n")
+    let graphs: Vec<Tally> = []
+    for (id, count) in per_graph.entries() {
+        graphs.push(Tally { name: if id == rdf.DEFAULT_GRAPH.raw { "the default graph" } else { kg.show(rdf.TermId { raw: id }) }, count })
+    }
+    top(mut graphs, 500, false, mut out)
+
+    out.push("\nprefixes:\n")
+    let names = kg.prefixes.names()
+    let iris = kg.prefixes.iris()
+    for i in 0..names.len() { out.push("PREFIX ${names[i]}: <${iris[i]}>\n") }
+    if names.len() == 0 { out.push("none declared\n") }
+
+    out.push("\nclasses (instances, of which stated):\n")
+    let classes = tallies_of(kg, per_class)
+    if classes.len() == 0 { out.push("none\n") }
+    top(mut classes, limit, true, mut out)
+    out.push("\nproperties (statements, of which stated):\n")
+    let properties = tallies_of(kg, per_property)
+    if properties.len() == 0 { out.push("none\n") }
+    top(mut properties, limit, true, mut out)
+    out.push("\nTerms of the RDF, RDFS, OWL and XSD vocabularies are not counted as subjects.\n")
+    out
+}
+
+priv fn explain_tool(kg: pipeline.Kg, args: std.json.Value) -> str fails { pipeline.Failure } {
+    let text = required_text(args, "triple")?
+    if kg.report is .None { fail bad("nothing is inferred: the server was started without reasoning") }
+    kg.explain(kg.find_triple(text, "")?)?
+}
+
+/// Runs one tool. Whatever is wrong with the call comes back as an error result with a line
+/// of text saying what; nothing here fails or traps.
+pub fn call(kg: pipeline.Kg, limits: Limits, name: str, arguments: str) -> mcp.Tool.Result {
+    let answer: str = try {
+        let raw: str = if arguments.trim().len() == 0 { "{}" } else { arguments.clone() }
+        let args = std.json.Value.parse(raw)?
+        if !args.is_object() { fail bad("the arguments must be a JSON object") }
+        if name == "sparql_query" {
+            query_tool(kg, limits, args)?
+        } else if name == "describe" {
+            describe_tool(kg, limits, args)?
+        } else if name == "schema_summary" {
+            summary_tool(kg, args)?
+        } else if name == "explain_inference" {
+            explain_tool(kg, args)?
+        } else {
+            fail bad("there is no tool `$name`: the tools are sparql_query, describe, schema_summary and explain_inference")
+        }
+    } catch {
+        pipeline.Failure { msg } => return mcp.Tool.Result.error(msg),
+        std.json.Bad { .. } => return mcp.Tool.Result.error("the arguments are not JSON"),
+    }
+    if limits.max_bytes > 0 && answer.len() > limits.max_bytes {
+        return mcp.Tool.Result.error("the answer is ${answer.len()} bytes, more than the ${limits.max_bytes} this server sends: ask for less, for example with LIMIT")
+    }
+    mcp.Tool.Result.text(answer)
+}
+
+/// Handles one event of a session: a tool call is run and replied to; nothing else needs
+/// an answer from here.
+pub fn handle(mut session: mcp.Session, kg: pipeline.Kg, limits: Limits, move event: mcp.Event) {
+    match move event {
+        .CallTool(request) => {
+            let _ = session.reply_tool(request.id, call(kg, limits, request.name, request.arguments_raw))
+        }
+        _ => ()
+    }
+}

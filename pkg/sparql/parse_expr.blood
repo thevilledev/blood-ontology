@@ -1,0 +1,312 @@
+/// The expression half of the parser.
+namespace sparql
+
+priv fn call2(f: Func, move a: Expr, move b: Expr) -> Expr { .Call { f, args: [a, b] } }
+
+/// Counts one more operator of a chain such as `a + b + c`. Each makes the expression tree
+/// one level deeper, so it uses up nesting depth like a bracket does; `grown` remembers how
+/// much to give back once the chain ends.
+priv fn grow(mut p: Parser, mut grown: u64) fails { rdf.io.SyntaxError } {
+    enter(mut p)?
+    grown += 1
+}
+
+/// `Expression`: the `||` level, the loosest.
+priv fn expression(mut p: Parser) -> Expr fails { rdf.io.SyntaxError } {
+    enter(mut p)?
+    let left = and_expression(mut p)?
+    let grown: u64 = 0
+    while take_punct(mut p, "||") {
+        grow(mut p, mut grown)?
+        let right = and_expression(mut p)?
+        left = call2(.Or, move left, move right)
+    }
+    p.depth -= 1 + grown
+    left
+}
+
+priv fn and_expression(mut p: Parser) -> Expr fails { rdf.io.SyntaxError } {
+    let left = relational(mut p)?
+    let grown: u64 = 0
+    while take_punct(mut p, "&&") {
+        grow(mut p, mut grown)?
+        let right = relational(mut p)?
+        left = call2(.And, move left, move right)
+    }
+    p.depth -= grown
+    left
+}
+
+priv fn relational(mut p: Parser) -> Expr fails { rdf.io.SyntaxError } {
+    let left = additive(mut p)?
+    let f: Func = .Or
+    if at_punct(p, "=") {
+        f = .Eq
+    } else if at_punct(p, "!=") {
+        f = .Ne
+    } else if at_punct(p, "<") {
+        f = .Lt
+    } else if at_punct(p, ">") {
+        f = .Gt
+    } else if at_punct(p, "<=") {
+        f = .Le
+    } else if at_punct(p, ">=") {
+        f = .Ge
+    }
+    if f != .Or {
+        advance(mut p)
+        let right = additive(mut p)?
+        return call2(f, move left, move right)
+    }
+    let negated = at_word(p, "NOT")
+    if negated || at_word(p, "IN") {
+        if negated {
+            advance(mut p)
+            if !at_word(p, "IN") { fail syntax(p, "expected IN after NOT") }
+        }
+        advance(mut p)
+        let args: Vec<Expr> = [left]
+        expect_punct(mut p, "(")?
+        if !at_punct(p, ")") {
+            loop {
+                args.push(expression(mut p)?)
+                if !take_punct(mut p, ",") { break }
+            }
+        }
+        expect_punct(mut p, ")")?
+        return .Call { f: if negated { .NotIn } else { .In }, args }
+    }
+    left
+}
+
+priv fn additive(mut p: Parser) -> Expr fails { rdf.io.SyntaxError } {
+    let left = multiplicative(mut p)?
+    let grown: u64 = 0
+    loop {
+        if take_punct(mut p, "+") {
+            grow(mut p, mut grown)?
+            let right = multiplicative(mut p)?
+            left = call2(.Add, move left, move right)
+        } else if take_punct(mut p, "-") {
+            grow(mut p, mut grown)?
+            let right = multiplicative(mut p)?
+            left = call2(.Sub, move left, move right)
+        } else if (kind(p) == .Integer || kind(p) == .Decimal || kind(p) == .Double) && p.tokens[p.pos].signed {
+            grow(mut p, mut grown)?
+            // `?a -1` reads as a signed number; here it means subtraction.
+            let k = kind(p)
+            let datatype = if k == .Integer { XSD_INTEGER } else if k == .Decimal { XSD_DECIMAL } else { XSD_DOUBLE }
+            let lexical: str = p.tokens[p.pos].text[1..].clone()
+            let minus = p.tokens[p.pos].text.byte(0) == '-'
+            let right: Expr = .Term(rdf.Term.typed(lexical, datatype))
+            advance(mut p)
+            loop {
+                if take_punct(mut p, "*") {
+                    grow(mut p, mut grown)?
+                    let more = unary(mut p)?
+                    right = call2(.Mul, move right, move more)
+                } else if take_punct(mut p, "/") {
+                    grow(mut p, mut grown)?
+                    let more = unary(mut p)?
+                    right = call2(.Div, move right, move more)
+                } else {
+                    break
+                }
+            }
+            left = call2(if minus { .Sub } else { .Add }, move left, move right)
+        } else {
+            break
+        }
+    }
+    p.depth -= grown
+    left
+}
+
+priv fn multiplicative(mut p: Parser) -> Expr fails { rdf.io.SyntaxError } {
+    let left = unary(mut p)?
+    let grown: u64 = 0
+    loop {
+        if take_punct(mut p, "*") {
+            grow(mut p, mut grown)?
+            let right = unary(mut p)?
+            left = call2(.Mul, move left, move right)
+        } else if take_punct(mut p, "/") {
+            grow(mut p, mut grown)?
+            let right = unary(mut p)?
+            left = call2(.Div, move left, move right)
+        } else {
+            break
+        }
+    }
+    p.depth -= grown
+    left
+}
+
+priv fn unary(mut p: Parser) -> Expr fails { rdf.io.SyntaxError } {
+    if take_punct(mut p, "!") { return .Call { f: .Not, args: [primary(mut p)?] } }
+    if take_punct(mut p, "+") { return .Call { f: .Pos, args: [primary(mut p)?] } }
+    if take_punct(mut p, "-") { return .Call { f: .Neg, args: [primary(mut p)?] } }
+    primary(mut p)?
+}
+
+/// True when a built-in call, an aggregate or a function call by IRI starts here.
+priv fn call_starts(p: Parser) -> bool {
+    let k = kind(p)
+    if k == .Iri || k == .PName { return true }
+    // The clauses that can follow a list of expressions and open with a bracket themselves.
+    if at_word(p, "HAVING") || at_word(p, "VALUES") { return false }
+    k == .Word && !at_word(p, "true") && !at_word(p, "false") && p.tokens[p.pos + 1].kind == .Punct && p.tokens[p.pos + 1].text == "(" || at_word(p, "NOT") || at_word(p, "EXISTS")
+}
+
+priv fn primary(mut p: Parser) -> Expr fails { rdf.io.SyntaxError } {
+    let k = kind(p)
+    if take_punct(mut p, "(") {
+        let inner = expression(mut p)?
+        expect_punct(mut p, ")")?
+        return inner
+    }
+    if k == .Var { return .Var(var_name(mut p)?) }
+    if literal_starts(p) { return .Term(literal(mut p)?) }
+    if k == .Iri || k == .PName {
+        let name = iri_ref(mut p)?
+        if !at_punct(p, "(") { return .Term(.Iri(name)) }
+        advance(mut p)
+        let args: Vec<Expr> = []
+        if !at_punct(p, ")") {
+            // The grammar allows DISTINCT here for aggregates named by IRI; none are defined.
+            let _ = take_word(mut p, "DISTINCT")
+            loop {
+                args.push(expression(mut p)?)
+                if !take_punct(mut p, ",") { break }
+            }
+        }
+        expect_punct(mut p, ")")?
+        return .Function { iri: name, args }
+    }
+    if k == .Word { return word_call(mut p)? }
+    fail syntax(p, "expected an expression")
+}
+
+/// What a built-in name means and how many arguments it takes.
+priv struct Builtin {
+    name: str
+    f: Func
+    least: u64
+    most: u64
+}
+
+priv const MANY: u64 = 1_000_000
+
+priv const BUILTINS: [Builtin; 52] = [
+    Builtin { name: "STR", f: .Str, least: 1, most: 1 },
+    Builtin { name: "LANG", f: .Lang, least: 1, most: 1 },
+    Builtin { name: "LANGMATCHES", f: .LangMatches, least: 2, most: 2 },
+    Builtin { name: "DATATYPE", f: .Datatype, least: 1, most: 1 },
+    Builtin { name: "BOUND", f: .Bound, least: 1, most: 1 },
+    Builtin { name: "IRI", f: .Iri, least: 1, most: 1 },
+    Builtin { name: "URI", f: .Iri, least: 1, most: 1 },
+    Builtin { name: "BNODE", f: .BNode, least: 0, most: 1 },
+    Builtin { name: "RAND", f: .Rand, least: 0, most: 0 },
+    Builtin { name: "ABS", f: .Abs, least: 1, most: 1 },
+    Builtin { name: "CEIL", f: .Ceil, least: 1, most: 1 },
+    Builtin { name: "FLOOR", f: .Floor, least: 1, most: 1 },
+    Builtin { name: "ROUND", f: .Round, least: 1, most: 1 },
+    Builtin { name: "CONCAT", f: .Concat, least: 0, most: MANY },
+    Builtin { name: "SUBSTR", f: .Substr, least: 2, most: 3 },
+    Builtin { name: "STRLEN", f: .StrLen, least: 1, most: 1 },
+    Builtin { name: "REPLACE", f: .Replace, least: 3, most: 4 },
+    Builtin { name: "UCASE", f: .UCase, least: 1, most: 1 },
+    Builtin { name: "LCASE", f: .LCase, least: 1, most: 1 },
+    Builtin { name: "ENCODE_FOR_URI", f: .EncodeForUri, least: 1, most: 1 },
+    Builtin { name: "CONTAINS", f: .Contains, least: 2, most: 2 },
+    Builtin { name: "STRSTARTS", f: .StrStarts, least: 2, most: 2 },
+    Builtin { name: "STRENDS", f: .StrEnds, least: 2, most: 2 },
+    Builtin { name: "STRBEFORE", f: .StrBefore, least: 2, most: 2 },
+    Builtin { name: "STRAFTER", f: .StrAfter, least: 2, most: 2 },
+    Builtin { name: "YEAR", f: .Year, least: 1, most: 1 },
+    Builtin { name: "MONTH", f: .Month, least: 1, most: 1 },
+    Builtin { name: "DAY", f: .Day, least: 1, most: 1 },
+    Builtin { name: "HOURS", f: .Hours, least: 1, most: 1 },
+    Builtin { name: "MINUTES", f: .Minutes, least: 1, most: 1 },
+    Builtin { name: "SECONDS", f: .Seconds, least: 1, most: 1 },
+    Builtin { name: "TIMEZONE", f: .Timezone, least: 1, most: 1 },
+    Builtin { name: "TZ", f: .Tz, least: 1, most: 1 },
+    Builtin { name: "NOW", f: .Now, least: 0, most: 0 },
+    Builtin { name: "UUID", f: .Uuid, least: 0, most: 0 },
+    Builtin { name: "STRUUID", f: .StrUuid, least: 0, most: 0 },
+    Builtin { name: "MD5", f: .Md5, least: 1, most: 1 },
+    Builtin { name: "SHA1", f: .Sha1, least: 1, most: 1 },
+    Builtin { name: "SHA256", f: .Sha256, least: 1, most: 1 },
+    Builtin { name: "SHA384", f: .Sha384, least: 1, most: 1 },
+    Builtin { name: "SHA512", f: .Sha512, least: 1, most: 1 },
+    Builtin { name: "COALESCE", f: .Coalesce, least: 0, most: MANY },
+    Builtin { name: "IF", f: .If, least: 3, most: 3 },
+    Builtin { name: "STRLANG", f: .StrLang, least: 2, most: 2 },
+    Builtin { name: "STRDT", f: .StrDt, least: 2, most: 2 },
+    Builtin { name: "SAMETERM", f: .SameTerm, least: 2, most: 2 },
+    Builtin { name: "ISIRI", f: .IsIri, least: 1, most: 1 },
+    Builtin { name: "ISURI", f: .IsIri, least: 1, most: 1 },
+    Builtin { name: "ISBLANK", f: .IsBlank, least: 1, most: 1 },
+    Builtin { name: "ISLITERAL", f: .IsLiteral, least: 1, most: 1 },
+    Builtin { name: "ISNUMERIC", f: .IsNumeric, least: 1, most: 1 },
+    Builtin { name: "REGEX", f: .Regex, least: 2, most: 3 },
+]
+
+/// A call that starts with a keyword: `EXISTS`, an aggregate or a built-in function.
+priv fn word_call(mut p: Parser) -> Expr fails { rdf.io.SyntaxError } {
+    if take_word(mut p, "NOT") {
+        expect_word(mut p, "EXISTS")?
+        return .Exists { pattern: group_graph_pattern(mut p)?, negated: true }
+    }
+    if take_word(mut p, "EXISTS") { return .Exists { pattern: group_graph_pattern(mut p)?, negated: false } }
+    let name = std.text.ascii_upper_str(p.tokens[p.pos].text)
+    let agg: Option<Agg> = match name {
+        "COUNT" => .Some(.Count),
+        "SUM" => .Some(.Sum),
+        "MIN" => .Some(.Min),
+        "MAX" => .Some(.Max),
+        "AVG" => .Some(.Avg),
+        "SAMPLE" => .Some(.Sample),
+        "GROUP_CONCAT" => .Some(.GroupConcat),
+        _ => .None,
+    }
+    if agg is .Some(which) {
+        advance(mut p)
+        expect_punct(mut p, "(")?
+        let distinct = take_word(mut p, "DISTINCT")
+        let arg: Vec<Expr> = []
+        if which == .Count && take_punct(mut p, "*") {
+            // COUNT(*) has no argument.
+        } else {
+            arg.push(expression(mut p)?)
+        }
+        let separator: str = " "
+        if which == .GroupConcat && take_punct(mut p, ";") {
+            expect_word(mut p, "SEPARATOR")?
+            expect_punct(mut p, "=")?
+            if kind(p) != .String { fail syntax(p, "expected a string after SEPARATOR =") }
+            separator = p.tokens[p.pos].text.clone()
+            advance(mut p)
+        }
+        expect_punct(mut p, ")")?
+        return .Aggregate { kind: which, distinct, arg, separator }
+    }
+    for b in BUILTINS {
+        if b.name == name {
+            advance(mut p)
+            expect_punct(mut p, "(")?
+            let args: Vec<Expr> = []
+            if !at_punct(p, ")") {
+                loop {
+                    args.push(expression(mut p)?)
+                    if !take_punct(mut p, ",") { break }
+                }
+            }
+            if args.len() < b.least || args.len() > b.most { fail syntax(p, "wrong number of arguments for ${b.name}") }
+            expect_punct(mut p, ")")?
+            if b.f == .Bound && !(args[0] is .Var(_)) { fail syntax(p, "BOUND takes a variable") }
+            return .Call { f: b.f, args }
+        }
+    }
+    fail syntax(p, "unknown function")
+}

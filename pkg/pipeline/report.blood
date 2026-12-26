@@ -1,0 +1,164 @@
+/// What the reasoner found, as text: contradictions, and how a triple came about.
+namespace pipeline
+
+/// One term the way Turtle writes it, shortened with the graph's prefixes.
+pub fn Kg.show(kg: Kg, id: rdf.TermId) -> str {
+    let out: str = ""
+    rdf.io.push_turtle_term(mut out, kg.st.dict, kg.prefixes, id)
+    out
+}
+
+/// A triple as one Turtle statement without the final dot, `rdf:type` written `a`.
+pub fn Kg.show_triple(kg: Kg, t: owlrl.Triple) -> str {
+    let p = rdf.TermId { raw: t.p }
+    let verb = if kg.st.dict.is_iri(p) && kg.st.dict.value(p) == rdf.vocab.RDF_TYPE { "a" } else { kg.show(p) }
+    "${kg.show(rdf.TermId { raw: t.s })} $verb ${kg.show(rdf.TermId { raw: t.o })}"
+}
+
+/// The consistency report of the last run of the rules: the line `consistent`, or a count
+/// and then each contradiction as the rule that found it and the triples that make it.
+/// Contradictions are sorted, so the same data always gives the same text. Empty before
+/// any run.
+pub fn Kg.consistency(kg: Kg) -> str {
+    let .Some(report) = kg.report else { return "" }
+    if report.clashes.len() == 0 { return "consistent\n" }
+    let blocks: Vec<str> = []
+    for c in report.clashes {
+        let lines: Vec<str> = []
+        for t in c.premises { lines.push("  ${kg.show_triple(t)} .\n") }
+        lines.sort()
+        let block: str = "${c.rule}\n"
+        for line in lines { block.push(line) }
+        blocks.push(block)
+    }
+    blocks.sort()
+    let out: str = if blocks.len() == 1 { "1 contradiction\n" } else { "${blocks.len()} contradictions\n" }
+    for block in blocks {
+        out.push("\n")
+        out.push(block)
+    }
+    out
+}
+
+/// Reads a triple written the Turtle way, such as `ex:rex a ex:Dog`, with the graph's
+/// prefixes and those in `PREFIXES` below, and finds its terms in the graph. Fails when
+/// the text is not one triple or names a term the graph does not hold.
+pub fn Kg.find_triple(kg: Kg, text: str, base: str) -> owlrl.Triple fails { Failure } {
+    let doc = prefix_lines(kg)
+    doc.push(text.trim())
+    if !text.trim().ends_with(".") { doc.push(" .") }
+    let ds = rdf.Dataset.new()
+    let _ = try { rdf.io.parse_turtle(doc, base, mut ds)? } catch {
+        rdf.io.SyntaxError { msg, .. } => fail Failure { msg: "not a triple: $msg" },
+    }
+    if ds.len() != 1 { fail Failure { msg: "expected one triple, found ${ds.len()}" } }
+    let q = ds.quads()[0]
+    let ids: Vec<u32> = []
+    for id in [q.s, q.p, q.o] {
+        let found: Option<rdf.TermId> = match ds.dict.term(id) {
+            .Some(t) => kg.st.dict.find(t),
+            .None => .None,
+        }
+        let .Some(known) = found else {
+            let shown: str = ""
+            rdf.io.push_term(mut shown, ds.dict, id)
+            fail Failure { msg: "the graph has no term $shown" }
+        }
+        ids.push(known.raw)
+    }
+    owlrl.Triple { s: ids[0], p: ids[1], o: ids[2] }
+}
+
+/// Turtle declarations of the graph's prefixes and of the common ones below.
+priv fn prefix_lines(kg: Kg) -> str {
+    let doc: str = ""
+    let names = kg.prefixes.names()
+    let iris = kg.prefixes.iris()
+    for i in 0..names.len() { doc.push("@prefix ${names[i]}: <${iris[i]}> .\n") }
+    for i in 0..COMMON_NAMES.len() {
+        if kg.prefixes.get(COMMON_NAMES[i]) is .None { doc.push("@prefix ${COMMON_NAMES[i]}: <${COMMON_IRIS[i]}> .\n") }
+    }
+    doc
+}
+
+/// The absolute IRI a name stands for: `<http://e/rex>`, `http://e/rex`, or a prefixed name
+/// such as `ex:rex` read with the graph's prefixes and the common ones. A declared prefix
+/// wins over reading the text as an IRI with that scheme. The result can be written between
+/// angle brackets as it is.
+pub fn Kg.find_iri(kg: Kg, text: str) -> str fails { Failure } {
+    let name = text.trim()
+    if name.len() == 0 { fail Failure { msg: "expected an IRI or a prefixed name" } }
+    let doc = prefix_lines(kg)
+    doc.push("<urn:x:s> <urn:x:p> $name .")
+    let ds = rdf.Dataset.new()
+    let read: bool = try {
+        let _ = rdf.io.parse_turtle(doc, "", mut ds)?
+        true
+    } catch {
+        rdf.io.SyntaxError { .. } => false,
+    }
+    if read && ds.len() == 1 {
+        if ds.dict.term(ds.quads()[0].o) is .Some(.Iri(found)) {
+            if iri.is_writable(found) { return found.clone() }
+        }
+    }
+    // Not Turtle for one IRI: perhaps an IRI written bare.
+    if iri.is_writable(name) { return name.clone() }
+    fail Failure { msg: "`$name` is not an IRI or a prefixed name the graph knows" }
+}
+
+/// Prefixes understood when reading a triple, unless the graph declares the name itself.
+priv const COMMON_NAMES: [str; 4] = ["rdf", "rdfs", "owl", "xsd"]
+priv const COMMON_IRIS: [str; 4] = [
+    "http://www.w3.org/1999/02/22-rdf-syntax-ns#", "http://www.w3.org/2000/01/rdf-schema#", "http://www.w3.org/2002/07/owl#", "http://www.w3.org/2001/XMLSchema#",
+]
+
+/// The most lines an explanation runs to before it is cut short.
+priv const MAX_EXPLAIN_LINES: u64 = 400
+
+/// Whether a triple is stated: held in a graph other than the inferred one.
+priv fn is_stated(kg: Kg, t: owlrl.Triple) -> bool {
+    let inferred = kg.st.dict.find_iri(kg.inferred_graph)
+    for q in kg.st.matching(rdf.store.Pattern { s: .Some(rdf.TermId { raw: t.s }), p: .Some(rdf.TermId { raw: t.p }), o: .Some(rdf.TermId { raw: t.o }) }) {
+        if inferred is .Some(g) && q.g == g { continue }
+        return true
+    }
+    false
+}
+
+priv fn explain_into(kg: Kg, report: owlrl.Report, t: owlrl.Triple, depth: u64, mut lines: Vec<str>) {
+    if lines.len() >= MAX_EXPLAIN_LINES { return }
+    let line: str = ""
+    for _ in 0..depth { line.push("  ") }
+    line.push(kg.show_triple(t))
+    if is_stated(kg, t) {
+        line.push("   [stated]")
+        lines.push(line)
+        return
+    }
+    let .Some(d) = report.why(t) else {
+        line.push("   [not known]")
+        lines.push(line)
+        return
+    }
+    line.push("   [${d.rule}]")
+    lines.push(line)
+    for p in d.premises { explain_into(kg, report, p, depth + 1, mut lines) }
+}
+
+/// How a triple came about, as an indented tree: each line a triple and, in brackets, the
+/// rule that gave it or `stated`; under an inferred triple, the triples the rule used. Needs
+/// a run of the rules with `Reasoning.explain` on.
+pub fn Kg.explain(kg: Kg, t: owlrl.Triple) -> str fails { Failure } {
+    let .Some(report) = kg.report else { fail Failure { msg: "the rules have not been run" } }
+    if !is_stated(kg, t) && report.why(t) is .None { fail Failure { msg: "${kg.show_triple(t)} is neither stated nor inferred" } }
+    let lines: Vec<str> = []
+    explain_into(kg, report, t, 0, mut lines)
+    let out: str = ""
+    for line in lines {
+        out.push(line)
+        out.push("\n")
+    }
+    if lines.len() >= MAX_EXPLAIN_LINES { out.push("...\n") }
+    out
+}

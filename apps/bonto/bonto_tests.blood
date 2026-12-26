@@ -1,0 +1,421 @@
+/// `bonto` run on command lines, with standard output and error captured. Files are the demo
+/// under `demo/`, read only, or files that exist only in memory.
+namespace bonto
+
+priv struct Ran {
+    code: u8
+    out: str
+    err: str
+}
+
+priv fn ran(args: Vec<str>) -> Ran needs { std.sys.Fs } {
+    provide { std.sys.Stdio.Capture } {
+        // No command line in these tests is expected to start a server: 255 would say one did.
+        let code: u8 = match step(args, "2026-01-02T03:04:05Z") {
+            .Exit(c) => c,
+            .Serve { .. } => 255,
+            .Tools { .. } => 255,
+        }
+        Ran { code, out: std.sys.Stdio.Capture.stdout_text() ?? "?", err: std.sys.Stdio.Capture.stderr_text() ?? "?" }
+    }
+}
+
+priv const DATA: str = "@prefix : <http://e/> . @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> . @prefix owl: <http://www.w3.org/2002/07/owl#> .
+:Dog rdfs:subClassOf :Animal . :Dog owl:disjointWith :Cat . :rex a :Dog .
+"
+
+priv const TYPE: str = "<http://www.w3.org/1999/02/22-rdf-syntax-ns#type>"
+
+test "query and explain over the demo pipeline" {
+    provide { std.sys.Host } {
+        let q = ran(["query", "--pipeline", "demo/pipeline.toml", "-f", "demo/queries/operators.rq"])
+        assert q.err == "" && q.code == 0
+        assert q.out == pipeline.read_file("demo/expected/operators.tsv")?
+        let csv = ran(["query", "-p", "demo/pipeline.toml", "-f", "demo/queries/airport-lines.rq", "--format", "csv"])
+        assert csv.out == pipeline.read_file("demo/expected/airport-lines.csv")? && csv.code == 0
+        let graph = ran(["query", "-p", "demo/pipeline.toml", "-f", "demo/queries/track.rq", "--format", "nt"])
+        assert graph.out == pipeline.read_file("demo/expected/track.nt")? && graph.code == 0
+
+        let why = ran(["explain", "-p", "demo/pipeline.toml", "-t", ":Stockholm a :Operator"])
+        assert why.err == "" && why.code == 0
+        assert why.out == ":Stockholm a :Operator   [prp-dom]\n  :operates rdfs:domain :Operator   [stated]\n  :Stockholm :operates :ArlandaExpress   [stated]\n"
+        let not = ran(["explain", "-p", "demo/pipeline.toml", "-t", ":Helsinki a :Operator"])
+        assert not.code == 1 && not.out == "" && not.err == "bonto: :Helsinki a :Operator is neither stated nor inferred\n"
+    }
+}
+
+test "parse counts statements and reports each bad file" {
+    provide { std.sys.MemFs } {
+        pipeline.write_file("/d/good.ttl", DATA)?
+        pipeline.write_file("/d/bad.nt", "<http://e/a> <http://e/p> oops .\n")?
+        let ok = ran(["parse", "/d/good.ttl"])
+        assert ok.code == 0 && ok.out == "/d/good.ttl: 3 statements\n" && ok.err == ""
+        let mixed = ran(["parse", "/d/bad.nt", "/d/good.ttl", "/d/none.ttl", "/d/what.txt"])
+        assert mixed.code == 1 && mixed.out == "/d/good.ttl: 3 statements\n"
+        let lines = mixed.err.split("\n")
+        assert lines.len() == 4 && lines[0] == "bonto: /d/bad.nt:1:27: expected an object"
+        assert lines[1].starts_with("bonto: /d/none.ttl: cannot read: ") && lines[2].starts_with("bonto: /d/what.txt: cannot tell the syntax")
+    }
+}
+
+test "convert, reason and update write to standard output or to a file" {
+    provide { std.sys.MemFs } {
+        pipeline.write_file("/d/in.ttl", DATA)?
+        let nt = ran(["convert", "/d/in.ttl", "--to", "nt"])
+        assert nt.code == 0 && nt.err == ""
+        assert nt.out.split("\n").len() == 4 && nt.out.contains("<http://e/rex> $TYPE <http://e/Dog> .\n")
+        // The syntax follows the name of the output file.
+        let to_file = ran(["convert", "/d/in.ttl", "-o", "/d/out/copy.ttl"])
+        assert to_file.code == 0 && to_file.out == ""
+        assert pipeline.read_file("/d/out/copy.ttl")?.contains(":rex a :Dog .")
+        let back = ran(["convert", "/d/out/copy.ttl", "--to", "nt"])
+        assert back.out == nt.out
+
+        let inferred = ran(["reason", "/d/in.ttl", "--to", "nt"])
+        assert inferred.code == 0 && inferred.err == ""
+        assert inferred.out.contains("<http://e/rex> $TYPE <http://e/Animal> .\n") && !inferred.out.contains("<http://e/rex> $TYPE <http://e/Dog> .\n")
+        let all = ran(["reason", "/d/in.ttl", "--part", "all"])
+        assert all.out.contains("<http://e/rex> $TYPE <http://e/Dog> .\n")
+        assert all.out.contains("<http://e/rex> $TYPE <http://e/Animal> <urn:blood-ontology:inferred> .\n")
+        assert ran(["reason", "/d/in.ttl", "--part", "all", "--to", "ttl"]).code == 1
+
+        let changed = ran(["update", "/d/in.ttl", "-e", "PREFIX : <http://e/> DELETE { ?x a :Dog } INSERT { ?x a :Cat } WHERE { ?x a :Dog }", "--to", "nt"])
+        assert changed.code == 0 && changed.err == ""
+        assert changed.out.contains("<http://e/rex> $TYPE <http://e/Cat> .\n") && !changed.out.contains("<http://e/rex> $TYPE <http://e/Dog> .\n")
+        // A request that does not parse changes nothing and says where it went wrong.
+        let wrong = ran(["update", "/d/in.ttl", "-e", "DELETE WHERE { ?s ?p }"])
+        assert wrong.code == 1 && wrong.out == "" && wrong.err.starts_with("bonto: update:1:")
+    }
+}
+
+test "a contradiction is reported on standard error, and fails the command only when asked" {
+    provide { std.sys.MemFs } {
+        pipeline.write_file("/d/in.ttl", "$DATA :rex a :Cat .\n")?
+        let report = "1 contradiction\n\ncax-dw\n  :Dog owl:disjointWith :Cat .\n  :rex a :Cat .\n  :rex a :Dog .\n"
+        let lax = ran(["reason", "/d/in.ttl"])
+        assert lax.code == 0 && lax.err == report && lax.out.contains(":rex a :Animal")
+        let strict = ran(["reason", "/d/in.ttl", "--strict"])
+        assert strict.code == 1 && strict.err == report
+        pipeline.write_file("/d/fine.ttl", DATA)?
+        let fine = ran(["reason", "/d/fine.ttl", "--strict"])
+        assert fine.code == 0 && fine.err == ""
+    }
+}
+
+test "query takes text or a file, reasons on request, and reads the clock it is given" {
+    provide { std.sys.MemFs } {
+        pipeline.write_file("/d/in.ttl", DATA)?
+        pipeline.write_file("/d/animals.rq", "SELECT ?x WHERE { ?x a <http://e/Animal> }")?
+        assert ran(["query", "/d/in.ttl", "-f", "/d/animals.rq"]).out == "?x\n"
+        let reasoned = ran(["query", "/d/in.ttl", "-f", "/d/animals.rq", "--reason"])
+        assert reasoned.out == "?x\n<http://e/rex>\n" && reasoned.code == 0
+        assert ran(["query", "/d/in.ttl", "-e", "ASK { ?s ?p ?o }", "--format", "json"]).out == "{\"head\":{},\"boolean\":true}\n"
+        assert ran(["query", "/d/in.ttl", "-e", "SELECT (STR(NOW()) AS ?t) {}"]).out == "?t\n\"2026-01-02T03:04:05Z\"\n"
+        // A graph answer comes as Turtle with the prefixes of the data.
+        assert ran(["query", "/d/in.ttl", "-e", "CONSTRUCT WHERE { ?x a <http://e/Dog> }"]).out.contains(":rex a :Dog .")
+        let to_file = ran(["query", "/d/in.ttl", "-e", "ASK { ?s ?p ?o }", "-o", "/d/answer.tsv"])
+        assert to_file.out == "" && pipeline.read_file("/d/answer.tsv")? == "true\n"
+
+        // The words of each command line, separated by `|`.
+        let cases = [
+            ("query|/d/in.ttl", "bonto: no query: give one with -e or a file with -f\n"),
+            ("query|-e|ASK {}", "bonto: no data: name RDF files, a pipeline with --pipeline or a store with --store\n"),
+            ("query|/d/in.ttl|-e|ASK {}|-f|/d/animals.rq", "bonto: give the query as text or as a file, not both\n"),
+            ("query|/d/in.ttl|-e|ASK {}|--format|nt", "bonto: an ASK answer is true or false: choose tsv, csv, json or xml\n"),
+            ("query|/d/in.ttl|-e|ASK {}|--format|pdf", "bonto: unknown format `pdf`: choose tsv, csv, json, xml, nt or ttl\n"),
+            ("query|/d/in.ttl|-e|SELECT ?x WHERE { ?x a }", "bonto: query:1:24: expected a variable or a term\n"),
+        ]
+        for (line, message) in cases {
+            let r = ran(line.split("|"))
+            assert r.code == 1 && r.out == ""
+            assert r.err == message
+        }
+    }
+}
+
+test "run prints what a pipeline did and fails when a check fails" {
+    provide { std.sys.MemFs } {
+        pipeline.write_file("/kg/data.ttl", DATA)?
+        pipeline.write_file("/kg/animals.rq", "SELECT ?x WHERE { ?x a <http://e/Animal> }")?
+        pipeline.write_file("/kg/pipeline.toml", "[[source]]\npath = \"data.ttl\"\n[[check]]\nname = \"animals\"\nquery = \"animals.rq\"\nexpect = \"animals.tsv\"\n")?
+        let first = ran(["run", "/kg/pipeline.toml"])
+        assert first.code == 1 && first.err == ""
+        assert first.out.contains("  FAILED  animals (animals.tsv)\n          line 1: expected ``, got `?x`\n") && first.out.ends_with("1 of 2 checks passed\n")
+        let blessed = ran(["run", "/kg/pipeline.toml", "--bless"])
+        assert blessed.code == 0 && blessed.out.contains("  written animals -> animals.tsv\n")
+        let second = ran(["run", "/kg/pipeline.toml"])
+        assert second.code == 0
+        assert second.out.starts_with("loaded    data.ttl: 3 statements\nstated    3 statements\ninferred  ")
+        assert second.out.ends_with("consistent\n  ok      consistency\n  ok      animals\n2 of 2 checks passed\n")
+        let missing = ran(["run", "/kg/none.toml"])
+        assert missing.code == 1 && missing.out == "" && missing.err.starts_with("bonto: /kg/none.toml: cannot read: ")
+    }
+}
+
+test "a command line that makes no sense exits with 2, and help with 0" {
+    provide { std.sys.MemFs } {
+        let help = ran(["--help"])
+        assert help.code == 0 && help.err == "" && help.out.contains("Usage: bonto <COMMAND>") && help.out.contains("  explain  Show how a triple was inferred")
+        assert ran(["--version"]).out == "bonto 0.1.0\n"
+        for line in ["frob", "query|--nope", "explain|x.ttl", "run", ""] {
+            let args: Vec<str> = if line == "" { [] } else { line.split("|") }
+            let r = ran(args)
+            assert r.code == 2 && r.out == "" && r.err.len() > 0
+        }
+    }
+}
+
+/// The server a `serve` command line prepares.
+priv fn serving(args: Vec<str>) -> endpoint.Server needs { std.sys.Fs } fails { pipeline.Failure } {
+    provide { std.sys.Stdio.Capture } {
+        match step(args, "2026-01-02T03:04:05Z") {
+            .Serve { server, .. } => server,
+            .Tools { .. } => fail pipeline.Failure { msg: "not a serve command" },
+            .Exit(code) => fail pipeline.Failure { msg: "exit $code: ${std.sys.Stdio.Capture.stderr_text() ?? "?"}" },
+        }
+    }
+}
+
+/// The port and the body limit a `serve` command line asks for; zeros when it does not serve.
+priv fn listening(args: Vec<str>) -> (u16, u64) needs { std.sys.Fs } {
+    provide { std.sys.Stdio.Capture } {
+        match step(args, "2026-01-02T03:04:05Z") {
+            .Serve { port, max_body, .. } => (port, max_body),
+            _ => (0, 0),
+        }
+    }
+}
+
+priv fn asked(mut s: endpoint.Server, query: str) -> str {
+    let encoded: str = ""
+    std.url.encode_component(mut encoded, query)
+    endpoint.answer(mut s, endpoint.Ask { method: "GET", path: "/sparql", query: "query=$encoded", accept: "text/tab-separated-values" }).body
+}
+
+test "serve prepares a read-only server unless told otherwise" {
+    provide { std.sys.MemFs } {
+        pipeline.write_file("/d/data.ttl", DATA)?
+        let plain = serving(["serve", "/d/data.ttl"])?
+        assert !plain.settings.allow_update && !plain.settings.reason && plain.settings.max_rows == 1000000
+        assert asked(mut plain, "SELECT ?x WHERE { ?x a <http://e/Animal> }") == "?x\n"
+        let refused = endpoint.answer(mut plain, endpoint.Ask { method: "POST", path: "/update", content_type: "application/sparql-update", body: "CLEAR ALL" })
+        assert refused.status == 403 && plain.kg.st.len() == 3
+
+        let open = serving(["serve", "/d/data.ttl", "--reason", "--allow-update", "--max-rows", "7"])?
+        assert open.settings.allow_update && open.settings.reason && open.settings.max_rows == 7
+        assert asked(mut open, "SELECT ?x WHERE { ?x a <http://e/Animal> }") == "?x\n<http://e/rex>\n"
+        let done = endpoint.answer(mut open, endpoint.Ask { method: "POST", path: "/update", content_type: "application/sparql-update", body: "INSERT DATA { <http://e/tom> a <http://e/Dog> }" })
+        assert done.status == 204
+        assert asked(mut open, "SELECT ?x WHERE { ?x a <http://e/Animal> } ORDER BY ?x") == "?x\n<http://e/rex>\n<http://e/tom>\n"
+
+        assert listening(["serve", "/d/data.ttl", "--port", "8123", "--max-body", "99"]) == (8123, 99)
+        assert listening(["serve", "/d/data.ttl"]) == (3030, 8388608)
+    }
+}
+
+test "serve over a pipeline reasons the way the pipeline does, its own rules included" {
+    provide { std.sys.Host } {
+        let s = serving(["serve", "-p", "demo/pipeline.toml", "--allow-update"])?
+        assert s.settings.reason && s.settings.reasoning.rules.len() > 0 && s.settings.reasoning.max_inferred == 100000
+        let before = pipeline.read_file("demo/expected/airport-links.tsv")?
+        assert asked(mut s, pipeline.read_file("demo/queries/airport-links.rq")?) == before
+        // A change runs the pipeline's rules again: nothing inferred is lost.
+        let done = endpoint.answer(mut s, endpoint.Ask { method: "POST", path: "/update", content_type: "application/sparql-update", body: "INSERT DATA { <http://e/a> <http://e/p> 1 }" })
+        assert done.status == 204
+        assert asked(mut s, pipeline.read_file("demo/queries/airport-links.rq")?) == before
+    }
+}
+
+test "serve says what is wrong with its files or flags and does not start" {
+    provide { std.sys.MemFs } {
+        pipeline.write_file("/d/bad.ttl", "<http://e/a> <http://e/p> .")?
+        let bad = ran(["serve", "/d/bad.ttl"])
+        assert bad.code == 1 && bad.err.starts_with("bonto: /d/bad.ttl:1:") && bad.out == ""
+        assert ran(["serve", "/d/none.ttl"]).code == 1
+        let flag = ran(["serve", "/d/bad.ttl", "--port", "70000"])
+        assert flag.code == 2 && flag.err.contains("--port")
+    }
+}
+
+/// What `bonto mcp` writes to standard output and standard error for the lines given on
+/// standard input, and its exit status.
+priv fn conversed(args: Vec<str>, lines: [str]) -> Ran needs { std.sys.Fs } {
+    provide { std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+        match step(args, "2026-01-02T03:04:05Z") {
+            .Tools { kg, limits } => {
+                for line in lines { std.sys.Stdio.Capture.feed_text("$line\n") }
+                let code = converse(kg, move limits)
+                Ran { code, out: std.sys.Stdio.Capture.stdout_text() ?? "?", err: std.sys.Stdio.Capture.stderr_text() ?? "?" }
+            }
+            .Exit(code) => Ran { code, out: std.sys.Stdio.Capture.stdout_text() ?? "?", err: std.sys.Stdio.Capture.stderr_text() ?? "?" },
+            .Serve { .. } => Ran { code: 255, out: "", err: "" },
+        }
+    }
+}
+
+priv const MCP_HELLO: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"test\",\"version\":\"1\"}}}"
+
+priv fn tool_call(id: u64, name: str, arguments: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"tools/call\",\"params\":{\"name\":\"$name\",\"arguments\":$arguments}}"
+}
+
+test "mcp answers tool calls on standard output and writes nothing else there" {
+    provide { std.sys.MemFs } {
+        pipeline.write_file("/d/data.ttl", DATA)?
+        let r = conversed(["mcp", "/d/data.ttl", "--reason"], [
+            MCP_HELLO,
+            "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}",
+            tool_call(2, "sparql_query", "{\"query\":\"SELECT ?x WHERE { ?x a <http://e/Animal> }\"}"),
+            tool_call(3, "explain_inference", "{\"triple\":\":rex a :Animal\"}"),
+            tool_call(4, "sparql_query", "{\"query\":\"DELETE WHERE { ?s ?p ?o }\"}"),
+            "this line is not JSON",
+            tool_call(5, "sparql_query", "{\"query\":\"ASK { <http://e/rex> a <http://e/Dog> }\"}"),
+        ])
+        assert r.code == 0 && r.err == ""
+        let lines = r.out.trim().split("\n")
+        assert lines.len() == 6
+        // Every line is one JSON-RPC message.
+        for line in lines { assert line.starts_with("{\"jsonrpc\":\"2.0\",") && line.ends_with("}") }
+        assert lines[0].contains("\"serverInfo\":{\"name\":\"bonto\"")
+        assert lines[1].contains("\"id\":2") && lines[1].contains("\"text\":\"?x\\n<http://e/rex>\\n\"")
+        assert lines[2].contains("\"id\":3") && lines[2].contains(":rex a :Animal   [cax-sco]\\n  :Dog rdfs:subClassOf :Animal   [stated]\\n  :rex a :Dog   [stated]\\n")
+        assert lines[3].contains("\"id\":4") && lines[3].contains("\"isError\":true")
+        assert lines[4].contains("\"error\":{\"code\":-32700")
+        // The refused update changed nothing.
+        assert lines[5].contains("\"id\":5") && lines[5].contains("\"text\":\"true\\n\"")
+    }
+}
+
+test "mcp keeps to its limits, and without --reason has nothing inferred" {
+    provide { std.sys.MemFs } {
+        pipeline.write_file("/d/data.ttl", DATA)?
+        let all = tool_call(2, "sparql_query", "{\"query\":\"SELECT * WHERE { ?s ?p ?o }\"}")
+        let plain = conversed(["mcp", "/d/data.ttl"], [MCP_HELLO, all.clone(), tool_call(3, "explain_inference", "{\"triple\":\":rex a :Dog\"}"), tool_call(4, "sparql_query", "{\"query\":\"SELECT ?x WHERE { ?x a <http://e/Animal> }\"}")])
+        let lines = plain.out.trim().split("\n")
+        assert plain.code == 0 && lines.len() == 4
+        assert lines[1].contains("<http://e/rex>") && !lines[1].contains("\"isError\":true")
+        assert lines[2].contains("nothing is inferred: the server was started without reasoning")
+        assert lines[3].contains("\"text\":\"?x\\n\"")
+
+        let few = conversed(["mcp", "/d/data.ttl", "--max-rows", "2"], [MCP_HELLO, all.clone()])
+        assert few.out.trim().split("\n")[1].contains("\"isError\":true")
+        let short = conversed(["mcp", "/d/data.ttl", "--max-bytes", "20"], [MCP_HELLO, all])
+        assert short.out.trim().split("\n")[1].contains("more than the 20 this server sends")
+        // The clock of each call, not the moment the server started.
+        let clock = conversed(["mcp", "/d/data.ttl"], [MCP_HELLO, tool_call(2, "sparql_query", "{\"query\":\"SELECT (STR(NOW()) AS ?t) {}\"}")])
+        assert !clock.out.contains("2026-01-02T03:04:05Z") && clock.out.contains("\"text\":\"?t\\n\\\"")
+
+        // A file that does not parse is reported on standard error and nothing is served.
+        pipeline.write_file("/d/bad.ttl", "<http://e/a> <http://e/p> .")?
+        let bad = conversed(["mcp", "/d/bad.ttl"], [MCP_HELLO])
+        assert bad.code == 1 && bad.out == "" && bad.err.starts_with("bonto: /d/bad.ttl:1:")
+        // No input at all ends the conversation quietly.
+        let silent = conversed(["mcp", "/d/data.ttl"], [])
+        assert silent.code == 0 && silent.out == "" && silent.err == ""
+    }
+}
+
+test "mcp over the demo pipeline explains the pipeline's own inferences" {
+    provide { std.sys.Host } {
+        let r = conversed(["mcp", "-p", "demo/pipeline.toml"], [MCP_HELLO, tool_call(2, "explain_inference", "{\"triple\":\":Stockholm a :Operator\"}"), tool_call(3, "schema_summary", "{}")])
+        let lines = r.out.trim().split("\n")
+        assert r.code == 0 && r.err == "" && lines.len() == 3
+        assert lines[1].contains(":Stockholm a :Operator   [prp-dom]\\n  :operates rdfs:domain :Operator   [stated]\\n  :Stockholm :operates :ArlandaExpress   [stated]\\n")
+        assert lines[2].contains("statements: 336 (97 stated, 239 inferred)\\nconsistency: 1 contradiction\\n")
+    }
+}
+
+test "load keeps files in a store directory, and other commands start from it" {
+    provide { std.sys.MemFs } {
+        pipeline.write_file("/d/data.ttl", DATA)?
+        let made = ran(["load", "--store", "/s/kg", "/d/data.ttl"])
+        assert made.code == 0 && made.err == "" && made.out == "/s/kg: 3 statements (3 added, 0 removed)\n"
+        let q = ran(["query", "--store", "/s/kg", "-e", "SELECT ?x WHERE { ?x a <http://e/Dog> }"])
+        assert q.code == 0 && q.out == "?x\n<http://e/rex>\n"
+        // The same file again changes nothing; another file is added to what is there.
+        assert ran(["load", "--store", "/s/kg", "/d/data.ttl"]).out == "/s/kg: 3 statements (0 added, 0 removed)\n"
+        pipeline.write_file("/d/more.ttl", "<http://e/tom> a <http://e/Cat> .")?
+        assert ran(["load", "--store", "/s/kg", "/d/more.ttl", "--graph", "http://e/g/cats"]).out == "/s/kg: 4 statements (1 added, 0 removed)\n"
+        assert ran(["query", "--store", "/s/kg", "-e", "SELECT ?g WHERE { GRAPH ?g { ?s a <http://e/Cat> } }"]).out == "?g\n<http://e/g/cats>\n"
+        // Prefixes are kept with the graph.
+        assert ran(["convert", "--store", "/s/kg", "--to", "ttl"]).out.starts_with("@prefix : <http://e/> .\n")
+        // Files named next to a store are read on top of it and not kept by a command that only reads.
+        pipeline.write_file("/d/extra.ttl", "<http://e/kit> a <http://e/Cat> .")?
+        assert ran(["query", "--store", "/s/kg", "/d/extra.ttl", "-e", "SELECT (COUNT(*) AS ?n) WHERE { ?s a <http://e/Cat> }"]).out == "?n\n2\n"
+        assert ran(["query", "--store", "/s/kg", "-e", "SELECT (COUNT(*) AS ?n) WHERE { ?s a <http://e/Cat> }"]).out == "?n\n1\n"
+    }
+}
+
+test "a store is made by load alone, and a wrong store or graph name is refused" {
+    provide { std.sys.MemFs } {
+        pipeline.write_file("/d/data.ttl", DATA)?
+        let none = ran(["query", "--store", "/s/none", "-e", "ASK {}"])
+        assert none.code == 1 && none.out == "" && none.err == "bonto: /s/none: no store here; `bonto load --store` makes one\n"
+        assert !persist.exists("/s/none")
+        for command in ["serve", "mcp", "explain", "update", "convert", "reason"] {
+            assert ran([command.clone(), "--store", "/s/none", "-e", "ASK {}", "-t", ":a :b :c"]).code != 0
+            assert !persist.exists("/s/none")
+        }
+        assert ran(["load", "/d/data.ttl"]).err == "bonto: load needs a store directory: --store DIR\n"
+        let named = ran(["load", "--store", "/s/kg", "/d/data.ttl", "--graph", "not an iri"])
+        assert named.code == 1 && named.err == "bonto: --graph `not an iri` is not an absolute IRI\n" && !persist.exists("/s/kg")
+        // A directory with other things in it is not turned into a store.
+        assert ran(["load", "--store", "/d", "/d/data.ttl"]).err == "bonto: /d: not a store, and not empty\n"
+        // A file that does not parse leaves the store as it was.
+        let _ = ran(["load", "--store", "/s/kg", "/d/data.ttl"])
+        pipeline.write_file("/d/bad.ttl", "<http://e/a> <http://e/p> .")?
+        assert ran(["load", "--store", "/s/kg", "/d/bad.ttl"]).code == 1
+        assert ran(["query", "--store", "/s/kg", "-e", "SELECT (COUNT(*) AS ?n) WHERE { ?s ?p ?o }"]).out == "?n\n3\n"
+    }
+}
+
+test "update saves to the store, and a store that holds inferences keeps them up to date" {
+    provide { std.sys.MemFs } {
+        pipeline.write_file("/d/data.ttl", DATA)?
+        let animals: Vec<str> = ["query", "--store", "/s/kg", "-e", "SELECT ?x WHERE { ?x a <http://e/Animal> } ORDER BY ?x"]
+        let _ = ran(["load", "--store", "/s/kg", "/d/data.ttl"])
+        assert ran(animals).out == "?x\n"
+        // Without inferences in the store an update adds none.
+        let plain = ran(["update", "--store", "/s/kg", "-e", "INSERT DATA { <http://e/fido> a <http://e/Dog> }"])
+        assert plain.code == 0 && plain.out == "/s/kg: 4 statements (1 added, 0 removed)\n"
+        assert ran(animals).out == "?x\n"
+
+        // load --reason keeps what follows; from then on changes run the rules without being asked.
+        let reasoned = ran(["load", "--store", "/s/kg", "--reason"])
+        assert reasoned.code == 0 && reasoned.out.starts_with("/s/kg: ") && reasoned.out.ends_with(" removed)\n")
+        assert ran(animals).out == "?x\n<http://e/fido>\n<http://e/rex>\n"
+        let _ = ran(["update", "--store", "/s/kg", "-e", "INSERT DATA { <http://e/kit> a <http://e/Dog> }"])
+        assert ran(animals).out == "?x\n<http://e/fido>\n<http://e/kit>\n<http://e/rex>\n"
+        let _ = ran(["update", "--store", "/s/kg", "-e", "DELETE DATA { <http://e/rex> a <http://e/Dog> }"])
+        assert ran(animals).out == "?x\n<http://e/fido>\n<http://e/kit>\n"
+        pipeline.write_file("/d/more.ttl", "<http://e/max> a <http://e/Dog> .")?
+        let _ = ran(["load", "--store", "/s/kg", "/d/more.ttl"])
+        assert ran(animals).out == "?x\n<http://e/fido>\n<http://e/kit>\n<http://e/max>\n"
+
+        // With --output the result is written out as well as saved.
+        let both = ran(["update", "--store", "/s/kg", "-e", "DELETE WHERE { <http://e/max> ?p ?o }", "-o", "/d/out.nt"])
+        assert both.code == 0 && both.out.starts_with("/s/kg: ") && pipeline.read_file("/d/out.nt")?.contains("<http://e/kit>")
+        assert ran(animals).out == "?x\n<http://e/fido>\n<http://e/kit>\n"
+        // An update that fails saves nothing.
+        assert ran(["update", "--store", "/s/kg", "-e", "DELETE WHERE { ?s ?p ?o } ; LOAD <http://e/remote>"]).code == 1
+        assert ran(animals).out == "?x\n<http://e/fido>\n<http://e/kit>\n"
+    }
+}
+
+test "serve and mcp start from a store, and only a server that allows updates writes to it" {
+    provide { std.sys.MemFs } {
+        pipeline.write_file("/d/data.ttl", DATA)?
+        let _ = ran(["load", "--store", "/s/kg", "/d/data.ttl", "--reason"])
+        let open = serving(["serve", "--store", "/s/kg", "--allow-update"])?
+        // The store held inferences, so the server reasons without --reason.
+        assert open.disk is .Some(_) && open.settings.reason
+        let made = endpoint.answer(mut open, endpoint.Ask { method: "POST", path: "/update", content_type: "application/sparql-update", body: "INSERT DATA { <http://e/tom> a <http://e/Dog> }" })
+        assert endpoint.settle(mut open, move made).status == 204
+        assert ran(["query", "--store", "/s/kg", "-e", "SELECT ?x WHERE { ?x a <http://e/Animal> } ORDER BY ?x"]).out == "?x\n<http://e/rex>\n<http://e/tom>\n"
+        let closed = serving(["serve", "--store", "/s/kg"])?
+        assert closed.disk is .None && !closed.settings.allow_update && closed.kg.st.len() == open.kg.st.len()
+
+        let r = conversed(["mcp", "--store", "/s/kg"], [MCP_HELLO, tool_call(2, "explain_inference", "{\"triple\":\":tom a :Animal\"}")])
+        assert r.code == 0 && r.out.trim().split("\n")[1].contains(":tom a :Animal   [cax-sco]")
+    }
+}

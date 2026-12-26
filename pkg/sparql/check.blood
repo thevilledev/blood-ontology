@@ -1,0 +1,176 @@
+/// The rules about variables that the grammar alone does not state: what `AS` may name, and
+/// what a grouped query may select.
+namespace sparql
+
+priv fn names() -> std.SecureMap<str, ()> {
+    std.SecureMap.with_key(std.crypto.SipKey.from_bytes(b"blood-sparql-nm!"))
+}
+
+priv fn add_name(mut scope: std.SecureMap<str, ()>, name: str) {
+    if !is_hidden_var(name) { let _ = scope.ensure_str(name, ()) }
+}
+
+priv fn bad(msg: str) -> rdf.io.SyntaxError { rdf.io.SyntaxError { line: 0, col: 0, msg: msg.clone() } }
+
+/// Checks a whole query, its subqueries included.
+priv fn check_query(q: Query) fails { rdf.io.SyntaxError } {
+    check_group(q.pattern)?
+    for k in q.group { check_expr(k.expr)? }
+    for e in q.having { check_expr(e)? }
+    for k in q.order { check_expr(k.expr)? }
+    for item in q.projection {
+        for e in item.expr { check_expr(e)? }
+    }
+    let grouped = q.group.len() > 0 || q.having.len() > 0 || q.projection.any({ item => item.expr.any({ e => has_aggregate(e) }) }) || q.order.any({ k => has_aggregate(k.expr) })
+    // What `AS` may not name: anything the pattern or the trailing VALUES already binds.
+    let taken = names()
+    visible_vars(q.pattern, mut taken)
+    // What a grouped query may mention outside an aggregate.
+    let keys = names()
+    for k in q.group {
+        if k.name.len() > 0 {
+            if taken.contains_str(k.name) { fail bad("GROUP BY names a variable that is already in scope") }
+            add_name(mut keys, k.name)
+        } else if k.expr is .Var(v) {
+            add_name(mut keys, v)
+        }
+    }
+    if q.values is .Some(data) {
+        for v in data.vars {
+            add_name(mut taken, v)
+            add_name(mut keys, v)
+        }
+    }
+    if grouped && q.star { fail bad("SELECT * cannot be used with GROUP BY") }
+    for item in q.projection {
+        if item.expr.len() == 0 {
+            if grouped && !keys.contains_str(item.name) { fail bad("a grouped query selects a variable it does not group by") }
+        } else {
+            if grouped && !only_group_vars(item.expr[0], keys) { fail bad("a grouped query uses a variable it does not group by") }
+            if taken.contains_str(item.name) { fail bad("AS names a variable that is already in scope") }
+            add_name(mut taken, item.name)
+            add_name(mut keys, item.name)
+        }
+    }
+}
+
+priv fn check_group(group: [Pattern]) fails { rdf.io.SyntaxError } {
+    let scope = names()
+    for el in group {
+        match el {
+            .Bind { expr, name } => {
+                check_expr(expr)?
+                if scope.contains_str(name) { fail bad("BIND names a variable that is already in scope") }
+            }
+            .Filter(e) => check_expr(e)?,
+            .Group(g) => check_group(g)?,
+            .Optional(g) => check_group(g)?,
+            .Minus(g) => check_group(g)?,
+            .Union(parts) => {
+                for part in parts { check_group(part)? }
+            }
+            .Graph { pattern, .. } => check_group(pattern)?,
+            .Service { pattern, .. } => check_group(pattern)?,
+            .SubSelect(qs) => {
+                for q in qs { check_query(q)? }
+            }
+            .Triples(_) => {}
+            .Values(_) => {}
+        }
+        element_vars(el, mut scope)
+    }
+}
+
+priv fn check_expr(e: Expr) fails { rdf.io.SyntaxError } {
+    match e {
+        .Call { args, .. } => {
+            for a in args { check_expr(a)? }
+        }
+        .Function { args, .. } => {
+            for a in args { check_expr(a)? }
+        }
+        .Aggregate { arg, .. } => {
+            for a in arg {
+                if has_aggregate(a) { fail bad("an aggregate cannot hold another aggregate") }
+                check_expr(a)?
+            }
+        }
+        .Exists { pattern, .. } => check_group(pattern)?,
+        .Var(_) => {}
+        .Term(_) => {}
+    }
+}
+
+priv fn has_aggregate(e: Expr) -> bool {
+    match e {
+        .Aggregate { .. } => true,
+        .Call { args, .. } => args.any({ a => has_aggregate(a) }),
+        .Function { args, .. } => args.any({ a => has_aggregate(a) }),
+        _ => false,
+    }
+}
+
+/// True when every variable `e` mentions outside an aggregate is in `keys`.
+priv fn only_group_vars(e: Expr, keys: std.SecureMap<str, ()>) -> bool {
+    match e {
+        .Var(v) => keys.contains_str(v),
+        .Call { args, .. } => args.all({ a => only_group_vars(a, keys) }),
+        .Function { args, .. } => args.all({ a => only_group_vars(a, keys) }),
+        _ => true,
+    }
+}
+
+/// Adds the variables a group leaves in scope.
+priv fn visible_vars(group: [Pattern], mut scope: std.SecureMap<str, ()>) {
+    for el in group { element_vars(el, mut scope) }
+}
+
+priv fn node_var(n: Node, mut scope: std.SecureMap<str, ()>) {
+    if n is .Var(v) { add_name(mut scope, v) }
+}
+
+priv fn element_vars(el: Pattern, mut scope: std.SecureMap<str, ()>) {
+    match el {
+        .Triples(ts) => {
+            for t in ts {
+                node_var(t.s, mut scope)
+                if t.p is .Var(v) { add_name(mut scope, v) }
+                node_var(t.o, mut scope)
+            }
+        }
+        .Group(g) => visible_vars(g, mut scope),
+        .Optional(g) => visible_vars(g, mut scope),
+        .Union(parts) => {
+            for part in parts { visible_vars(part, mut scope) }
+        }
+        .Graph { name, pattern } => {
+            node_var(name, mut scope)
+            visible_vars(pattern, mut scope)
+        }
+        .Service { name, pattern, .. } => {
+            node_var(name, mut scope)
+            visible_vars(pattern, mut scope)
+        }
+        .Bind { name, .. } => add_name(mut scope, name),
+        .Values(data) => {
+            for v in data.vars { add_name(mut scope, v) }
+        }
+        .SubSelect(qs) => {
+            for q in qs { projected_vars(q, mut scope) }
+        }
+        .Minus(_) => {}
+        .Filter(_) => {}
+    }
+}
+
+/// Adds the variables a `SELECT` hands to whatever encloses it.
+priv fn projected_vars(q: Query, mut scope: std.SecureMap<str, ()>) {
+    if q.star {
+        visible_vars(q.pattern, mut scope)
+        if q.values is .Some(data) {
+            for v in data.vars { add_name(mut scope, v) }
+        }
+    } else {
+        for item in q.projection { add_name(mut scope, item.name) }
+    }
+}

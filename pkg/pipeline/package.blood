@@ -1,0 +1,17 @@
+/// `pipeline`: a knowledge graph built in stages. Sources are loaded into a store, updates
+/// applied, the OWL 2 RL rules run, competency queries checked against expected answers,
+/// and graphs exported. Reads and writes only the files a caller or a pipeline file names.
+Package {
+    name: "pipeline"
+    src: "."
+    caps: [.Fs]
+    deps: [
+        Dep { name: "iri" },
+        Dep { name: "rdf" },
+        Dep { name: "rdf.io" },
+        Dep { name: "rdf.store" },
+        Dep { name: "sparql" },
+        Dep { name: "owlrl" },
+        Dep { name: "toml", source: .Blood },
+    ]
+}

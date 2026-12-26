@@ -1,0 +1,67 @@
+/// The terminals SPARQL shares with Turtle, for a grammar outside this package. Each reader
+/// starts at byte `at` of `text`, leaves `at` just past what it read and appends the decoded
+/// text to `out`.
+namespace rdf.io
+
+/// A `SyntaxError` for a problem at byte `at` of `text`.
+pub fn syntax_error(text: str, at: u64, msg: str) -> SyntaxError { error_at(text, at, msg) }
+
+/// Reads `<...>` with `at` on the `<`. Does not check that the IRI is absolute.
+pub fn scan_iriref(text: str, mut at: u64, mut out: str) fails { SyntaxError } {
+    read_iriref(text, mut at, mut out)?
+}
+
+/// True when an `IRIREF` starts at `at`: a `<`, then only characters an IRI may hold, then `>`.
+/// SPARQL needs this to tell an IRI from a less-than sign.
+pub fn iriref_starts(text: str, at: u64) -> bool {
+    let n = text.len()
+    if at >= n || text.byte(at) != '<' { return false }
+    let i = at + 1
+    while i < n {
+        let c = text.byte(i)
+        if c == '>' { return true }
+        if c == '\\' {
+            if i + 1 >= n || (text.byte(i + 1) != 'u' && text.byte(i + 1) != 'U') { return false }
+            i += 2
+        } else {
+            if !iri_byte_ok(c) { return false }
+            i += 1
+        }
+    }
+    false
+}
+
+/// Reads a string in any of the four quoting styles with `at` on its first quote.
+pub fn scan_string(text: str, mut at: u64, mut out: str) fails { SyntaxError } {
+    let quote = text.byte(at)
+    if at + 2 < text.len() && text.byte(at + 1) == quote && text.byte(at + 2) == quote {
+        read_long_quoted(text, mut at, mut out, quote)?
+    } else {
+        read_quoted(text, mut at, mut out, quote)?
+    }
+}
+
+/// Reads `_:label` with `at` on the `_`, appending the label alone.
+pub fn scan_blank_label(text: str, mut at: u64, mut out: str) fails { SyntaxError } {
+    read_blank_label(text, mut at, mut out)?
+}
+
+/// Reads `@tag` with `at` on the `@`, appending the tag alone.
+pub fn scan_langtag(text: str, mut at: u64, mut out: str) fails { SyntaxError } {
+    read_langtag(text, mut at, mut out)?
+}
+
+/// The end of the `PN_PREFIX` or bare word that starts at `at`; `at` itself when none does.
+pub fn scan_prefix_end(text: str, at: u64) -> u64 { prefix_end(text, at) }
+
+/// Reads the local part of a prefixed name with `at` just past the colon. The part may be
+/// empty, and trailing dots are left unread.
+pub fn scan_local_name(text: str, mut at: u64, mut out: str) fails { SyntaxError } {
+    local_name(text, mut at, mut out)?
+}
+
+/// `PN_CHARS_U`: a character that can start a name.
+pub fn is_name_start(c: u32) -> bool { is_pn_chars_u(c) }
+
+/// `PN_CHARS`: a character a name can hold after its first.
+pub fn is_name_char(c: u32) -> bool { is_pn_chars(c) }

@@ -1,0 +1,87 @@
+namespace rdf.io
+
+priv const RDF_HEAD: str = "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" xmlns:e=\"http://e/\" xml:base=\"http://e/doc\">"
+
+/// The N-Triples of an RDF/XML body, lines sorted, or the error message.
+priv fn triples_of(body: str) -> str {
+    let ds = rdf.Dataset.new()
+    try {
+        parse_rdfxml("$RDF_HEAD$body</rdf:RDF>", "http://base/", mut ds)?
+        let lines = std.text.lines(write_ntriples(ds))
+        lines.sort()
+        std.text.join(lines, "\n")
+    } catch {
+        SyntaxError { msg, .. } => "error: $msg",
+    }
+}
+
+test "typed nodes, property attributes and nested nodes" {
+    assert triples_of("<e:Person rdf:about=\"#a\" e:name=\"Ann\"><e:knows><e:Person rdf:ID=\"b\"/></e:knows></e:Person>") == "<http://e/doc#a> <http://e/knows> <http://e/doc#b> .\n<http://e/doc#a> <http://e/name> \"Ann\" .\n<http://e/doc#a> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://e/Person> .\n<http://e/doc#b> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://e/Person> ."
+}
+
+test "literals take a datatype or the language in scope" {
+    assert triples_of("<rdf:Description rdf:about=\"http://e/a\" xml:lang=\"en\"><e:p>hi</e:p><e:q rdf:datatype=\"http://www.w3.org/2001/XMLSchema#integer\">7</e:q><e:r xml:lang=\"\">plain &amp; simple</e:r></rdf:Description>") == "<http://e/a> <http://e/p> \"hi\"@en .\n<http://e/a> <http://e/q> \"7\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<http://e/a> <http://e/r> \"plain & simple\" ."
+}
+
+test "collections become lists and rdf:li numbers itself" {
+    let listed = triples_of("<rdf:Description rdf:about=\"http://e/a\"><e:p rdf:parseType=\"Collection\"><rdf:Description rdf:about=\"http://e/x\"/></e:p></rdf:Description>")
+    assert listed.contains("<http://www.w3.org/1999/02/22-rdf-syntax-ns#first> <http://e/x> .")
+    assert listed.contains("<http://www.w3.org/1999/02/22-rdf-syntax-ns#rest> <http://www.w3.org/1999/02/22-rdf-syntax-ns#nil> .")
+    assert triples_of("<rdf:Seq rdf:about=\"http://e/s\"><rdf:li rdf:resource=\"http://e/x\"/><rdf:li>two</rdf:li></rdf:Seq>") == "<http://e/s> <http://www.w3.org/1999/02/22-rdf-syntax-ns#_1> <http://e/x> .\n<http://e/s> <http://www.w3.org/1999/02/22-rdf-syntax-ns#_2> \"two\" .\n<http://e/s> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www.w3.org/1999/02/22-rdf-syntax-ns#Seq> ."
+}
+
+test "malformed documents fail with a position" {
+    assert triples_of("<e:a rdf:about=\"x\" rdf:nodeID=\"y\"/>") == "error: only one of rdf:ID, rdf:nodeID and rdf:about may be given"
+    assert triples_of("<e:a><e:p><e:b/><e:c/></e:p></e:a>") == "error: a property element holds at most one node element"
+    assert triples_of("<e:a></e:b>") == "error: end tag does not match the open element"
+    assert triples_of("<x:a/>") == "error: undeclared namespace prefix"
+    let ds = rdf.Dataset.new()
+    let at: (u64, u64) = try {
+        parse_rdfxml("<a>\n  <b></c>\n</a>", "http://base/", mut ds)?
+        (0, 0)
+    } catch {
+        SyntaxError { line, col, .. } => (line, col),
+    }
+    assert at.0 == 2
+    assert at.1 == 6
+}
+
+test "elements nested past the limit are refused" {
+    let open: str = ""
+    let close: str = ""
+    for _ in 0..30000u64 {
+        open.push("<e:a><e:p>")
+        close.push("</e:p></e:a>")
+    }
+    assert triples_of("$open$close") == "error: elements nest too deeply"
+    let fine_open: str = ""
+    let fine_close: str = ""
+    for _ in 0..100u64 {
+        fine_open.push("<e:a><e:p>")
+        fine_close.push("</e:p></e:a>")
+    }
+    assert std.text.lines(triples_of("$fine_open<e:a/>$fine_close")).len() == 201
+}
+
+test "arbitrary XML-like text parses or fails cleanly" (seed: u64, mut random: std.Tape) {
+    let pieces: Vec<str> = [
+        "<", ">", "/>", "</", "<e:a", "<e:p", "</e:a>", "</e:p>", "<rdf:Description", "</rdf:Description>", "<rdf:li", " rdf:about=\"x\"", " rdf:ID=\"i\"", " rdf:nodeID=\"n\"",
+        " rdf:resource=\"r\"", " rdf:parseType=\"Literal\"", " rdf:parseType=\"Resource\"", " rdf:parseType=\"Collection\"", " rdf:datatype=\"d\"", " xml:lang=\"en\"", " xml:base=\"b/\"",
+        " e:q=\"v\"", " xmlns:z=\"http://z/\"", "<z:t", "text", "&amp;", "&#x41;", "&bogus;", "<!-- c -->", "<![CDATA[ x ]]>", "<?pi?>", "\"", "'", "=", " ", "\n", "é",
+    ]
+    let body: str = ""
+    let count = random.pick(30)
+    for _ in 0..count { body.push(pieces[random.pick(pieces.len())]) }
+    let ds = rdf.Dataset.new()
+    let failed = try {
+        parse_rdfxml("$RDF_HEAD$body</rdf:RDF>", "http://base/", mut ds)?
+        false
+    } catch {
+        SyntaxError { .. } => true,
+    }
+    // Whatever was read, before a failure or not, is still a well-formed dataset.
+    let again = rdf.Dataset.new()
+    parse_nquads(write_nquads(ds), mut again)?
+    assert rdf.isomorphic(ds, again)
+    assert failed || ds.len() <= count * 6
+}

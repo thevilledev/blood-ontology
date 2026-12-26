@@ -1,0 +1,221 @@
+/// SPARQL 1.1 Update: the request syntax.
+namespace sparql
+
+/// The graphs a `CLEAR`, `DROP`, `ADD`, `MOVE` or `COPY` names.
+@derive(Eq, Show)
+pub enum Target {
+    Default
+    Named(str)
+    /// Every named graph.
+    AllNamed
+    /// Every named graph and the default graph.
+    All
+}
+
+/// Triples of a template or of data, for one graph.
+pub struct Quads {
+    /// Empty for the default graph (or the `WITH` graph), else the one graph name.
+    pub graph: Vec<Node> = []
+    pub triples: Vec<TriplePattern>
+}
+
+/// One operation of an update request.
+pub enum Update {
+    InsertData(Vec<Quads>)
+    DeleteData(Vec<Quads>)
+    /// `DELETE`/`INSERT` ... `WHERE`, and `DELETE WHERE`. `with` is empty when there is none.
+    Modify { with: str, delete: Vec<Quads>, insert: Vec<Quads>, using: Vec<str>, using_named: Vec<str>, pattern: Vec<Pattern> }
+    /// `into` is empty for the default graph.
+    Load { silent: bool, source: str, into: str }
+    Clear { silent: bool, target: Target }
+    Drop { silent: bool, target: Target }
+    Create { silent: bool, graph: str }
+    Add { silent: bool, source: Target, target: Target }
+    Move { silent: bool, source: Target, target: Target }
+    Copy { silent: bool, source: Target, target: Target }
+}
+
+/// A parsed update request: its operations in order.
+pub struct Request {
+    /// The base IRI in force at the end of the request.
+    pub base: str = ""
+    pub updates: Vec<Update> = []
+}
+
+/// Parses an update request. Relative IRIs resolve against `base`, which may be empty.
+pub fn parse_update(text: str, base: str) -> Request fails { rdf.io.SyntaxError } {
+    let p = new_parser(text, base)?
+    let request = Request {}
+    // The blank node labels of earlier operations, which a later one may not use again.
+    let earlier: Set<str> = Set.new()
+    loop {
+        prologue(mut p)?
+        if kind(p) == .End { break }
+        let labels: Set<str> = Set.new()
+        let op = update_operation(mut p)?
+        collect_labels(op, mut labels)
+        for label in labels.items_view() {
+            if earlier.contains_str(label) { fail syntax(p, "a blank node label is used in two operations") }
+        }
+        for label in labels.items_view() { let _ = earlier.insert(label.clone()) }
+        request.updates.push(op)
+        // Each operation has its own blank nodes and graph patterns.
+        p.labels = std.SecureMap.with_key(std.crypto.SipKey.from_bytes(b"blood-sparql-bn!"))
+        if !take_punct(mut p, ";") { break }
+    }
+    if kind(p) != .End { fail syntax(p, "unexpected text after the update") }
+    request.base = p.base.clone()
+    request
+}
+
+priv fn node_label(n: Node, mut labels: Set<str>) {
+    if n is .Term(t) && t is .Blank(label) && !label.starts_with("[]") { let _ = labels.insert(label.clone()) }
+}
+
+/// The blank node labels written in the data of an `INSERT DATA`.
+priv fn collect_labels(op: Update, mut labels: Set<str>) {
+    if op is .InsertData(all) {
+        for quads in all {
+            for t in quads.triples {
+                node_label(t.s, mut labels)
+                node_label(t.o, mut labels)
+            }
+        }
+    }
+}
+
+priv fn update_operation(mut p: Parser) -> Update fails { rdf.io.SyntaxError } {
+    if take_word(mut p, "LOAD") {
+        let silent = take_word(mut p, "SILENT")
+        let source = iri_ref(mut p)?
+        let into: str = ""
+        if take_word(mut p, "INTO") {
+            expect_word(mut p, "GRAPH")?
+            into = iri_ref(mut p)?
+        }
+        return .Load { silent, source, into }
+    }
+    if take_word(mut p, "CLEAR") {
+        let silent = take_word(mut p, "SILENT")
+        return .Clear { silent, target: graph_ref_all(mut p)? }
+    }
+    if take_word(mut p, "DROP") {
+        let silent = take_word(mut p, "SILENT")
+        return .Drop { silent, target: graph_ref_all(mut p)? }
+    }
+    if take_word(mut p, "CREATE") {
+        let silent = take_word(mut p, "SILENT")
+        expect_word(mut p, "GRAPH")?
+        return .Create { silent, graph: iri_ref(mut p)? }
+    }
+    if at_word(p, "ADD") || at_word(p, "MOVE") || at_word(p, "COPY") {
+        let which = std.text.ascii_upper_str(p.tokens[p.pos].text)
+        advance(mut p)
+        let silent = take_word(mut p, "SILENT")
+        let source = graph_or_default(mut p)?
+        expect_word(mut p, "TO")?
+        let target = graph_or_default(mut p)?
+        if which == "ADD" { return .Add { silent, source, target } }
+        if which == "MOVE" { return .Move { silent, source, target } }
+        return .Copy { silent, source, target }
+    }
+    let with: str = ""
+    if take_word(mut p, "WITH") { with = iri_ref(mut p)? }
+    let delete: Vec<Quads> = []
+    let insert: Vec<Quads> = []
+    if take_word(mut p, "INSERT") {
+        if with.len() == 0 && take_word(mut p, "DATA") { return .InsertData(quads(mut p, false, true)?) }
+        insert = quads(mut p, true, true)?
+    } else if take_word(mut p, "DELETE") {
+        if with.len() == 0 && take_word(mut p, "DATA") { return .DeleteData(quads(mut p, false, false)?) }
+        if with.len() == 0 && take_word(mut p, "WHERE") {
+            // The one block is both what to match and what to delete.
+            let block = quads(mut p, true, false)?
+            let pattern: Vec<Pattern> = []
+            for q in block {
+                if q.graph.len() == 0 {
+                    pattern.push(.Triples(q.triples.clone()))
+                } else {
+                    pattern.push(.Graph { name: q.graph[0].clone(), pattern: [.Triples(q.triples.clone())] })
+                }
+            }
+            return .Modify { with: "", delete: block, insert: [], using: [], using_named: [], pattern }
+        }
+        delete = quads(mut p, true, false)?
+        if take_word(mut p, "INSERT") { insert = quads(mut p, true, true)? }
+    } else {
+        fail syntax(p, "expected an update operation")
+    }
+    let using: Vec<str> = []
+    let using_named: Vec<str> = []
+    while take_word(mut p, "USING") {
+        if take_word(mut p, "NAMED") { using_named.push(iri_ref(mut p)?) } else { using.push(iri_ref(mut p)?) }
+    }
+    expect_word(mut p, "WHERE")?
+    let pattern = group_graph_pattern(mut p)?
+    check_group(pattern)?
+    .Modify { with, delete, insert, using, using_named, pattern }
+}
+
+priv fn graph_ref_all(mut p: Parser) -> Target fails { rdf.io.SyntaxError } {
+    if take_word(mut p, "DEFAULT") { return .Default }
+    if take_word(mut p, "NAMED") { return .AllNamed }
+    if take_word(mut p, "ALL") { return .All }
+    expect_word(mut p, "GRAPH")?
+    .Named(iri_ref(mut p)?)
+}
+
+priv fn graph_or_default(mut p: Parser) -> Target fails { rdf.io.SyntaxError } {
+    if take_word(mut p, "DEFAULT") { return .Default }
+    let _ = take_word(mut p, "GRAPH")
+    .Named(iri_ref(mut p)?)
+}
+
+/// `{ Quads }`: triples for the default graph and `GRAPH name { triples }` blocks. With
+/// `vars` false this is data, which holds no variable; with `blanks` false no blank node.
+priv fn quads(mut p: Parser, vars: bool, blanks: bool) -> Vec<Quads> fails { rdf.io.SyntaxError } {
+    expect_punct(mut p, "{")?
+    let was_vars = p.blank_vars
+    let was_ok = p.blanks_ok
+    p.blank_vars = false
+    p.blanks_ok = blanks
+    let out: Vec<Quads> = []
+    loop {
+        if at_punct(p, "}") || kind(p) == .End { break }
+        if take_word(mut p, "GRAPH") {
+            let name = var_or_iri(mut p)?
+            expect_punct(mut p, "{")?
+            let triples = quad_triples(mut p)?
+            expect_punct(mut p, "}")?
+            let _ = take_punct(mut p, ".")
+            out.push(Quads { graph: [name], triples })
+        } else {
+            let triples = quad_triples(mut p)?
+            if triples.len() == 0 { fail syntax(p, "expected triples or a GRAPH block") }
+            out.push(Quads { triples })
+        }
+    }
+    expect_punct(mut p, "}")?
+    p.blank_vars = was_vars
+    p.blanks_ok = was_ok
+    if !vars {
+        for q in out {
+            let bad = q.graph.len() > 0 && q.graph[0] is .Var(_)
+            for t in q.triples {
+                if t.s is .Var(_) || t.o is .Var(_) || t.p is .Var(_) { bad = true }
+            }
+            if bad { fail syntax(p, "data cannot hold a variable") }
+        }
+    }
+    out
+}
+
+/// A run of triples inside a quad block, up to the next `GRAPH` or `}`.
+priv fn quad_triples(mut p: Parser) -> Vec<TriplePattern> fails { rdf.io.SyntaxError } {
+    let out: Vec<TriplePattern> = []
+    while triples_start(p) {
+        triples_same_subject(mut p, mut out, false)?
+        if !take_punct(mut p, ".") { break }
+    }
+    out
+}

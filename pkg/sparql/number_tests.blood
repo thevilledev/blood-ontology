@@ -1,0 +1,135 @@
+namespace sparql
+
+priv fn lex(text: str, kind: NumberKind) -> str {
+    match parse_number(text, kind) {
+        .Some(n) => n.lexical(),
+        .None => "error",
+    }
+}
+
+test "numbers parse only their own lexical forms" {
+    assert lex("42", .Integer) == "42"
+    assert lex("+007", .Integer) == "7"
+    assert lex("-0", .Integer) == "0"
+    assert lex("4.2", .Integer) == "error"
+    assert lex("", .Integer) == "error"
+    assert lex("1e3", .Integer) == "error"
+    assert lex("4.20", .Decimal) == "4.2"
+    assert lex(".5", .Decimal) == "0.5"
+    assert lex("5.", .Decimal) == "5.0"
+    assert lex("-12", .Decimal) == "-12.0"
+    assert lex(".", .Decimal) == "error"
+    assert lex("1e3", .Decimal) == "error"
+    assert lex("1e3", .Double) == "1.0E3"
+    assert lex("1.5E-7", .Double) == "1.5E-7"
+    assert lex("100", .Double) == "1.0E2"
+    assert lex("0", .Double) == "0.0E0"
+    assert lex("-0.00123", .Double) == "-1.23E-3"
+    assert lex("INF", .Double) == "INF"
+    assert lex("-INF", .Double) == "-INF"
+    assert lex("NaN", .Double) == "NaN"
+    assert lex("e3", .Double) == "error"
+    assert lex("1e", .Double) == "error"
+    assert lex("0.1", .Float) == "1.0E-1"
+    assert lex("3.4028235E38", .Float) == "3.4028235E38"
+    assert lex("12345678901234567890123456789012345678901234567890", .Integer) == "error"
+}
+
+priv fn kind_name(n: Number) -> str {
+    match n {
+        .Integer(_) => "integer",
+        .Decimal(_) => "decimal",
+        .Float(_) => "float",
+        .Double(_) => "double",
+    }
+}
+
+priv fn calc(a: str, ak: NumberKind, op: Arith, b: str, bk: NumberKind) -> str {
+    let x = parse_number(a, ak)
+    let y = parse_number(b, bk)
+    if x is .Some(m) && y is .Some(n) {
+        return match m.combine(op, n) {
+            .Some(r) => "${r.lexical()} ${kind_name(r)}",
+            .None => "error",
+        }
+    }
+    "bad input"
+}
+
+test "arithmetic promotes to the wider type" {
+    assert calc("2", .Integer, .Add, "3", .Integer) == "5 integer"
+    assert calc("2", .Integer, .Mul, "1.5", .Decimal) == "3.0 decimal"
+    assert calc("7", .Integer, .Div, "2", .Integer) == "3.5 decimal"
+    assert calc("6", .Integer, .Div, "2", .Integer) == "3.0 decimal"
+    assert calc("1", .Integer, .Div, "0", .Integer) == "error"
+    assert calc("1", .Integer, .Div, "0", .Double) == "INF double"
+    assert calc("1.5", .Decimal, .Sub, "1", .Float) == "5.0E-1 float"
+    assert calc("1", .Float, .Add, "1", .Double) == "2.0E0 double"
+    assert calc("79228162514264337593543950335", .Integer, .Add, "1", .Integer) == "error"
+}
+
+test "numbers compare by value across types" {
+    let one = parse_number("1", .Integer)
+    let one_d = parse_number("1.0", .Decimal)
+    let two_f = parse_number("2", .Float)
+    let nan = parse_number("NaN", .Double)
+    if one is .Some(a) && one_d is .Some(b) && two_f is .Some(c) && nan is .Some(d) {
+        assert a.compare(b) == .Some(.Equal)
+        assert a.compare(c) == .Some(.Less)
+        assert c.compare(b) == .Some(.Greater)
+        assert a.compare(d).is_none()
+        assert d.is_falsy() && !a.is_falsy()
+    } else {
+        assert false
+    }
+}
+
+priv fn round_of(text: str, kind: NumberKind, how: Rounding) -> str {
+    if parse_number(text, kind) is .Some(n) && n.rounded(how) is .Some(r) { return r.lexical() }
+    "error"
+}
+
+test "rounding keeps the type and sends ties up" {
+    assert round_of("2.5", .Decimal, .Round) == "3.0"
+    assert round_of("-2.5", .Decimal, .Round) == "-2.0"
+    assert round_of("2.4999", .Decimal, .Round) == "2.0"
+    assert round_of("-1.2", .Decimal, .Ceil) == "-1.0"
+    assert round_of("-1.2", .Decimal, .Floor) == "-2.0"
+    assert round_of("-1.2", .Decimal, .Abs) == "1.2"
+    assert round_of("-7", .Integer, .Abs) == "7"
+    assert round_of("2.5", .Double, .Round) == "3.0E0"
+    assert round_of("-2.5", .Double, .Round) == "-2.0E0"
+}
+
+priv fn cast_of(text: str, kind: NumberKind, to: NumberKind) -> str {
+    if parse_number(text, kind) is .Some(n) && n.cast(to) is .Some(r) { return r.lexical() }
+    "error"
+}
+
+test "casts truncate to integer and refuse what has no exact value" {
+    assert cast_of("3.9", .Decimal, .Integer) == "3"
+    assert cast_of("-3.9", .Double, .Integer) == "-3"
+    assert cast_of("NaN", .Double, .Integer) == "error"
+    assert cast_of("INF", .Float, .Decimal) == "error"
+    assert cast_of("2", .Integer, .Double) == "2.0E0"
+    assert cast_of("0.5", .Double, .Decimal) == "0.5"
+}
+
+test "casting a number to a string follows XPath" {
+    assert cast_text("1.0", .Decimal) == "1"
+    assert cast_text("-2.50", .Decimal) == "-2.5"
+    assert cast_text("0E1", .Double) == "0"
+    assert cast_text("1.25", .Float) == "1.25"
+    assert cast_text("-7.875", .Double) == "-7.875"
+    assert cast_text("123456", .Double) == "123456"
+    assert cast_text("0.000001", .Double) == "0.000001"
+    assert cast_text("1e6", .Double) == "1.0E6"
+    assert cast_text("1e-7", .Double) == "1.0E-7"
+}
+
+priv fn cast_text(lexical: str, kind: NumberKind) -> str {
+    match parse_number(lexical, kind) {
+        .Some(n) => n.xpath_text(),
+        .None => "invalid",
+    }
+}

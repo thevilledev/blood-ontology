@@ -1,0 +1,150 @@
+/// RDF syntaxes and query result formats, by name and by file extension.
+namespace pipeline
+
+/// Something went wrong, with a message ready to show: it names the file, and the line and
+/// column where there is one.
+@derive(Eq, Show)
+pub struct Failure {
+    pub msg: str
+}
+
+/// An RDF syntax.
+@derive(Copy, Eq, Show)
+pub enum Format {
+    NTriples
+    NQuads
+    Turtle
+    TriG
+    /// Read only.
+    RdfXml
+}
+
+/// The syntax a name stands for: `nt`, `ntriples`, `nq`, `nquads`, `ttl`, `turtle`, `trig`,
+/// `rdf`, `rdfxml` or `xml`, in any letter case.
+pub fn format_named(name: str) -> Option<Format> {
+    let n = std.text.ascii_lower_str(name)
+    if n == "nt" || n == "ntriples" || n == "n-triples" { return .Some(.NTriples) }
+    if n == "nq" || n == "nquads" || n == "n-quads" { return .Some(.NQuads) }
+    if n == "ttl" || n == "turtle" { return .Some(.Turtle) }
+    if n == "trig" { return .Some(.TriG) }
+    if n == "rdf" || n == "rdfxml" || n == "rdf/xml" || n == "xml" || n == "owl" { return .Some(.RdfXml) }
+    .None
+}
+
+/// The part of a path after its last dot, in lower case; empty when the file name has none.
+priv fn extension(path: str) -> str {
+    let end = path.len()
+    let at = end
+    while at > 0 {
+        let b = path.byte(at - 1)
+        if b == '/' || b == '\\' { return "" }
+        if b == '.' {
+            let found: str = path[at..end].clone()
+            return std.text.ascii_lower_str(found)
+        }
+        at -= 1
+    }
+    ""
+}
+
+/// The syntax a file's extension stands for.
+pub fn format_of(path: str) -> Option<Format> {
+    let e = extension(path)
+    if e.len() == 0 { return .None }
+    format_named(e)
+}
+
+/// A form for the answer of a query.
+@derive(Copy, Eq, Show)
+pub enum ResultFormat {
+    /// SPARQL 1.1 Query Results TSV; `true` or `false` on a line for `ASK`.
+    Tsv
+    /// SPARQL 1.1 Query Results CSV; `true` or `false` on a line for `ASK`.
+    Csv
+    /// SPARQL 1.1 Query Results JSON.
+    Json
+    /// SPARQL Query Results XML.
+    Xml
+    /// N-Triples in sorted order, for `CONSTRUCT` and `DESCRIBE`.
+    NTriples
+    /// Turtle, for `CONSTRUCT` and `DESCRIBE`.
+    Turtle
+}
+
+/// The result format a name stands for: `tsv`, `csv`, `json`, `srj`, `xml`, `srx`, `nt`,
+/// `ntriples`, `ttl` or `turtle`, in any letter case.
+pub fn result_format_named(name: str) -> Option<ResultFormat> {
+    let n = std.text.ascii_lower_str(name)
+    if n == "tsv" { return .Some(.Tsv) }
+    if n == "csv" { return .Some(.Csv) }
+    if n == "json" || n == "srj" { return .Some(.Json) }
+    if n == "xml" || n == "srx" { return .Some(.Xml) }
+    if n == "nt" || n == "ntriples" || n == "n-triples" { return .Some(.NTriples) }
+    if n == "ttl" || n == "turtle" { return .Some(.Turtle) }
+    .None
+}
+
+/// The result format a file's extension stands for.
+pub fn result_format_of(path: str) -> Option<ResultFormat> {
+    let e = extension(path)
+    if e.len() == 0 { return .None }
+    result_format_named(e)
+}
+
+/// The lines of `text`, sorted, each ending in a newline.
+priv fn sorted_lines(text: str) -> str {
+    let lines: Vec<str> = []
+    for line in std.text.split(text, "\n") {
+        if line.len() > 0 { lines.push(line.clone()) }
+    }
+    lines.sort()
+    let out: str = ""
+    for line in lines {
+        out.push(line)
+        out.push("\n")
+    }
+    out
+}
+
+/// `ds` in an RDF syntax. N-Triples and N-Quads come out in sorted order, so the same
+/// statements always give the same text; N-Triples and Turtle hold the default graph only.
+pub fn write_rdf(ds: rdf.Dataset, format: Format, prefixes: rdf.io.Prefixes) -> str fails { Failure } {
+    match format {
+        .NTriples => sorted_lines(rdf.io.write_ntriples(ds)),
+        .NQuads => sorted_lines(rdf.io.write_nquads(ds)),
+        .Turtle => rdf.io.write_turtle(ds, prefixes),
+        .TriG => rdf.io.write_trig(ds, prefixes),
+        .RdfXml => fail Failure { msg: "RDF/XML can be read but not written; choose nt, nq, ttl or trig" },
+    }
+}
+
+/// The answer of a query in `format`. A table has no RDF form and a graph has no table form:
+/// asking for one is a failure that says which forms fit.
+pub fn render(r: sparql.Results, format: ResultFormat, prefixes: rdf.io.Prefixes) -> str fails { Failure } {
+    let text = try {
+        match r {
+            .Solutions { .. } => match format {
+                .Tsv => sparql.write_tsv(r)?,
+                .Csv => sparql.write_csv(r)?,
+                .Json => sparql.write_json(r)?,
+                .Xml => sparql.write_xml(r)?,
+                .NTriples | .Turtle => fail Failure { msg: "a SELECT answer is a table: choose tsv, csv, json or xml" },
+            },
+            .Boolean(yes) => match format {
+                .Tsv | .Csv => if yes { "true\n" } else { "false\n" },
+                .Json => sparql.write_json(r)?,
+                .Xml => sparql.write_xml(r)?,
+                .NTriples | .Turtle => fail Failure { msg: "an ASK answer is true or false: choose tsv, csv, json or xml" },
+            },
+            .Graph(ds) => match format {
+                .NTriples => write_rdf(ds, .NTriples, prefixes)?,
+                .Turtle => write_rdf(ds, .Turtle, prefixes)?,
+                .Tsv | .Csv | .Json | .Xml => fail Failure { msg: "a CONSTRUCT or DESCRIBE answer is a graph: choose nt or ttl" },
+            },
+        }
+    } catch {
+        sparql.QueryError { msg } => fail Failure { msg },
+        _ => ?,
+    }
+    text
+}

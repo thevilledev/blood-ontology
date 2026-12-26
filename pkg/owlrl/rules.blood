@@ -1,0 +1,228 @@
+/// Rules: triple patterns that, once all matched, add triples or report a contradiction.
+namespace owlrl
+
+/// A triple of term ids.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct Triple {
+    pub s: u32
+    pub p: u32
+    pub o: u32
+}
+
+/// One position of a pattern: a variable by number, or a term.
+@derive(Copy, Eq, Show)
+pub enum Arg {
+    Var(u32)
+    Const(u32)
+}
+
+/// A triple pattern.
+@derive(Copy, Eq, Show)
+pub struct Atom {
+    pub s: Arg
+    pub p: Arg
+    pub o: Arg
+}
+
+/// A condition on a rule's variables, checked once the whole body has matched.
+@derive(Copy, Eq, Show)
+pub enum Guard {
+    /// The variable is bound to a literal whose value is this whole number.
+    Number(u32, u8)
+}
+
+pub struct Rule {
+    /// The rule's name in the OWL 2 RL/RDF tables, such as `cax-sco`.
+    pub name: str
+    pub body: Vec<Atom>
+    /// The triples to add. Empty when the rule reports a contradiction.
+    pub head: Vec<Atom>
+    pub guards: Vec<Guard> = []
+    /// How many variables the rule has.
+    pub vars: u32
+    /// True when a match means the data contradicts itself.
+    pub contradiction: bool = false
+    /// The axiom a rule made from a list stands for, as a premise to show: `c
+    /// owl:intersectionOf l` and the like.
+    pub given: Vec<Triple> = []
+}
+
+/// A rule that could not be read.
+pub struct RuleError {
+    pub msg: str
+}
+
+priv const OWL: str = "http://www.w3.org/2002/07/owl#"
+priv const RDFS: str = "http://www.w3.org/2000/01/rdf-schema#"
+priv const RDF: str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+priv const XSD: str = "http://www.w3.org/2001/XMLSchema#"
+
+/// The OWL 2 RL/RDF rules that are plain patterns, one per line, named as in the tables of
+/// the OWL 2 Profiles recommendation, section 4.3. The rules over lists are built in
+/// `lists.blood`; the ones not here at all are listed in the README.
+priv const RULES: [str; 57] = [
+    // Table 4: equality. eq-ref is left out: `x owl:sameAs x` is not written down for every
+    // term, only for one that is the same as another.
+    "eq-sym: ?x owl:sameAs ?y -> ?y owl:sameAs ?x",
+    "eq-trans: ?x owl:sameAs ?y . ?y owl:sameAs ?z -> ?x owl:sameAs ?z",
+    "eq-rep-s: ?s owl:sameAs ?s2 . ?s ?p ?o -> ?s2 ?p ?o",
+    "eq-rep-p: ?p owl:sameAs ?p2 . ?s ?p ?o -> ?s ?p2 ?o",
+    "eq-rep-o: ?o owl:sameAs ?o2 . ?s ?p ?o -> ?s ?p ?o2",
+    "eq-diff1: ?x owl:sameAs ?y . ?x owl:differentFrom ?y -> false",
+    // Table 5: property axioms.
+    "prp-dom: ?p rdfs:domain ?c . ?x ?p ?y -> ?x rdf:type ?c",
+    "prp-rng: ?p rdfs:range ?c . ?x ?p ?y -> ?y rdf:type ?c",
+    "prp-fp: ?p rdf:type owl:FunctionalProperty . ?x ?p ?y1 . ?x ?p ?y2 -> ?y1 owl:sameAs ?y2",
+    "prp-ifp: ?p rdf:type owl:InverseFunctionalProperty . ?x1 ?p ?y . ?x2 ?p ?y -> ?x1 owl:sameAs ?x2",
+    "prp-irp: ?p rdf:type owl:IrreflexiveProperty . ?x ?p ?x -> false",
+    "prp-symp: ?p rdf:type owl:SymmetricProperty . ?x ?p ?y -> ?y ?p ?x",
+    "prp-asyp: ?p rdf:type owl:AsymmetricProperty . ?x ?p ?y . ?y ?p ?x -> false",
+    "prp-trp: ?p rdf:type owl:TransitiveProperty . ?x ?p ?y . ?y ?p ?z -> ?x ?p ?z",
+    "prp-spo1: ?p1 rdfs:subPropertyOf ?p2 . ?x ?p1 ?y -> ?x ?p2 ?y",
+    "prp-eqp1: ?p1 owl:equivalentProperty ?p2 . ?x ?p1 ?y -> ?x ?p2 ?y",
+    "prp-eqp2: ?p1 owl:equivalentProperty ?p2 . ?x ?p2 ?y -> ?x ?p1 ?y",
+    "prp-pdw: ?p1 owl:propertyDisjointWith ?p2 . ?x ?p1 ?y . ?x ?p2 ?y -> false",
+    "prp-inv1: ?p1 owl:inverseOf ?p2 . ?x ?p1 ?y -> ?y ?p2 ?x",
+    "prp-inv2: ?p1 owl:inverseOf ?p2 . ?x ?p2 ?y -> ?y ?p1 ?x",
+    "prp-npa1: ?x owl:sourceIndividual ?i1 . ?x owl:assertionProperty ?p . ?x owl:targetIndividual ?i2 . ?i1 ?p ?i2 -> false",
+    "prp-npa2: ?x owl:sourceIndividual ?i . ?x owl:assertionProperty ?p . ?x owl:targetValue ?lt . ?i ?p ?lt -> false",
+    // Table 6: classes.
+    "cls-nothing2: ?x rdf:type owl:Nothing -> false",
+    "cls-com: ?c1 owl:complementOf ?c2 . ?x rdf:type ?c1 . ?x rdf:type ?c2 -> false",
+    "cls-svf1: ?x owl:someValuesFrom ?y . ?x owl:onProperty ?p . ?u ?p ?v . ?v rdf:type ?y -> ?u rdf:type ?x",
+    "cls-svf2: ?x owl:someValuesFrom owl:Thing . ?x owl:onProperty ?p . ?u ?p ?v -> ?u rdf:type ?x",
+    "cls-avf: ?x owl:allValuesFrom ?y . ?x owl:onProperty ?p . ?u rdf:type ?x . ?u ?p ?v -> ?v rdf:type ?y",
+    "cls-hv1: ?x owl:hasValue ?y . ?x owl:onProperty ?p . ?u rdf:type ?x -> ?u ?p ?y",
+    "cls-hv2: ?x owl:hasValue ?y . ?x owl:onProperty ?p . ?u ?p ?y -> ?u rdf:type ?x",
+    "cls-maxc1: ?x owl:maxCardinality ?n . ?x owl:onProperty ?p . ?u rdf:type ?x . ?u ?p ?y -> false where ?n = 0",
+    "cls-maxc2: ?x owl:maxCardinality ?n . ?x owl:onProperty ?p . ?u rdf:type ?x . ?u ?p ?y1 . ?u ?p ?y2 -> ?y1 owl:sameAs ?y2 where ?n = 1",
+    "cls-maxqc1: ?x owl:maxQualifiedCardinality ?n . ?x owl:onProperty ?p . ?x owl:onClass ?c . ?u rdf:type ?x . ?u ?p ?y . ?y rdf:type ?c -> false where ?n = 0",
+    "cls-maxqc2: ?x owl:maxQualifiedCardinality ?n . ?x owl:onProperty ?p . ?x owl:onClass owl:Thing . ?u rdf:type ?x . ?u ?p ?y -> false where ?n = 0",
+    "cls-maxqc3: ?x owl:maxQualifiedCardinality ?n . ?x owl:onProperty ?p . ?x owl:onClass ?c . ?u rdf:type ?x . ?u ?p ?y1 . ?y1 rdf:type ?c . ?u ?p ?y2 . ?y2 rdf:type ?c -> ?y1 owl:sameAs ?y2 where ?n = 1",
+    "cls-maxqc4: ?x owl:maxQualifiedCardinality ?n . ?x owl:onProperty ?p . ?x owl:onClass owl:Thing . ?u rdf:type ?x . ?u ?p ?y1 . ?u ?p ?y2 -> ?y1 owl:sameAs ?y2 where ?n = 1",
+    // Table 7: class axioms.
+    "cax-sco: ?c1 rdfs:subClassOf ?c2 . ?x rdf:type ?c1 -> ?x rdf:type ?c2",
+    "cax-eqc1: ?c1 owl:equivalentClass ?c2 . ?x rdf:type ?c1 -> ?x rdf:type ?c2",
+    "cax-eqc2: ?c1 owl:equivalentClass ?c2 . ?x rdf:type ?c2 -> ?x rdf:type ?c1",
+    "cax-dw: ?c1 owl:disjointWith ?c2 . ?x rdf:type ?c1 . ?x rdf:type ?c2 -> false",
+    // Table 9: the schema vocabulary.
+    "scm-cls: ?c rdf:type owl:Class -> ?c rdfs:subClassOf ?c . ?c owl:equivalentClass ?c . ?c rdfs:subClassOf owl:Thing . owl:Nothing rdfs:subClassOf ?c",
+    "scm-sco: ?c1 rdfs:subClassOf ?c2 . ?c2 rdfs:subClassOf ?c3 -> ?c1 rdfs:subClassOf ?c3",
+    "scm-eqc1: ?c1 owl:equivalentClass ?c2 -> ?c1 rdfs:subClassOf ?c2 . ?c2 rdfs:subClassOf ?c1",
+    "scm-eqc2: ?c1 rdfs:subClassOf ?c2 . ?c2 rdfs:subClassOf ?c1 -> ?c1 owl:equivalentClass ?c2",
+    "scm-op: ?p rdf:type owl:ObjectProperty -> ?p rdfs:subPropertyOf ?p . ?p owl:equivalentProperty ?p",
+    "scm-dp: ?p rdf:type owl:DatatypeProperty -> ?p rdfs:subPropertyOf ?p . ?p owl:equivalentProperty ?p",
+    "scm-spo: ?p1 rdfs:subPropertyOf ?p2 . ?p2 rdfs:subPropertyOf ?p3 -> ?p1 rdfs:subPropertyOf ?p3",
+    "scm-eqp1: ?p1 owl:equivalentProperty ?p2 -> ?p1 rdfs:subPropertyOf ?p2 . ?p2 rdfs:subPropertyOf ?p1",
+    "scm-eqp2: ?p1 rdfs:subPropertyOf ?p2 . ?p2 rdfs:subPropertyOf ?p1 -> ?p1 owl:equivalentProperty ?p2",
+    "scm-dom1: ?p rdfs:domain ?c1 . ?c1 rdfs:subClassOf ?c2 -> ?p rdfs:domain ?c2",
+    "scm-dom2: ?p2 rdfs:domain ?c . ?p1 rdfs:subPropertyOf ?p2 -> ?p1 rdfs:domain ?c",
+    "scm-rng1: ?p rdfs:range ?c1 . ?c1 rdfs:subClassOf ?c2 -> ?p rdfs:range ?c2",
+    "scm-rng2: ?p2 rdfs:range ?c . ?p1 rdfs:subPropertyOf ?p2 -> ?p1 rdfs:range ?c",
+    "scm-hv: ?c1 owl:hasValue ?i . ?c1 owl:onProperty ?p1 . ?c2 owl:hasValue ?i . ?c2 owl:onProperty ?p2 . ?p1 rdfs:subPropertyOf ?p2 -> ?c1 rdfs:subClassOf ?c2",
+    "scm-svf1: ?c1 owl:someValuesFrom ?y1 . ?c1 owl:onProperty ?p . ?c2 owl:someValuesFrom ?y2 . ?c2 owl:onProperty ?p . ?y1 rdfs:subClassOf ?y2 -> ?c1 rdfs:subClassOf ?c2",
+    "scm-svf2: ?c1 owl:someValuesFrom ?y . ?c1 owl:onProperty ?p1 . ?c2 owl:someValuesFrom ?y . ?c2 owl:onProperty ?p2 . ?p1 rdfs:subPropertyOf ?p2 -> ?c1 rdfs:subClassOf ?c2",
+    "scm-avf1: ?c1 owl:allValuesFrom ?y1 . ?c1 owl:onProperty ?p . ?c2 owl:allValuesFrom ?y2 . ?c2 owl:onProperty ?p . ?y1 rdfs:subClassOf ?y2 -> ?c1 rdfs:subClassOf ?c2",
+    "scm-avf2: ?c1 owl:allValuesFrom ?y . ?c1 owl:onProperty ?p1 . ?c2 owl:allValuesFrom ?y . ?c2 owl:onProperty ?p2 . ?p1 rdfs:subPropertyOf ?p2 -> ?c2 rdfs:subClassOf ?c1",
+]
+
+/// The text of the built-in rules.
+pub fn rule_texts() -> Vec<str> {
+    let out: Vec<str> = []
+    for text in RULES { out.push(text.clone()) }
+    out
+}
+
+/// The full IRI a prefixed name of a rule stands for.
+priv fn expand(name: str) -> str fails { RuleError } {
+    if name.starts_with("<") && name.ends_with(">") && name.len() > 2 { return name[1..name.len() - 1].clone() }
+    if name.starts_with("owl:") { return "$OWL${name[4..]}" }
+    if name.starts_with("rdfs:") { return "$RDFS${name[5..]}" }
+    if name.starts_with("rdf:") { return "$RDF${name[4..]}" }
+    if name.starts_with("xsd:") { return "$XSD${name[4..]}" }
+    fail RuleError { msg: "unknown name $name in a rule" }
+}
+
+/// Reads one position of a pattern, numbering each new variable.
+priv fn parse_arg(word: str, mut names: Vec<str>, mut dict: rdf.Dictionary) -> Arg fails { RuleError } {
+    if word.starts_with("?") {
+        if word.len() == 1 { fail RuleError { msg: "a variable needs a name" } }
+        for i in 0..names.len() {
+            if names[i] == word { return .Var(i.to_u32()) }
+        }
+        names.push(word.clone())
+        return .Var((names.len() - 1).to_u32())
+    }
+    .Const(dict.iri(expand(word)?).raw)
+}
+
+/// Reads patterns separated by full stops.
+priv fn parse_atoms(words: [str], mut names: Vec<str>, mut dict: rdf.Dictionary) -> Vec<Atom> fails { RuleError } {
+    let out: Vec<Atom> = []
+    let at: u64 = 0
+    while at < words.len() {
+        if at + 3 > words.len() { fail RuleError { msg: "a pattern needs a subject, a predicate and an object" } }
+        let s = parse_arg(words[at], mut names, mut dict)?
+        let p = parse_arg(words[at + 1], mut names, mut dict)?
+        let o = parse_arg(words[at + 2], mut names, mut dict)?
+        out.push(Atom { s, p, o })
+        at += 3
+        if at < words.len() {
+            if words[at] != "." { fail RuleError { msg: "patterns are separated by a full stop" } }
+            at += 1
+            if at == words.len() { fail RuleError { msg: "a pattern is missing after the full stop" } }
+        }
+    }
+    out
+}
+
+/// Reads a rule written as `name: body -> head`, with patterns separated by ` . `, the head
+/// `false` for a contradiction, and an optional `where ?n = 1` at the end. Names are full
+/// IRIs in angle brackets or use the prefixes `rdf:`, `rdfs:`, `owl:` and `xsd:`.
+pub fn parse_rule(text: str, mut dict: rdf.Dictionary) -> Rule fails { RuleError } {
+    let words: Vec<str> = []
+    for word in std.text.split(text, " ") {
+        if word.len() > 0 { words.push(word.clone()) }
+    }
+    if words.len() == 0 || !words[0].ends_with(":") || words[0].len() < 2 { fail RuleError { msg: "a rule starts with its name and a colon" } }
+    let name: str = words[0][..words[0].len() - 1].clone()
+    let arrow: u64 = 0
+    let end = words.len()
+    for i in 0..words.len() {
+        if words[i] == "->" && arrow == 0 { arrow = i }
+        if words[i] == "where" && end == words.len() { end = i }
+    }
+    if arrow == 0 || arrow > end { fail RuleError { msg: "rule $name has no ->" } }
+    let names: Vec<str> = []
+    let body = parse_atoms(words[1..arrow], mut names, mut dict)?
+    if body.len() == 0 { fail RuleError { msg: "rule $name has no body" } }
+    if body.len() > 60 { fail RuleError { msg: "rule $name has too many patterns" } }
+    let bound = names.len()
+    let rule = Rule { name: name.clone(), body, head: [], vars: 0 }
+    if arrow + 2 == end && words[arrow + 1] == "false" {
+        rule.contradiction = true
+    } else {
+        rule.head = parse_atoms(words[arrow + 1..end], mut names, mut dict)?
+        if rule.head.len() == 0 { fail RuleError { msg: "rule $name has no head" } }
+    }
+    if names.len() != bound { fail RuleError { msg: "rule $name uses a variable in its head that its body does not bind" } }
+    let at = end + 1
+    while at < words.len() {
+        if at + 3 > words.len() || words[at + 1] != "=" { fail RuleError { msg: "rule $name: a condition reads ?n = 1" } }
+        let var = parse_arg(words[at], mut names, mut dict)?
+        let number = try { std.num.parse_u8(words[at + 2])? } catch {
+            std.Malformed { .. } => fail RuleError { msg: "rule $name: a condition compares with a small whole number" },
+            std.Overflow { .. } => fail RuleError { msg: "rule $name: a condition compares with a small whole number" },
+        }
+        let .Var(v) = var else { fail RuleError { msg: "rule $name: a condition is on a variable" } }
+        if names.len() != bound { fail RuleError { msg: "rule $name: a condition is on a variable the body does not bind" } }
+        rule.guards.push(.Number(v, number))
+        at += 3
+        if at < words.len() {
+            if words[at] != "," { fail RuleError { msg: "rule $name: conditions are separated by a comma" } }
+            at += 1
+        }
+    }
+    rule.vars = bound.to_u32()
+    rule
+}

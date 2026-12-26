@@ -1,0 +1,8 @@
+PREFIX : <http://example.org/rail#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+
+# Inverse, functional and sameAs: who operates the lines that serve Helsinki?
+SELECT ?line ?operator ?label WHERE {
+  ?line :serves :Helsinki ; :operatedBy ?operator .
+  ?operator rdfs:label ?label
+} ORDER BY ?line ?operator STR(?label)

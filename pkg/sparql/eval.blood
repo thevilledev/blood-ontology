@@ -1,0 +1,431 @@
+/// The evaluator: each operator of a plan turns tables into a table.
+namespace sparql
+
+/// How a query runs.
+pub struct Options {
+    /// What `NOW()` returns, as an `xsd:dateTime` lexical form. The engine reads no clock.
+    pub now: str = "1970-01-01T00:00:00Z"
+    /// The seed of `RAND()`, `UUID()` and `STRUUID()`.
+    pub seed: u64 = 0x9E3779B97F4A7C15
+    /// Query the union of every graph as the default graph, unless the query says `FROM`.
+    pub union_default: bool = false
+    /// Stop with an error once this many rows have been produced in all; 0 for no limit.
+    pub max_rows: u64 = 0
+    /// Evaluate exactly as written: no join reordering and no index joins. For testing.
+    pub naive: bool = false
+}
+
+/// The graph that triple patterns match against.
+@derive(Copy, Eq)
+priv enum Active {
+    Default
+    Named(rdf.TermId)
+}
+
+/// The state of one running query.
+priv struct Run {
+    terms: Terms
+    width: u64 = 0
+    base: str
+    now: str
+    rng: u64
+    naive: bool
+    max_rows: u64
+    /// Rows produced so far, for `max_rows`.
+    made: u64 = 0
+    /// The row an `EXISTS` is being evaluated for; empty outside one.
+    outer: Vec<u32> = []
+    active: Active = .Default
+    /// The graphs that make up the default graph, unless `union_default`.
+    default_graphs: Vec<rdf.TermId>
+    union_default: bool
+    /// The graphs `GRAPH` ranges over.
+    named_graphs: Vec<rdf.TermId>
+    matchers: std.SecureMap<str, regex.Matcher>
+    /// The message of a failure inside an `EXISTS`, which an expression cannot raise itself.
+    failed: str = ""
+    /// The row a `BIND` or `SELECT` expression is evaluated for. `BNODE("x")` names one node
+    /// per row, shared by every expression of a run of such bindings; `labels` holds them
+    /// under row and string, and empties when any other operator finishes.
+    tick: u64 = 0
+    labels: Map<str, rdf.TermId>
+}
+
+priv fn too_many() -> QueryError { QueryError { msg: "the query produced more rows than its limit allows" } }
+
+/// Counts rows against the limit.
+priv fn charge(mut run: Run, rows: u64) fails { QueryError } {
+    run.made += rows
+    if run.max_rows > 0 && run.made > run.max_rows { fail too_many() }
+}
+
+/// The table every leaf starts from: one row, holding the bindings of the enclosing `EXISTS` row.
+priv fn seed_table(run: Run) -> Table {
+    if run.outer.len() == 0 { return unit_table(run.width) }
+    Table { width: run.width, rows: 1, cells: run.outer.clone() }
+}
+
+/// True for an operator that can be evaluated row by row against the index.
+priv fn is_leaf(plan: Plan, op: u32) -> bool {
+    match plan.ops[op.to_u64()] {
+        .Bgp(_) => true,
+        .Path { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn eval(plan: Plan, mut run: Run, st: rdf.store.Store, op: u32) -> Table fails { QueryError } {
+    let out = match plan.ops[op.to_u64()] {
+        .Unit => seed_table(run),
+        .Bgp(triples) => eval_bgp(mut run, st, triples, seed_table(run))?,
+        .Path { s, path, o } => eval_path(mut run, st, s, path, o, seed_table(run))?,
+        .Join(a, b) => {
+            let left = eval(plan, mut run, st, a)?
+            if !run.naive && is_leaf(plan, b) {
+                eval_leaf(plan, mut run, st, b, left)?
+            } else {
+                let right = eval(plan, mut run, st, b)?
+                join(left, right)
+            }
+        }
+        .LeftJoin { left, right, filter } => {
+            let l = eval(plan, mut run, st, left)?
+            if !run.naive && is_leaf(plan, right) {
+                left_join_leaf(plan, mut run, st, l, right, filter)?
+            } else {
+                let r = eval(plan, mut run, st, right)?
+                left_join(plan, mut run, st, l, r, filter)
+            }
+        }
+        .Filter { input, conds } => {
+            let t = eval(plan, mut run, st, input)?
+            let kept = empty_table(t.width)
+            for i in 0..t.rows {
+                if passes(plan, mut run, st, conds, row_of(t, i)) { push_row(mut kept, row_of(t, i)) }
+            }
+            kept
+        }
+        .Union(a, b) => {
+            let t = eval(plan, mut run, st, a)?
+            let more = eval(plan, mut run, st, b)?
+            for v in more.cells { t.cells.push(v) }
+            t.rows += more.rows
+            t
+        }
+        .Minus(a, b) => {
+            let left = eval(plan, mut run, st, a)?
+            let right = eval(plan, mut run, st, b)?
+            minus(left, right)
+        }
+        .Graph { name, input } => eval_graph(plan, mut run, st, name, input)?,
+        .Extend { input, var, expr } => {
+            let t = eval(plan, mut run, st, input)?
+            for i in 0..t.rows {
+                run.tick = i
+                let value = eval_expr(plan, mut run, st, expr, row_of(t, i))
+                if value is .Some(v) { t.cells[i * t.width + var.to_u64()] = to_id(mut run, st, v).raw }
+            }
+            t
+        }
+        .Values { vars, rows, cells } => {
+            let t = empty_table(run.width)
+            for r in 0..rows {
+                let start = t.cells.len()
+                for _ in 0..run.width { t.cells.push(0) }
+                for c in 0..vars.len() { t.cells[start + vars[c].to_u64()] = cells[r * vars.len() + c] }
+                t.rows += 1
+            }
+            t
+        }
+        .Group { input, keys, key_vars, aggs } => {
+            let t = eval(plan, mut run, st, input)?
+            group_rows(plan, mut run, st, t, keys, key_vars, aggs)
+        }
+        .Project { input, vars } => {
+            let t = eval(plan, mut run, st, input)?
+            let keep: Vec<bool> = Vec.filled(t.width, false)
+            for v in vars { keep[v.to_u64()] = true }
+            for i in 0..t.cells.len() {
+                if !keep[i % t.width] { t.cells[i] = 0 }
+            }
+            t
+        }
+        .Distinct(input) => {
+            let t = eval(plan, mut run, st, input)?
+            distinct(t)
+        }
+        .Order { input, keys } => {
+            let t = eval(plan, mut run, st, input)?
+            sort_rows(plan, mut run, st, t, keys)
+        }
+        .Slice { input, offset, limit } => {
+            let t = eval(plan, mut run, st, input)?
+            let from = std.num.min(offset, t.rows)
+            let count = match limit {
+                .Some(n) => std.num.min(n, t.rows - from),
+                .None => t.rows - from,
+            }
+            let kept = empty_table(t.width)
+            for i in from..from + count { push_row(mut kept, row_of(t, i)) }
+            kept
+        }
+    }
+    if run.failed.len() > 0 { fail QueryError { msg: run.failed.clone() } }
+    if run.labels.len() > 0 && !(plan.ops[op.to_u64()] is .Extend { .. }) { run.labels = Map.new() }
+    charge(mut run, out.rows)?
+    out
+}
+
+/// True when every condition is true for the row. An error counts as false.
+priv fn passes(plan: Plan, mut run: Run, st: rdf.store.Store, conds: [CExpr], row: [u32]) -> bool {
+    for c in conds {
+        if !is_true(test_expr(plan, mut run, st, c, row)) { return false }
+    }
+    true
+}
+
+/// True when the pattern `op` has a solution with the bindings of `row` in force.
+priv fn exists(plan: Plan, mut run: Run, st: rdf.store.Store, op: u32, row: [u32]) -> bool {
+    let merged: Vec<u32> = []
+    for i in 0..row.len() {
+        let v = row[i]
+        merged.push(if v == 0 && run.outer.len() > 0 { run.outer[i] } else { v })
+    }
+    let saved = std.mem.replace(mut run.outer, merged)
+    let found = try {
+        eval(plan, mut run, st, op)?.rows > 0
+    } catch {
+        QueryError { msg } => {
+            run.failed = msg
+            false
+        }
+    }
+    run.outer = saved
+    found
+}
+
+/// Evaluates a leaf once per row of `seed`, extending that row.
+priv fn eval_leaf(plan: Plan, mut run: Run, st: rdf.store.Store, op: u32, move seed: Table) -> Table fails { QueryError } {
+    match plan.ops[op.to_u64()] {
+        .Bgp(triples) => eval_bgp(mut run, st, triples, seed)?,
+        .Path { s, path, o } => eval_path(mut run, st, s, path, o, seed)?,
+        _ => seed,
+    }
+}
+
+/// `OPTIONAL` with a leaf on the right: each left row is extended through the index, and
+/// kept as it is when nothing extends it or the condition rejects every extension.
+priv fn left_join_leaf(plan: Plan, mut run: Run, st: rdf.store.Store, move left: Table, right: u32, filter: [CExpr]) -> Table fails { QueryError } {
+    let out = empty_table(left.width)
+    for i in 0..left.rows {
+        let one = empty_table(left.width)
+        push_row(mut one, row_of(left, i))
+        let found = eval_leaf(plan, mut run, st, right, one)?
+        let kept: u64 = 0
+        for j in 0..found.rows {
+            if passes(plan, mut run, st, filter, row_of(found, j)) {
+                push_row(mut out, row_of(found, j))
+                kept += 1
+            }
+        }
+        if kept == 0 { push_row(mut out, row_of(left, i)) }
+        charge(mut run, found.rows)?
+    }
+    out
+}
+
+/// `GRAPH name { input }`: evaluates `input` against one named graph, or against each in turn.
+priv fn eval_graph(plan: Plan, mut run: Run, st: rdf.store.Store, name: Slot, input: u32) -> Table fails { QueryError } {
+    let saved = run.active
+    let out = empty_table(run.width)
+    let graphs: Vec<rdf.TermId> = []
+    let var: u64 = 0
+    let has_var = false
+    match name {
+        .Const(g) => {
+            if run.named_graphs.contains(g) { graphs.push(g) }
+        }
+        .Var(v) => {
+            var = v.to_u64()
+            has_var = true
+            let fixed = if run.outer.len() > 0 { run.outer[var] } else { 0 }
+            for g in run.named_graphs {
+                if fixed == 0 || fixed == g.raw { graphs.push(g) }
+            }
+        }
+    }
+    for g in graphs {
+        run.active = .Named(g)
+        let t = eval(plan, mut run, st, input)?
+        for i in 0..t.rows {
+            let row = row_of(t, i)
+            // The pattern may have bound the graph variable itself, to this graph or another.
+            if !has_var || row[var] == 0 || row[var] == g.raw {
+                push_row(mut out, row)
+                if has_var { out.cells[(out.rows - 1) * out.width + var] = g.raw }
+            }
+        }
+    }
+    run.active = saved
+    out
+}
+
+// ---- Basic graph patterns ----
+
+/// The term a slot holds for a row, or 0 for an unbound variable.
+priv fn slot_value(slot: Slot, row: [u32]) -> u32 {
+    match slot {
+        .Const(id) => id.raw,
+        .Var(v) => row[v.to_u64()],
+    }
+}
+
+priv fn pattern_term(v: u32) -> Option<rdf.TermId> {
+    if v == 0 { .None } else { .Some(rdf.TermId { raw: v }) }
+}
+
+/// Binds a slot of the row that starts at `start` to `id`. False when the slot is a variable
+/// the row already binds to something else.
+priv fn bind(mut cells: Vec<u32>, start: u64, slot: Slot, id: rdf.TermId) -> bool {
+    match slot {
+        .Const(_) => true,
+        .Var(v) => {
+            let at = start + v.to_u64()
+            if cells[at] == 0 {
+                cells[at] = id.raw
+                return true
+            }
+            cells[at] == id.raw
+        }
+    }
+}
+
+/// The triples of the active graph that match, each once. `visit` gets subject, predicate
+/// and object.
+priv fn scan_active(run: Run, st: rdf.store.Store, s: u32, p: u32, o: u32, visit: (rdf.Quad) -> ()) {
+    let pattern = rdf.store.Pattern { s: pattern_term(s), p: pattern_term(p), o: pattern_term(o) }
+    match run.active {
+        .Named(g) => {
+            pattern.g = .Some(g)
+            let _ = st.scan(pattern) { q =>
+                visit(q)
+                true
+            }
+        }
+        .Default => {
+            if run.union_default {
+                // Graph is the last key of every index this scan can use, so one triple in
+                // several graphs arrives as neighbours.
+                let last = rdf.Quad.triple(rdf.DEFAULT_GRAPH, rdf.DEFAULT_GRAPH, rdf.DEFAULT_GRAPH)
+                let _ = st.scan(pattern) { q =>
+                    if q.s != last.s || q.p != last.p || q.o != last.o {
+                        last = q
+                        visit(q)
+                    }
+                    true
+                }
+            } else if run.default_graphs.len() == 1 {
+                pattern.g = .Some(run.default_graphs[0])
+                let _ = st.scan(pattern) { q =>
+                    visit(q)
+                    true
+                }
+            } else {
+                let seen: Set<rdf.Quad> = Set.new()
+                for g in run.default_graphs {
+                    pattern.g = .Some(g)
+                    let _ = st.scan(pattern) { q =>
+                        if seen.insert(rdf.Quad.triple(q.s, q.p, q.o)) { visit(q) }
+                        true
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Extends every row of `seed` by the triple patterns, one pattern at a time.
+priv fn eval_bgp(mut run: Run, st: rdf.store.Store, triples: [Triple], move seed: Table) -> Table fails { QueryError } {
+    let current = seed
+    let order = bgp_order(run, st, triples, current)
+    for at in order {
+        let t = triples[at]
+        let next = empty_table(current.width)
+        for r in 0..current.rows {
+            let row = row_of(current, r)
+            scan_active(run, st, slot_value(t.s, row), slot_value(t.p, row), slot_value(t.o, row)) { q =>
+                let start = next.cells.len()
+                for v in row { next.cells.push(v) }
+                if bind(mut next.cells, start, t.s, q.s) && bind(mut next.cells, start, t.p, q.p) && bind(mut next.cells, start, t.o, q.o) {
+                    next.rows += 1
+                } else {
+                    next.cells.truncate(start)
+                }
+            }
+            if run.max_rows > 0 && run.made + next.rows > run.max_rows { fail too_many() }
+        }
+        current = next
+    }
+    current
+}
+
+/// The order to match triple patterns in: greedily the one expected to match fewest, counting
+/// a variable bound by an earlier pattern as fixed.
+priv fn bgp_order(run: Run, st: rdf.store.Store, triples: [Triple], seed: Table) -> Vec<u64> {
+    let order: Vec<u64> = []
+    if run.naive || triples.len() < 2 {
+        for i in 0..triples.len() { order.push(i) }
+        return order
+    }
+    let bound: Vec<bool> = Vec.filled(seed.width, false)
+    if seed.rows > 0 {
+        let first = row_of(seed, 0)
+        for i in 0..seed.width { bound[i] = first[i] != 0 }
+    }
+    let used: Vec<bool> = Vec.filled(triples.len(), false)
+    for _ in 0..triples.len() {
+        let best: u64 = 0
+        let best_cost: u64 = std.u64.MAX
+        for i in 0..triples.len() {
+            if !used[i] {
+                let cost = triple_cost(st, triples[i], bound)
+                if cost < best_cost {
+                    best = i
+                    best_cost = cost
+                }
+            }
+        }
+        used[best] = true
+        order.push(best)
+        let t = triples[best]
+        if t.s is .Var(v) { bound[v.to_u64()] = true }
+        if t.p is .Var(v) { bound[v.to_u64()] = true }
+        if t.o is .Var(v) { bound[v.to_u64()] = true }
+    }
+    order
+}
+
+priv fn const_term(slot: Slot) -> Option<rdf.TermId> {
+    match slot {
+        .Const(id) => .Some(id),
+        .Var(_) => .None,
+    }
+}
+
+priv fn is_bound(slot: Slot, bound: [bool]) -> bool {
+    match slot {
+        .Const(_) => false,
+        .Var(v) => bound[v.to_u64()],
+    }
+}
+
+/// A rough count of the matches of one pattern per input row.
+priv fn triple_cost(st: rdf.store.Store, t: Triple, bound: [bool]) -> u64 {
+    let pattern = rdf.store.Pattern { s: const_term(t.s), p: const_term(t.p), o: const_term(t.o) }
+    let cost = st.count_up_to(pattern, 1000) * 64
+    // A bound subject or object usually leaves a handful of matches; a bound predicate helps little.
+    if is_bound(t.s, bound) { cost = cost / 64 + 1 }
+    if is_bound(t.o, bound) { cost = cost / 32 + 1 }
+    if is_bound(t.p, bound) { cost = cost / 2 + 1 }
+    cost
+}

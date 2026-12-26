@@ -1,0 +1,473 @@
+/// XSD numbers as SPARQL arithmetic sees them: four types with promotion between them.
+///
+/// `xsd:integer` and `xsd:decimal` are both held as a 96-bit decimal, so a value past 28
+/// digits is an error rather than exact. Every type derived from `xsd:integer` computes as
+/// `xsd:integer`.
+namespace sparql
+
+priv const XSD: str = "http://www.w3.org/2001/XMLSchema#"
+
+/// One numeric value.
+@derive(Copy, Show)
+pub enum Number {
+    Integer(decimal.Decimal)
+    Decimal(decimal.Decimal)
+    /// Held as an `f64` that is always exactly an `f32` value.
+    Float(f64)
+    Double(f64)
+}
+
+/// The numeric type a datatype IRI names, for parsing its lexical forms.
+@derive(Copy, Eq, Show)
+pub enum NumberKind {
+    Integer
+    Decimal
+    Float
+    Double
+}
+
+/// The numeric kind of a datatype IRI; `.None` when the datatype is not numeric.
+pub fn number_kind(datatype: str) -> Option<NumberKind> {
+    if !datatype.starts_with(XSD) { return .None }
+    let local: view str = datatype[XSD.len()..]
+    if local == "integer" { return .Some(.Integer) }
+    if local == "decimal" { return .Some(.Decimal) }
+    if local == "double" { return .Some(.Double) }
+    if local == "float" { return .Some(.Float) }
+    if local == "int" || local == "long" || local == "short" || local == "byte" || local == "nonNegativeInteger" || local == "positiveInteger" || local == "nonPositiveInteger" || local == "negativeInteger" || local == "unsignedLong" || local == "unsignedInt" || local == "unsignedShort" || local == "unsignedByte" {
+        return .Some(.Integer)
+    }
+    .None
+}
+
+/// The datatype IRI a computed number is written with.
+pub fn Number.datatype(n: Number) -> str {
+    match n {
+        .Integer(_) => "http://www.w3.org/2001/XMLSchema#integer",
+        .Decimal(_) => "http://www.w3.org/2001/XMLSchema#decimal",
+        .Float(_) => "http://www.w3.org/2001/XMLSchema#float",
+        .Double(_) => "http://www.w3.org/2001/XMLSchema#double",
+    }
+}
+
+/// Reads a lexical form of one numeric kind; `.None` when it is not a valid one or does not fit.
+pub fn parse_number(lexical: str, kind: NumberKind) -> Option<Number> {
+    let text = lexical.trim()
+    match kind {
+        .Integer => {
+            let d = parse_decimal_text(text, false)?
+            .Some(.Integer(d))
+        }
+        .Decimal => {
+            let d = parse_decimal_text(text, true)?
+            .Some(.Decimal(d))
+        }
+        .Float => {
+            let x = parse_double_text(text)?
+            .Some(.Float(narrow(x)))
+        }
+        .Double => {
+            let x = parse_double_text(text)?
+            .Some(.Double(x))
+        }
+    }
+}
+
+/// The nearest `f32` value, as an `f64`.
+priv fn narrow(x: f64) -> f64 { x.to_f32().to_f64() }
+
+/// Where the digits of `text` end, starting at `at`.
+priv fn digits_to(text: str, at: u64) -> u64 {
+    let i = at
+    while i < text.len() && text.byte(i) >= '0' && text.byte(i) <= '9' { i += 1 }
+    i
+}
+
+/// Parses `[+-]?digits` or, with `point`, `[+-]?(digits(.digits*)?|.digits)`.
+priv fn parse_decimal_text(text: str, point: bool) -> Option<decimal.Decimal> {
+    let n = text.len()
+    let at: u64 = 0
+    let negative = false
+    if at < n && (text.byte(at) == '+' || text.byte(at) == '-') {
+        negative = text.byte(at) == '-'
+        at += 1
+    }
+    let whole_end = digits_to(text, at)
+    let frac_from = whole_end
+    let frac_end = whole_end
+    if point && whole_end < n && text.byte(whole_end) == '.' {
+        frac_from = whole_end + 1
+        frac_end = digits_to(text, frac_from)
+    }
+    if frac_end != n { return .None }
+    if whole_end == at && frac_end == frac_from { return .None }
+    // Rebuild the form the decimal parser is sure to take: no plus, a digit on each side.
+    let clean: str = if negative { "-" } else { "" }
+    if whole_end == at { clean.push("0") } else { clean.push(text[at..whole_end]) }
+    if frac_end > frac_from {
+        clean.push(".")
+        clean.push(text[frac_from..frac_end])
+    }
+    try {
+        .Some(decimal.Decimal.parse_exact(clean)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+        decimal.Inexact { .. } => .None,
+    }
+}
+
+/// Parses an `xsd:double` lexical form, `INF`, `-INF` and `NaN` included.
+priv fn parse_double_text(text: str) -> Option<f64> {
+    if text == "INF" || text == "+INF" { return .Some(std.f64.INFINITY) }
+    if text == "-INF" { return .Some(std.f64.NEG_INFINITY) }
+    if text == "NaN" { return .Some(std.f64.NAN) }
+    let n = text.len()
+    let at: u64 = 0
+    if at < n && (text.byte(at) == '+' || text.byte(at) == '-') { at += 1 }
+    let whole_end = digits_to(text, at)
+    let end = whole_end
+    let digits = whole_end - at
+    if end < n && text.byte(end) == '.' {
+        let frac_end = digits_to(text, end + 1)
+        digits += frac_end - (end + 1)
+        end = frac_end
+    }
+    if digits == 0 { return .None }
+    if end < n && (text.byte(end) == 'e' || text.byte(end) == 'E') {
+        let exp = end + 1
+        if exp < n && (text.byte(exp) == '+' || text.byte(exp) == '-') { exp += 1 }
+        let exp_end = digits_to(text, exp)
+        if exp_end == exp { return .None }
+        end = exp_end
+    }
+    if end != n { return .None }
+    let plain: view str = if text.byte(0) == '+' { text[1..] } else { text[0..] }
+    try {
+        .Some(std.num.parse_f64(plain)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+/// The canonical lexical form of a number.
+pub fn Number.lexical(n: Number) -> str {
+    match n {
+        .Integer(d) => d.to_str(),
+        .Decimal(d) => {
+            let out = d.normalize().to_str()
+            if !out.contains(".") { out.push(".0") }
+            out
+        }
+        .Float(x) => {
+            let out: str = ""
+            push_float(mut out, x, true)
+            out
+        }
+        .Double(x) => {
+            let out: str = ""
+            push_float(mut out, x, false)
+            out
+        }
+    }
+}
+
+/// Appends the XSD canonical form of a float: one digit, a point, the rest, `E`, the exponent.
+priv fn push_float(mut out: str, x: f64, single: bool) {
+    if x.is_nan() {
+        out.push("NaN")
+        return
+    }
+    if x.is_infinite() {
+        out.push(if x > 0.0 { "INF" } else { "-INF" })
+        return
+    }
+    let short: str = ""
+    if single { std.text.push_f32_shortest(mut short, x.to_f32()) } else { std.text.push_f64_shortest(mut short, x) }
+    // `short` is [-]digits[.digits][e[-]digits]. Collect its digits and where the point falls.
+    let n = short.len()
+    let at: u64 = 0
+    if at < n && short.byte(at) == '-' {
+        out.push("-")
+        at += 1
+    }
+    let digits: str = ""
+    let point: i64 = 0
+    let seen_point = false
+    while at < n {
+        let c = short.byte(at)
+        if c == '.' {
+            seen_point = true
+        } else {
+            if c < '0' || c > '9' { break }
+            digits.push(short[at..at + 1])
+            if !seen_point { point += 1 }
+        }
+        at += 1
+    }
+    if at < n && (short.byte(at) == 'e' || short.byte(at) == 'E') {
+        let exp: view str = short[at + 1..]
+        point += std.num.parse_i64(exp) ?? 0
+    }
+    let first: u64 = 0
+    while first < digits.len() && digits.byte(first) == '0' { first += 1 }
+    if first == digits.len() {
+        out.push("0.0E0")
+        return
+    }
+    let last = digits.len()
+    while last > first + 1 && digits.byte(last - 1) == '0' { last -= 1 }
+    out.push(digits[first..first + 1])
+    out.push(".")
+    if last > first + 1 { out.push(digits[first + 1..last]) } else { out.push("0") }
+    out.push("E")
+    out.push_i64(point - first.to_i64() - 1)
+}
+
+/// 0 for integer up to 3 for double: the wider operand decides the type of a result.
+priv fn Number.rank(n: Number) -> u8 {
+    match n {
+        .Integer(_) => 0,
+        .Decimal(_) => 1,
+        .Float(_) => 2,
+        .Double(_) => 3,
+    }
+}
+
+/// The value as a float, exact for the two float types and nearest for the others.
+pub fn Number.to_f64(n: Number) -> f64 {
+    match n {
+        .Integer(d) => d.to_f64(),
+        .Decimal(d) => d.to_f64(),
+        .Float(x) => x,
+        .Double(x) => x,
+    }
+}
+
+/// The value as a decimal; `.None` for a float type.
+priv fn Number.exact(n: Number) -> Option<decimal.Decimal> {
+    match n {
+        .Integer(d) => .Some(d),
+        .Decimal(d) => .Some(d),
+        .Float(_) => .None,
+        .Double(_) => .None,
+    }
+}
+
+/// True when the number is zero or NaN, the two numbers whose effective boolean value is false.
+pub fn Number.is_falsy(n: Number) -> bool {
+    match n {
+        .Integer(d) => d.is_zero(),
+        .Decimal(d) => d.is_zero(),
+        .Float(x) => x == 0.0 || x.is_nan(),
+        .Double(x) => x == 0.0 || x.is_nan(),
+    }
+}
+
+/// The four arithmetic operators.
+@derive(Copy, Eq, Show)
+pub enum Arith {
+    Add
+    Sub
+    Mul
+    Div
+}
+
+/// `a op b` with XPath type promotion. `.None` when the result does not fit or an exact
+/// division is by zero. Dividing two integers gives a decimal.
+pub fn Number.combine(a: Number, op: Arith, b: Number) -> Option<Number> {
+    let rank = std.num.max(a.rank(), b.rank())
+    if rank >= 2 {
+        let x = a.to_f64()
+        let y = b.to_f64()
+        let r = match op {
+            .Add => x + y,
+            .Sub => x - y,
+            .Mul => x * y,
+            .Div => x / y,
+        }
+        if rank == 2 { return .Some(.Float(narrow(r))) }
+        return .Some(.Double(r))
+    }
+    let x = a.exact()?
+    let y = b.exact()?
+    let r = exact_combine(x, op, y)?
+    if rank == 0 && op != .Div { return .Some(.Integer(r)) }
+    .Some(.Decimal(r.normalize()))
+}
+
+priv fn exact_combine(x: decimal.Decimal, op: Arith, y: decimal.Decimal) -> Option<decimal.Decimal> {
+    try {
+        match op {
+            .Add => .Some(x.checked_add(y)?),
+            .Sub => .Some(x.checked_sub(y)?),
+            .Mul => .Some(x.checked_mul(y)?),
+            .Div => .Some(x.checked_div(y)?),
+        }
+    } catch {
+        std.Overflow { .. } => .None,
+        std.DivByZero { .. } => .None,
+    }
+}
+
+/// The number with its sign flipped.
+pub fn Number.negated(n: Number) -> Number {
+    match n {
+        .Integer(d) => .Integer(d.neg()),
+        .Decimal(d) => .Decimal(d.neg()),
+        .Float(x) => .Float(0.0 - x),
+        .Double(x) => .Double(0.0 - x),
+    }
+}
+
+/// How `a` orders against `b` by value; `.None` when either is NaN.
+pub fn Number.compare(a: Number, b: Number) -> Option<Ordering> {
+    if a.rank() < 2 && b.rank() < 2 {
+        let x = a.exact()?
+        let y = b.exact()?
+        return .Some(x.cmp(y))
+    }
+    let x = a.to_f64()
+    let y = b.to_f64()
+    if x.is_nan() || y.is_nan() { return .None }
+    if x < y { return .Some(.Less) }
+    if x > y { return .Some(.Greater) }
+    .Some(.Equal)
+}
+
+/// The rounding functions of SPARQL.
+@derive(Copy, Eq, Show)
+pub enum Rounding {
+    Abs
+    Ceil
+    Floor
+    /// To the nearest integer, a tie going up.
+    Round
+}
+
+/// `ABS`, `CEIL`, `FLOOR` or `ROUND` of a number, in the number's own type.
+pub fn Number.rounded(n: Number, how: Rounding) -> Option<Number> {
+    match n {
+        .Integer(d) => .Some(.Integer(if how == .Abs { d.abs() } else { d })),
+        .Decimal(d) => {
+            let r = exact_rounded(d, how)?
+            .Some(.Decimal(r))
+        }
+        .Float(x) => .Some(.Float(float_rounded(x, how))),
+        .Double(x) => .Some(.Double(float_rounded(x, how))),
+    }
+}
+
+priv fn exact_rounded(d: decimal.Decimal, how: Rounding) -> Option<decimal.Decimal> {
+    try {
+        match how {
+            .Abs => .Some(d.abs()),
+            .Ceil => .Some(d.ceil()?),
+            .Floor => .Some(d.floor()?),
+            .Round => {
+                let half = decimal.Decimal.from_i64_scale(5, 1)?
+                .Some(d.checked_add(half)?.floor()?)
+            }
+        }
+    } catch {
+        std.Overflow { .. } => .None,
+        decimal.InvalidScale { .. } => .None,
+    }
+}
+
+priv fn float_rounded(x: f64, how: Rounding) -> f64 {
+    match how {
+        .Abs => x.abs(),
+        .Ceil => x.ceil(),
+        .Floor => x.floor(),
+        .Round => (x + 0.5).floor(),
+    }
+}
+
+/// The number cast to another numeric kind, as `xsd:integer(?x)` and its siblings do.
+/// Casting to integer truncates. `.None` for NaN or an infinity cast to an exact type, and for
+/// a value that does not fit.
+pub fn Number.cast(n: Number, to: NumberKind) -> Option<Number> {
+    match to {
+        .Double => .Some(.Double(n.to_f64())),
+        .Float => .Some(.Float(narrow(n.to_f64()))),
+        .Decimal => {
+            let d = n.to_exact()?
+            .Some(.Decimal(d))
+        }
+        .Integer => {
+            let d = n.to_exact()?
+            .Some(.Integer(d.trunc()))
+        }
+    }
+}
+
+priv fn Number.to_exact(n: Number) -> Option<decimal.Decimal> {
+    if n.exact() is .Some(d) { return .Some(d) }
+    let x = n.to_f64()
+    if !x.is_finite() { return .None }
+    try {
+        .Some(decimal.Decimal.from_f64(x)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+/// An integer as a number.
+pub fn Number.from_i64(v: i64) -> Number { .Integer(decimal.Decimal.from_i64(v)) }
+
+/// The value as an `i64` when it is a whole number that fits one.
+pub fn Number.to_i64(n: Number) -> Option<i64> {
+    let d = n.exact()?
+    if !d.is_integer() { return .None }
+    try {
+        .Some(d.to_i64_trunc()?)
+    } catch {
+        std.Overflow { .. } => .None,
+    }
+}
+
+/// The string XPath casts a number to: an integer or decimal without a needless fraction, and
+/// a float or double in plain notation when it is at least 0.000001 and below 1000000.
+pub fn Number.xpath_text(n: Number) -> str {
+    match n {
+        .Integer(d) => d.to_str(),
+        .Decimal(d) => d.normalize().to_str(),
+        _ => {
+            let canonical = n.lexical()
+            let .Some(e) = find_byte(canonical, 'E') else { return canonical }
+            let exponent = std.num.parse_i64(canonical[e + 1..]) ?? 0
+            if exponent < -6 || exponent > 5 { return canonical }
+            let negative = canonical.starts_with("-")
+            let first: u64 = if negative { 1 } else { 0 }
+            let mantissa: view str = canonical[first..e]
+            let dot = find_byte(mantissa, '.') ?? mantissa.len()
+            let digits: str = mantissa[0..dot].clone()
+            if dot + 1 < mantissa.len() && mantissa[dot + 1..] != "0" { digits.push(mantissa[dot + 1..]) }
+            if digits == "0" { return "0" }
+            let point = dot.to_i64() + exponent
+            let out: str = if negative { "-" } else { "" }
+            if point <= 0 {
+                out.push("0.")
+                for _ in 0..(0 - point).to_u64() { out.push("0") }
+                out.push(digits)
+            } else if point.to_u64() >= digits.len() {
+                out.push(digits)
+                for _ in 0..point.to_u64() - digits.len() { out.push("0") }
+            } else {
+                out.push(digits[0..point.to_u64()])
+                out.push(".")
+                out.push(digits[point.to_u64()..])
+            }
+            out
+        }
+    }
+}
+
+priv fn find_byte(text: str, b: u8) -> Option<u64> {
+    for i in 0..text.len() {
+        if text.byte(i) == b { return .Some(i) }
+    }
+    .None
+}

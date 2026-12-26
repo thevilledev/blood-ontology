@@ -1,0 +1,281 @@
+/// SPARQL 1.1 Update: applying a request to a store.
+namespace sparql
+
+/// A document a request may `LOAD`, read and parsed by the caller. The engine itself reads
+/// no files and opens no connections.
+pub struct Loaded {
+    pub iri: str
+    pub data: rdf.Dataset
+}
+
+/// The IRIs a request will `LOAD`, in order, for the caller to fetch.
+pub fn load_sources(request: Request) -> Vec<str> {
+    let out: Vec<str> = []
+    for op in request.updates {
+        if op is .Load { source, .. } { out.push(source.clone()) }
+    }
+    out
+}
+
+/// Parses and applies an update request. See `apply_update`.
+pub fn update(mut st: rdf.store.Store, text: str, base: str, options: Options, documents: [Loaded]) fails { rdf.io.SyntaxError, QueryError } {
+    let request = parse_update(text, base)?
+    apply_update(mut st, request, options, documents)?
+}
+
+/// One change made to the store, kept so a failed request can be undone.
+@derive(Copy)
+priv struct Change {
+    added: bool
+    quad: rdf.Quad
+}
+
+/// Applies every operation of a request in order. If one fails, the store is left
+/// with the quads it had before the request. `documents` holds what `LOAD` may read.
+pub fn apply_update(mut st: rdf.store.Store, request: Request, options: Options, documents: [Loaded]) fails { QueryError } {
+    let journal: Vec<Change> = []
+    try {
+        for op in request.updates { apply_one(mut st, request, op, options, documents, mut journal)? }
+    } catch {
+        QueryError { msg } => {
+            for back in 0..journal.len() {
+                let change = journal[journal.len() - 1 - back]
+                if change.added {
+                    let _ = st.remove(change.quad)
+                } else {
+                    let _ = st.insert(change.quad)
+                }
+            }
+            fail QueryError { msg }
+        }
+    }
+}
+
+priv fn put(mut st: rdf.store.Store, mut journal: Vec<Change>, quad: rdf.Quad) {
+    if st.insert(quad) { journal.push(Change { added: true, quad }) }
+}
+
+priv fn take(mut st: rdf.store.Store, mut journal: Vec<Change>, quad: rdf.Quad) {
+    if st.remove(quad) { journal.push(Change { added: false, quad }) }
+}
+
+/// The id of a named graph: `.None` when the store has no term for it, and so no such graph.
+priv fn graph_id(st: rdf.store.Store, name: str) -> Option<rdf.TermId> { st.dict.find_iri(name) }
+
+/// Removes every quad of the graphs a target names.
+priv fn clear_target(mut st: rdf.store.Store, mut journal: Vec<Change>, target: Target) {
+    let doomed: Vec<rdf.Quad> = []
+    match target {
+        .Default => doomed = st.matching(rdf.store.Pattern { g: .Some(rdf.DEFAULT_GRAPH) }),
+        .Named(name) => {
+            if graph_id(st, name) is .Some(g) { doomed = st.matching(rdf.store.Pattern { g: .Some(g) }) }
+        }
+        .AllNamed => {
+            for q in st.matching(rdf.store.Pattern {}) {
+                if q.g != rdf.DEFAULT_GRAPH { doomed.push(q) }
+            }
+        }
+        .All => doomed = st.matching(rdf.store.Pattern {}),
+    }
+    for q in doomed { take(mut st, mut journal, q) }
+}
+
+/// The graph id an `ADD`, `MOVE` or `COPY` end names, interning a new graph name.
+priv fn end_graph(mut st: rdf.store.Store, target: Target) -> rdf.TermId {
+    match target {
+        .Named(name) => st.dict.iri(name),
+        _ => rdf.DEFAULT_GRAPH,
+    }
+}
+
+/// `ADD`, and the shared part of `MOVE` and `COPY`: copies every triple of one graph into
+/// another, first emptying the destination when `replace`, then the source when `drain`.
+priv fn transfer(mut st: rdf.store.Store, mut journal: Vec<Change>, source: Target, target: Target, replace: bool, drain: bool) {
+    let from = end_graph(mut st, source)
+    let to = end_graph(mut st, target)
+    // Copying a graph onto itself changes nothing, whatever the operation.
+    if from == to { return }
+    let quads = st.matching(rdf.store.Pattern { g: .Some(from) })
+    if replace { clear_target(mut st, mut journal, target) }
+    for q in quads { put(mut st, mut journal, rdf.Quad { s: q.s, p: q.p, o: q.o, g: to }) }
+    if drain {
+        for q in quads { take(mut st, mut journal, q) }
+    }
+}
+
+priv fn apply_one(mut st: rdf.store.Store, request: Request, op: Update, options: Options, documents: [Loaded], mut journal: Vec<Change>) fails { QueryError } {
+    match op {
+        .InsertData(all) => {
+            let scope = rdf.BlankScope.new()
+            for quads in all { ground_quads(mut st, mut journal, quads, mut scope, true) }
+        }
+        .DeleteData(all) => {
+            let scope = rdf.BlankScope.new()
+            for quads in all { ground_quads(mut st, mut journal, quads, mut scope, false) }
+        }
+        .Modify { with, delete, insert, using, using_named, pattern } => {
+            modify(mut st, mut journal, request, with, delete, insert, using, using_named, pattern, options)?
+        }
+        .Load { silent, source, into } => {
+            let found = false
+            for doc in documents {
+                if doc.iri == source && !found {
+                    found = true
+                    let graph = if into.len() > 0 { st.dict.iri(into) } else { rdf.DEFAULT_GRAPH }
+                    load(mut st, mut journal, doc.data, graph)
+                }
+            }
+            if !found && !silent { fail QueryError { msg: "LOAD: no document was supplied for <$source>" } }
+        }
+        .Clear { target, .. } => clear_target(mut st, mut journal, target),
+        // A graph exists exactly while it holds a triple, so dropping one is clearing it.
+        .Drop { target, .. } => clear_target(mut st, mut journal, target),
+        .Create { silent, graph } => {
+            if !silent && graph_id(st, graph) is .Some(g) && st.has_graph(g) { fail QueryError { msg: "CREATE: the graph <$graph> already exists" } }
+        }
+        .Add { source, target, .. } => transfer(mut st, mut journal, source, target, false, false),
+        .Move { source, target, .. } => transfer(mut st, mut journal, source, target, true, true),
+        .Copy { source, target, .. } => transfer(mut st, mut journal, source, target, true, false),
+    }
+}
+
+/// Adds the quads of a loaded document, keeping its blank nodes apart from the store's.
+priv fn load(mut st: rdf.store.Store, mut journal: Vec<Change>, ds: rdf.Dataset, graph: rdf.TermId) {
+    let scope = rdf.BlankScope.new()
+    for q in ds.quads() {
+        let s = adopt(mut st, ds.dict, q.s, mut scope)
+        let p = adopt(mut st, ds.dict, q.p, mut scope)
+        let o = adopt(mut st, ds.dict, q.o, mut scope)
+        let g = if q.g == rdf.DEFAULT_GRAPH { graph } else { adopt(mut st, ds.dict, q.g, mut scope) }
+        put(mut st, mut journal, rdf.Quad { s, p, o, g })
+    }
+}
+
+priv fn adopt(mut st: rdf.store.Store, from: rdf.Dictionary, id: rdf.TermId, mut scope: rdf.BlankScope) -> rdf.TermId {
+    if from.is_blank(id) {
+        let label: str = from.value(id).to_owned()
+        return scope.node(mut st.dict, label)
+    }
+    match from.term(id) {
+        .Some(t) => st.dict.intern(t),
+        .None => rdf.DEFAULT_GRAPH,
+    }
+}
+
+/// The id of a term of `INSERT DATA` or `DELETE DATA`. When deleting, a term the store has
+/// never seen means there is nothing to delete, and the answer is `.None`.
+priv fn data_term(mut st: rdf.store.Store, n: Node, mut scope: rdf.BlankScope, adding: bool) -> Option<rdf.TermId> {
+    let .Term(t) = n else { return .None }
+    if t is .Blank(label) { return .Some(scope.node(mut st.dict, label)) }
+    if adding { return .Some(st.dict.intern(t)) }
+    st.dict.find(t)
+}
+
+priv fn ground_quads(mut st: rdf.store.Store, mut journal: Vec<Change>, quads: Quads, mut scope: rdf.BlankScope, adding: bool) {
+    let g = rdf.DEFAULT_GRAPH
+    if quads.graph.len() > 0 {
+        let .Some(found) = data_term(mut st, quads.graph[0], mut scope, adding) else { return }
+        g = found
+    }
+    for t in quads.triples {
+        let .Link(link) = t.p else { continue }
+        let p: Option<rdf.TermId> = if adding { .Some(st.dict.iri(link)) } else { st.dict.find_iri(link) }
+        if data_term(mut st, t.s, mut scope, adding) is .Some(s) && p is .Some(pid) && data_term(mut st, t.o, mut scope, adding) is .Some(o) {
+            if st.dict.is_literal(s) { continue }
+            let quad = rdf.Quad { s, p: pid, o, g }
+            if adding { put(mut st, mut journal, quad) } else { take(mut st, mut journal, quad) }
+        }
+    }
+}
+
+/// A quad as terms, between working it out from a solution and writing it to the store.
+priv struct Staged {
+    s: rdf.Term
+    p: rdf.Term
+    o: rdf.Term
+    /// Empty for the default graph.
+    graph: Vec<rdf.Term>
+}
+
+/// Fills templates from the solutions. A quad with an unbound variable, a literal subject,
+/// or anything but an IRI as predicate or graph name is left out.
+priv fn stage(st: rdf.store.Store, mut solved: Solved, templates: [Quads], with: str, mut out: Vec<Staged>) {
+    for i in 0..solved.table.rows {
+        let row = row_of(solved.table, i)
+        // A blank node of a template is a new node for each solution.
+        let fresh: Map<str, u32> = Map.new()
+        for quads in templates {
+            let graph: Vec<rdf.Term> = []
+            let usable = true
+            if quads.graph.len() > 0 {
+                let g = template_value(solved.plan, mut solved.run, st, quads.graph[0], row, mut fresh)
+                if g != 0 && term_kind(solved.run.terms, st.dict, rdf.TermId { raw: g }) == .Iri && term_of(solved.run.terms, st.dict, rdf.TermId { raw: g }) is .Some(t) {
+                    graph.push(t)
+                } else {
+                    usable = false
+                }
+            } else if with.len() > 0 {
+                graph.push(rdf.Term.iri(with))
+            }
+            for tp in quads.triples {
+                let s = template_value(solved.plan, mut solved.run, st, tp.s, row, mut fresh)
+                let o = template_value(solved.plan, mut solved.run, st, tp.o, row, mut fresh)
+                let p: u32 = match tp.p {
+                    .Var(name) => template_value(solved.plan, mut solved.run, st, Node.Var(name.clone()), row, mut fresh),
+                    .Link(link) => intern_iri(mut solved.run.terms, st.dict, link).raw,
+                    _ => 0,
+                }
+                if usable && s != 0 && p != 0 && o != 0 {
+                    let sk = term_kind(solved.run.terms, st.dict, rdf.TermId { raw: s })
+                    let pk = term_kind(solved.run.terms, st.dict, rdf.TermId { raw: p })
+                    if sk != .Literal && pk == .Iri {
+                        let st_term = term_of(solved.run.terms, st.dict, rdf.TermId { raw: s })
+                        let pt_term = term_of(solved.run.terms, st.dict, rdf.TermId { raw: p })
+                        let ot_term = term_of(solved.run.terms, st.dict, rdf.TermId { raw: o })
+                        if st_term is .Some(a) && pt_term is .Some(b) && ot_term is .Some(c) { out.push(Staged { s: a, p: b, o: c, graph: graph.clone() }) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn modify(mut st: rdf.store.Store, mut journal: Vec<Change>, request: Request, with: str, delete: [Quads], insert: [Quads], using: [str], using_named: [str], pattern: [Pattern], options: Options) fails { QueryError } {
+    let q = Query { form: .Select, star: true, base: request.base.clone() }
+    for el in pattern { q.pattern.push(el.clone()) }
+    for name in using { q.default_graphs.push(name.clone()) }
+    for name in using_named { q.named_graphs.push(name.clone()) }
+    let with_graph: Option<rdf.TermId> = .None
+    if with.len() > 0 {
+        // A graph the store has no term for is empty; an id no quad uses stands for it.
+        with_graph = .Some(st.dict.iri(with))
+    }
+    // Every solution is found first, so that what the operation writes cannot feed it.
+    let doomed: Vec<Staged> = []
+    let born: Vec<Staged> = []
+    {
+        let solved = solve(st, q, options, with_graph)?
+        stage(st, mut solved, delete, with, mut doomed)
+        stage(st, mut solved, insert, with, mut born)
+    }
+    for quad in doomed {
+        let g = rdf.DEFAULT_GRAPH
+        let known = true
+        if quad.graph.len() > 0 {
+            match st.dict.find(quad.graph[0]) {
+                .Some(id) => g = id,
+                .None => known = false,
+            }
+        }
+        if known && st.dict.find(quad.s) is .Some(s) && st.dict.find(quad.p) is .Some(p) && st.dict.find(quad.o) is .Some(o) {
+            take(mut st, mut journal, rdf.Quad { s, p, o, g })
+        }
+    }
+    for quad in born {
+        let g = if quad.graph.len() > 0 { st.dict.intern(quad.graph[0]) } else { rdf.DEFAULT_GRAPH }
+        let s = st.dict.intern(quad.s)
+        let p = st.dict.intern(quad.p)
+        let o = st.dict.intern(quad.o)
+        put(mut st, mut journal, rdf.Quad { s, p, o, g })
+    }
+}

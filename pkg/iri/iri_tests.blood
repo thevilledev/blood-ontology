@@ -1,9 +1,121 @@
 namespace iri
 
+priv const BASE: str = "http://a/b/c/d;p?q"
+
+priv fn check_resolves(reference: str, want: str) needs { std.test.Asserts } {
+    std.test.assert_eq(reference, resolve(BASE, reference), want)
+}
+
 test "an IRI with a scheme is absolute" {
     assert is_absolute("http://example.org/a")
     assert is_absolute("urn:x:y")
     assert !is_absolute("a/b")
     assert !is_absolute("//example.org/a")
     assert !is_absolute("1a:b")
+    assert !is_absolute("")
+    assert !is_absolute(":a")
+}
+
+test "split finds every component" {
+    let s = "http://user@example.org:80/a/b?x=1#frag"
+    let p = split(s)
+    assert p.has_scheme && s[p.scheme.from..p.scheme.to] == "http"
+    assert p.has_authority && s[p.authority.from..p.authority.to] == "user@example.org:80"
+    assert s[p.path.from..p.path.to] == "/a/b"
+    assert p.has_query && s[p.query.from..p.query.to] == "x=1"
+    assert p.has_fragment && s[p.fragment.from..p.fragment.to] == "frag"
+}
+
+test "split tells an empty component from a missing one" {
+    let a = split("a?")
+    assert a.has_query && a.query.from == a.query.to && !a.has_fragment
+    let b = split("a#")
+    assert !b.has_query && b.has_fragment && b.fragment.from == b.fragment.to
+    let c = split("urn:x")
+    assert c.has_scheme && !c.has_authority && c.path.to - c.path.from == 1
+    let d = split("file:///tmp/x")
+    assert d.has_authority && d.authority.from == d.authority.to
+}
+
+test "RFC 3986 normal examples" {
+    check_resolves("g:h", "g:h")
+    check_resolves("g", "http://a/b/c/g")
+    check_resolves("./g", "http://a/b/c/g")
+    check_resolves("g/", "http://a/b/c/g/")
+    check_resolves("/g", "http://a/g")
+    check_resolves("//g", "http://g")
+    check_resolves("?y", "http://a/b/c/d;p?y")
+    check_resolves("g?y", "http://a/b/c/g?y")
+    check_resolves("#s", "http://a/b/c/d;p?q#s")
+    check_resolves("g#s", "http://a/b/c/g#s")
+    check_resolves("g?y#s", "http://a/b/c/g?y#s")
+    check_resolves(";x", "http://a/b/c/;x")
+    check_resolves("g;x", "http://a/b/c/g;x")
+    check_resolves("g;x?y#s", "http://a/b/c/g;x?y#s")
+    check_resolves("", "http://a/b/c/d;p?q")
+    check_resolves(".", "http://a/b/c/")
+    check_resolves("./", "http://a/b/c/")
+    check_resolves("..", "http://a/b/")
+    check_resolves("../", "http://a/b/")
+    check_resolves("../g", "http://a/b/g")
+    check_resolves("../..", "http://a/")
+    check_resolves("../../", "http://a/")
+    check_resolves("../../g", "http://a/g")
+}
+
+test "RFC 3986 abnormal examples" {
+    check_resolves("../../../g", "http://a/g")
+    check_resolves("../../../../g", "http://a/g")
+    check_resolves("/./g", "http://a/g")
+    check_resolves("/../g", "http://a/g")
+    check_resolves("g.", "http://a/b/c/g.")
+    check_resolves(".g", "http://a/b/c/.g")
+    check_resolves("g..", "http://a/b/c/g..")
+    check_resolves("..g", "http://a/b/c/..g")
+    check_resolves("./../g", "http://a/b/g")
+    check_resolves("./g/.", "http://a/b/c/g/")
+    check_resolves("g/./h", "http://a/b/c/g/h")
+    check_resolves("g/../h", "http://a/b/c/h")
+    check_resolves("g;x=1/./y", "http://a/b/c/g;x=1/y")
+    check_resolves("g;x=1/../y", "http://a/b/c/y")
+    check_resolves("g?y/./x", "http://a/b/c/g?y/./x")
+    check_resolves("g?y/../x", "http://a/b/c/g?y/../x")
+    check_resolves("g#s/./x", "http://a/b/c/g#s/./x")
+    check_resolves("g#s/../x", "http://a/b/c/g#s/../x")
+    check_resolves("http:g", "http:g")
+}
+
+test "resolution against a base with no path" {
+    assert resolve("http://example.org", "a") == "http://example.org/a"
+    assert resolve("http://example.org", "#f") == "http://example.org#f"
+    assert resolve("http://example.org/", "") == "http://example.org/"
+}
+
+test "resolution against a base with no authority" {
+    assert resolve("urn:a:b", "#f") == "urn:a:b#f"
+    assert resolve("file:///a/b", "c") == "file:///a/c"
+    assert resolve("mailto:x@y", "z") == "mailto:z"
+}
+
+test "dot segments are removed from an absolute reference too" {
+    assert resolve(BASE, "http://x/a/../b") == "http://x/b"
+    assert remove_dot_segments("/a/b/c/./../../g") == "/a/g"
+    assert remove_dot_segments("mid/content=5/../6") == "mid/6"
+    assert remove_dot_segments("a/b/..") == "a/"
+    assert remove_dot_segments("../a") == "a"
+    assert remove_dot_segments("..") == ""
+    assert remove_dot_segments("/..") == "/"
+}
+
+test "non-ASCII text survives resolution" {
+    assert resolve("http://example.org/é/", "ü#ñ") == "http://example.org/é/ü#ñ"
+}
+
+test "an IRI is writable when it has a scheme and no character IRIREF forbids" {
+    for good in ["http://example.org/a", "urn:x:y", "http://e/é", "http://e/a%20b", "http://e/a?q=1#f", "mailto:a@b.example"] {
+        assert is_writable(good)
+    }
+    for bad in ["", "a/b", "//example.org/a", "http://e/a b", "http://e/a>b", "http://e/a<b", "http://e/a\"b", "http://e/{a", "http://e/a}", "http://e/a|b", "http://e/a^b", "http://e/a`b", "http://e/a\\b", "http://e/a\nb", "http://e/a\tb", "http://e/\0"] {
+        assert !is_writable(bad)
+    }
 }

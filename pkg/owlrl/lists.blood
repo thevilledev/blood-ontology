@@ -1,0 +1,240 @@
+/// The rules over RDF lists. Each list axiom in the data becomes rules of its own, or a
+/// group of terms to check, since a pattern cannot say "every member of this list".
+namespace owlrl
+
+/// The longest list a rule is made from. A rule is matched one pattern deep per member.
+priv const MAX_RULE_LIST: u64 = 28
+
+/// The longest list read at all. Longer ones, and lists that loop, are skipped.
+priv const MAX_LIST: u64 = 100000
+
+@derive(Copy, Eq)
+priv enum GroupKind {
+    /// eq-diff2, eq-diff3: no two members are the same individual.
+    Different
+    /// prp-adp: no pair is linked by two member properties.
+    DisjointProperties
+    /// cax-adc: nothing is an instance of two member classes.
+    DisjointClasses
+}
+
+priv struct Group {
+    kind: GroupKind
+    rule: str
+    members: Vec<u32>
+    /// The triple that names the list.
+    given: Triple
+}
+
+priv struct Lists {
+    /// The list axioms already handled, as `predicate subject object kind`.
+    seen: Set<str>
+    groups: Vec<Group> = []
+    /// For each member of a group, the groups it is in.
+    member_groups: Map<u32, u32>
+    memberships: Vec<Vec<u32>> = []
+}
+
+/// True when a new triple may add or change a list axiom.
+priv fn touches_lists(v: Vocab, t: Triple) -> bool {
+    if t.p == v.first || t.p == v.rest || t.p == v.intersection_of || t.p == v.union_of || t.p == v.one_of || t.p == v.chain || t.p == v.has_key || t.p == v.members || t.p == v.distinct_members { return true }
+    t.p == v.rdf_type && (t.o == v.all_different || t.o == v.all_disjoint_classes || t.o == v.all_disjoint_properties)
+}
+
+/// The object of the first stated triple `node predicate ?o`. Inferred triples do not count:
+/// once two members are known to be the same, each list cell has both as its `rdf:first`,
+/// and the list as written is the one to read.
+priv fn stated_object(st: rdf.store.Store, v: Vocab, node: u32, predicate: u32) -> Option<u32> {
+    for q in st.matching(rdf.store.Pattern { s: .Some(id(node)), p: .Some(id(predicate)) }) {
+        if q.g.raw != v.inferred { return .Some(q.o.raw) }
+    }
+    .None
+}
+
+/// The members of the list at `head`, or `.None` when it is not a well-formed list.
+priv fn read_list(st: rdf.store.Store, v: Vocab, head: u32) -> Option<Vec<u32>> {
+    let out: Vec<u32> = []
+    let node = head
+    while node != v.nil {
+        if out.len() >= MAX_LIST { return .None }
+        out.push(stated_object(st, v, node, v.first)?)
+        node = stated_object(st, v, node, v.rest)?
+    }
+    .Some(out)
+}
+
+priv fn type_atom(var: u32, class: u32, v: Vocab) -> Atom { Atom { s: .Var(var), p: .Const(v.rdf_type), o: .Const(class) } }
+
+/// Makes the rules and facts one list axiom stands for. `axiom` is the triple naming the
+/// list and `members` what the list holds.
+priv fn list_rules(st: rdf.store.Store, v: Vocab, axiom: Triple, members: [u32], mut rules: Vec<Rule>, mut w: Work) -> bool {
+    let c = axiom.s
+    let too_long = members.len() > MAX_RULE_LIST
+    if axiom.p == v.intersection_of {
+        // scm-int: the class is below each member.
+        for m in members { derive(st, mut w, Triple { s: c, p: v.sub_class_of, o: m }, "scm-int", [axiom]) }
+        if members.len() == 0 { return false }
+        // cls-int2: an instance of the class is an instance of each member.
+        let heads: Vec<Atom> = []
+        for m in members { heads.push(type_atom(0, m, v)) }
+        rules.push(Rule { name: "cls-int2", body: [type_atom(0, c, v)], head: heads, vars: 1, given: [axiom] })
+        // cls-int1: an instance of every member is an instance of the class.
+        if too_long {
+            w.skipped.push("cls-int1: a list of ${members.len()} classes is longer than $MAX_RULE_LIST")
+            return true
+        }
+        let body: Vec<Atom> = []
+        for m in members { body.push(type_atom(0, m, v)) }
+        rules.push(Rule { name: "cls-int1", body, head: [type_atom(0, c, v)], vars: 1, given: [axiom] })
+        return true
+    }
+    if axiom.p == v.union_of {
+        // scm-uni: each member is below the class. cls-uni: its instances are instances of it.
+        for m in members {
+            derive(st, mut w, Triple { s: m, p: v.sub_class_of, o: c }, "scm-uni", [axiom])
+            rules.push(Rule { name: "cls-uni", body: [type_atom(0, m, v)], head: [type_atom(0, c, v)], vars: 1, given: [axiom] })
+        }
+        return members.len() > 0
+    }
+    if axiom.p == v.one_of {
+        // cls-oo: each member is an instance of the class.
+        for m in members { derive(st, mut w, Triple { s: m, p: v.rdf_type, o: c }, "cls-oo", [axiom]) }
+        return false
+    }
+    if axiom.p == v.chain {
+        // prp-spo2: a path along the member properties is a link by the property.
+        if members.len() == 0 { return false }
+        if too_long {
+            w.skipped.push("prp-spo2: a chain of ${members.len()} properties is longer than $MAX_RULE_LIST")
+            return false
+        }
+        let body: Vec<Atom> = []
+        for i in 0..members.len() { body.push(Atom { s: .Var(i.to_u32()), p: .Const(members[i]), o: .Var(i.to_u32() + 1) }) }
+        let head = Atom { s: .Var(0), p: .Const(c), o: .Var(members.len().to_u32()) }
+        rules.push(Rule { name: "prp-spo2", body, head: [head], vars: members.len().to_u32() + 1, given: [axiom] })
+        return true
+    }
+    if axiom.p == v.has_key {
+        // prp-key: two instances of the class with the same value for every key are the same.
+        if members.len() == 0 { return false }
+        if too_long {
+            w.skipped.push("prp-key: a key of ${members.len()} properties is longer than $MAX_RULE_LIST")
+            return false
+        }
+        let body: Vec<Atom> = [type_atom(0, c, v)]
+        for i in 0..members.len() { body.push(Atom { s: .Var(0), p: .Const(members[i]), o: .Var(i.to_u32() + 2) }) }
+        body.push(type_atom(1, c, v))
+        for i in 0..members.len() { body.push(Atom { s: .Var(1), p: .Const(members[i]), o: .Var(i.to_u32() + 2) }) }
+        let head = Atom { s: .Var(0), p: .Const(v.same_as), o: .Var(1) }
+        rules.push(Rule { name: "prp-key", body, head: [head], vars: members.len().to_u32() + 2, given: [axiom] })
+        return true
+    }
+    false
+}
+
+priv fn add_group(mut lists: Lists, move g: Group) {
+    let at = lists.groups.len().to_u32()
+    for m in g.members {
+        match lists.member_groups.lookup(m) {
+            .Some(slot) => {
+                if !lists.memberships[slot.to_u64()].contains(at) { lists.memberships[slot.to_u64()].push(at) }
+            }
+            .None => {
+                lists.member_groups.insert(m, lists.memberships.len().to_u32())
+                lists.memberships.push([at])
+            }
+        }
+    }
+    lists.groups.push(g)
+}
+
+/// Reads the list axioms the store holds now and makes rules and groups for the new ones.
+/// True when a rule or a group was added, which earlier triples have not been run against.
+priv fn refresh_lists(st: rdf.store.Store, v: Vocab, mut rules: Vec<Rule>, mut lists: Lists, mut w: Work) -> bool {
+    let grew = false
+    let predicates: [u32; 5] = [v.intersection_of, v.union_of, v.one_of, v.chain, v.has_key]
+    for p in predicates {
+        for q in st.matching(rdf.store.Pattern { p: .Some(id(p)) }) {
+            let axiom = Triple { s: q.s.raw, p: q.p.raw, o: q.o.raw }
+            let key = "${axiom.p} ${axiom.s} ${axiom.o}"
+            if lists.seen.contains_str(key) { continue }
+            let .Some(members) = read_list(st, v, axiom.o) else { continue }
+            let _ = lists.seen.insert(key)
+            if list_rules(st, v, axiom, members, mut rules, mut w) { grew = true }
+        }
+    }
+    let naming: [u32; 2] = [v.members, v.distinct_members]
+    for p in naming {
+        for q in st.matching(rdf.store.Pattern { p: .Some(id(p)) }) {
+            let axiom = Triple { s: q.s.raw, p: q.p.raw, o: q.o.raw }
+            let kinds: [(u32, GroupKind, str); 3] = [(v.all_different, .Different, if p == v.members { "eq-diff2" } else { "eq-diff3" }), (v.all_disjoint_properties, .DisjointProperties, "prp-adp"), (v.all_disjoint_classes, .DisjointClasses, "cax-adc")]
+            for (class, kind, rule) in kinds {
+                // owl:distinctMembers is only for owl:AllDifferent.
+                if p == v.distinct_members && kind != .Different { continue }
+                if !holds(st, Triple { s: axiom.s, p: v.rdf_type, o: class }) { continue }
+                let key = "${axiom.p} ${axiom.s} ${axiom.o} $rule"
+                if lists.seen.contains_str(key) { continue }
+                let .Some(members) = read_list(st, v, axiom.o) else { continue }
+                let _ = lists.seen.insert(key)
+                if kind == .Different {
+                    // A member listed twice is at once the same as and different from itself.
+                    for i in 0..members.len() {
+                        for j in i + 1..members.len() {
+                            if members[i] == members[j] { clash(mut w, rule, [axiom, Triple { s: members[i], p: v.same_as, o: members[j] }]) }
+                        }
+                    }
+                }
+                add_group(mut lists, Group { kind, rule: rule.clone(), members, given: axiom })
+                grew = true
+            }
+        }
+    }
+    grew
+}
+
+/// How many times a term is in a list.
+priv fn times_in(members: [u32], term: u32) -> u64 {
+    let n: u64 = 0
+    for m in members {
+        if m == term { n += 1 }
+    }
+    n
+}
+
+/// Checks a new triple against the groups its terms are members of.
+priv fn check_groups(st: rdf.store.Store, v: Vocab, lists: Lists, t: Triple, mut w: Work) {
+    if lists.groups.len() == 0 { return }
+    if t.p == v.same_as && t.s != t.o {
+        if lists.member_groups.lookup(t.s) is .Some(slot) {
+            for at in lists.memberships[slot.to_u64()] {
+                let g = lists.groups[at.to_u64()]
+                if g.kind == .Different && g.members.contains(t.o) { clash(mut w, g.rule, [g.given, t]) }
+            }
+        }
+    }
+    if t.p == v.rdf_type {
+        if lists.member_groups.lookup(t.o) is .Some(slot) {
+            for at in lists.memberships[slot.to_u64()] {
+                let g = lists.groups[at.to_u64()]
+                if g.kind != .DisjointClasses { continue }
+                for m in g.members {
+                    // The same class listed twice is disjoint with itself.
+                    if m == t.o && times_in(g.members, m) < 2 { continue }
+                    let other = Triple { s: t.s, p: v.rdf_type, o: m }
+                    if m == t.o || holds(st, other) { clash(mut w, g.rule, [g.given, t, other]) }
+                }
+            }
+        }
+    }
+    if lists.member_groups.lookup(t.p) is .Some(slot) {
+        for at in lists.memberships[slot.to_u64()] {
+            let g = lists.groups[at.to_u64()]
+            if g.kind != .DisjointProperties { continue }
+            for m in g.members {
+                if m == t.p && times_in(g.members, m) < 2 { continue }
+                let other = Triple { s: t.s, p: m, o: t.o }
+                if m == t.p || holds(st, other) { clash(mut w, g.rule, [g.given, t, other]) }
+            }
+        }
+    }
+}

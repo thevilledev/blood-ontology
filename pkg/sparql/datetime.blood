@@ -1,0 +1,225 @@
+/// `xsd:dateTime` and `xsd:date` values: enough to compare them and take them apart.
+namespace sparql
+
+/// A point in time as its lexical form wrote it.
+@derive(Copy, Eq, Show)
+pub struct DateTime {
+    pub year: i64
+    pub month: u8
+    pub day: u8
+    pub hour: u8
+    pub minute: u8
+    pub second: u8
+    /// The fraction of the second, in nanoseconds.
+    pub nanos: u32
+    /// True when the lexical form carries a timezone.
+    pub zoned: bool
+    /// Minutes east of UTC; 0 when not zoned.
+    pub offset: i32
+}
+
+/// Reads `YYYY-MM-DDThh:mm:ss[.fff][Z|+hh:mm|-hh:mm]`. `.None` when the text is not a valid
+/// `xsd:dateTime`.
+pub fn parse_date_time(lexical: str) -> Option<DateTime> {
+    let text = lexical.trim()
+    let at: u64 = 0
+    let dt = read_date(text, mut at)?
+    if at >= text.len() || text.byte(at) != 'T' { return .None }
+    at += 1
+    dt.hour = two_digits(text, mut at)?
+    if at >= text.len() || text.byte(at) != ':' { return .None }
+    at += 1
+    dt.minute = two_digits(text, mut at)?
+    if at >= text.len() || text.byte(at) != ':' { return .None }
+    at += 1
+    dt.second = two_digits(text, mut at)?
+    if at < text.len() && text.byte(at) == '.' {
+        at += 1
+        let from = at
+        let scale: u32 = 100_000_000
+        while at < text.len() && text.byte(at) >= '0' && text.byte(at) <= '9' {
+            dt.nanos += (text.byte(at) - '0').to_u32() * scale
+            scale /= 10
+            at += 1
+        }
+        if at == from { return .None }
+    }
+    let whole_day = dt.hour == 24 && dt.minute == 0 && dt.second == 0 && dt.nanos == 0
+    if (dt.hour > 23 && !whole_day) || dt.minute > 59 || dt.second > 59 { return .None }
+    read_zone(text, mut at, mut dt)?
+    if at != text.len() { return .None }
+    .Some(dt)
+}
+
+/// Reads `YYYY-MM-DD[Z|+hh:mm|-hh:mm]`, an `xsd:date`, as the first instant of that day.
+pub fn parse_date(lexical: str) -> Option<DateTime> {
+    let text = lexical.trim()
+    let at: u64 = 0
+    let dt = read_date(text, mut at)?
+    read_zone(text, mut at, mut dt)?
+    if at != text.len() { return .None }
+    .Some(dt)
+}
+
+priv fn read_date(text: str, mut at: u64) -> Option<DateTime> {
+    let n = text.len()
+    let negative = at < n && text.byte(at) == '-'
+    if negative { at += 1 }
+    let from = at
+    let year: i64 = 0
+    while at < n && text.byte(at) >= '0' && text.byte(at) <= '9' {
+        if at - from >= 15 { return .None }
+        year = year * 10 + (text.byte(at) - '0').to_i64()
+        at += 1
+    }
+    if at - from < 4 { return .None }
+    if at >= n || text.byte(at) != '-' { return .None }
+    at += 1
+    let month = two_digits(text, mut at)?
+    if at >= n || text.byte(at) != '-' { return .None }
+    at += 1
+    let day = two_digits(text, mut at)?
+    if negative { year = 0 - year }
+    if month < 1 || month > 12 || day < 1 || day > days_in_month(year, month) { return .None }
+    .Some(DateTime { year, month, day, hour: 0, minute: 0, second: 0, nanos: 0, zoned: false, offset: 0 })
+}
+
+priv fn read_zone(text: str, mut at: u64, mut dt: DateTime) -> Option<bool> {
+    if at >= text.len() { return .Some(false) }
+    let c = text.byte(at)
+    if c == 'Z' {
+        at += 1
+        dt.zoned = true
+        return .Some(true)
+    }
+    if c != '+' && c != '-' { return .None }
+    at += 1
+    let hours = two_digits(text, mut at)?
+    if at >= text.len() || text.byte(at) != ':' { return .None }
+    at += 1
+    let minutes = two_digits(text, mut at)?
+    if hours > 14 || minutes > 59 || (hours == 14 && minutes != 0) { return .None }
+    let total = hours.to_i32() * 60 + minutes.to_i32()
+    dt.zoned = true
+    dt.offset = if c == '-' { 0 - total } else { total }
+    .Some(true)
+}
+
+priv fn two_digits(text: str, mut at: u64) -> Option<u8> {
+    if at + 2 > text.len() { return .None }
+    let a = text.byte(at)
+    let b = text.byte(at + 1)
+    if a < '0' || a > '9' || b < '0' || b > '9' { return .None }
+    at += 2
+    .Some((a - '0') * 10 + (b - '0'))
+}
+
+priv fn days_in_month(year: i64, month: u8) -> u8 {
+    if month == 2 {
+        let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+        return if leap { 29 } else { 28 }
+    }
+    if month == 4 || month == 6 || month == 9 || month == 11 { 30 } else { 31 }
+}
+
+/// Days from 1970-01-01 to this date in the proleptic Gregorian calendar.
+priv fn days_from_civil(year: i64, month: u8, day: u8) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = if y >= 0 { y / 400 } else { (y - 399) / 400 }
+    let yoe = y - era * 400
+    let m = month.to_i64()
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + day.to_i64() - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+/// Seconds from the epoch, reading an unzoned value as UTC.
+priv fn DateTime.seconds(dt: DateTime) -> i64 {
+    let days = days_from_civil(dt.year, dt.month, dt.day)
+    days * 86400 + dt.hour.to_i64() * 3600 + dt.minute.to_i64() * 60 + dt.second.to_i64() - dt.offset.to_i64() * 60
+}
+
+/// How `a` orders against `b`. When only one of them has a timezone the answer is `.None`
+/// unless they are more than 14 hours apart, as XML Schema defines.
+pub fn DateTime.compare(a: DateTime, b: DateTime) -> Option<Ordering> {
+    let x = a.seconds()
+    let y = b.seconds()
+    if a.zoned == b.zoned {
+        if x != y { return .Some(if x < y { .Less } else { .Greater }) }
+        if a.nanos != b.nanos { return .Some(if a.nanos < b.nanos { .Less } else { .Greater }) }
+        return .Some(.Equal)
+    }
+    let window: i64 = 14 * 3600
+    if x + window < y { return .Some(.Less) }
+    if x > y + window { return .Some(.Greater) }
+    .None
+}
+
+/// The timezone as its lexical form wrote it: `Z`, `+hh:mm`, `-hh:mm` or empty.
+pub fn DateTime.zone_text(dt: DateTime) -> str {
+    if !dt.zoned { return "" }
+    if dt.offset == 0 { return "Z" }
+    let out: str = if dt.offset < 0 { "-" } else { "+" }
+    let total = if dt.offset < 0 { 0 - dt.offset } else { dt.offset }
+    push_two(mut out, (total / 60).to_u64())
+    out.push(":")
+    push_two(mut out, (total % 60).to_u64())
+    out
+}
+
+/// The timezone as an `xsd:dayTimeDuration`, such as `PT0S` or `-PT5H30M`; `.None` when unzoned.
+pub fn DateTime.zone_duration(dt: DateTime) -> Option<str> {
+    if !dt.zoned { return .None }
+    if dt.offset == 0 { return .Some("PT0S") }
+    let out: str = if dt.offset < 0 { "-PT" } else { "PT" }
+    let total = if dt.offset < 0 { 0 - dt.offset } else { dt.offset }
+    if total / 60 > 0 {
+        out.push_u64((total / 60).to_u64())
+        out.push("H")
+    }
+    if total % 60 > 0 {
+        out.push_u64((total % 60).to_u64())
+        out.push("M")
+    }
+    .Some(out)
+}
+
+priv fn push_two(mut out: str, v: u64) {
+    if v < 10 { out.push("0") }
+    out.push_u64(v)
+}
+
+/// The UTC instant `seconds` after the epoch as an `xsd:dateTime` lexical form.
+pub fn date_time_text(seconds: i64) -> str {
+    let days = if seconds >= 0 { seconds / 86400 } else { (seconds - 86399) / 86400 }
+    let rest = seconds - days * 86400
+    // Civil date from a day count: the inverse of `days_from_civil`.
+    let z = days + 719468
+    let era = if z >= 0 { z / 146097 } else { (z - 146096) / 146097 }
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let day = doy - (153 * mp + 2) / 5 + 1
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = yoe + era * 400 + (if month <= 2 { 1 } else { 0 })
+    let out: str = ""
+    if year < 0 { out.push("-") }
+    let shown = if year < 0 { 0 - year } else { year }
+    if shown < 1000 { out.push("0") }
+    if shown < 100 { out.push("0") }
+    if shown < 10 { out.push("0") }
+    out.push_i64(shown)
+    out.push("-")
+    push_two(mut out, month.to_u64())
+    out.push("-")
+    push_two(mut out, day.to_u64())
+    out.push("T")
+    push_two(mut out, (rest / 3600).to_u64())
+    out.push(":")
+    push_two(mut out, (rest % 3600 / 60).to_u64())
+    out.push(":")
+    push_two(mut out, (rest % 60).to_u64())
+    out.push("Z")
+    out
+}

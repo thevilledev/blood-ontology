@@ -1,0 +1,168 @@
+/// Runs the W3C SPARQL suites in `third_party/rdf-tests`.
+namespace sparql
+
+priv const ROOT: str = "third_party/rdf-tests/sparql"
+priv const ROOT_IRI: str = "http://example.org/rdf-tests/sparql/"
+priv const MF: str = "http://www.w3.org/2001/sw/DataAccess/tests/test-manifest#"
+priv const DAWGT: str = "http://www.w3.org/2001/sw/DataAccess/tests/test-dawg#"
+priv const QT: str = "http://www.w3.org/2001/sw/DataAccess/tests/test-query#"
+
+priv struct Case {
+    name: str
+    /// The test class without its namespace, such as `QueryEvaluationTest`.
+    kind: str
+    /// Paths under `ROOT`. `result` may be empty.
+    query: str
+    data: Vec<str>
+    graphs: Vec<str>
+    result: str
+    /// False when the working group did not approve the test.
+    approved: bool
+}
+
+/// The path under `ROOT` that an IRI inside the suite names; empty for any other term.
+priv fn path_of(d: rdf.Dictionary, id: rdf.TermId) -> str {
+    let value: view str = d.value(id)
+    if !d.is_iri(id) || !value.starts_with(ROOT_IRI) { return "" }
+    let rest: view str = value[ROOT_IRI.len()..]
+    rest.to_owned()
+}
+
+/// The objects of every `subject predicate ?o` statement.
+priv fn objects(ds: rdf.Dataset, subject: rdf.TermId, predicate: str) -> Vec<rdf.TermId> {
+    let out: Vec<rdf.TermId> = []
+    let .Some(p) = ds.dict.find_iri(predicate) else { return out }
+    for q in ds.quads() {
+        if q.s == subject && q.p == p { out.push(q.o) }
+    }
+    out
+}
+
+priv fn first_path(ds: rdf.Dataset, subject: rdf.TermId, predicate: str) -> str {
+    let found = objects(ds, subject, predicate)
+    if found.len() == 0 { return "" }
+    path_of(ds.dict, found[0])
+}
+
+priv fn load_cases(dir: str) -> Vec<Case> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, rdf.io.SyntaxError } {
+    let manifest = std.sys.Fs.read_text(std.path.join(std.path.join(ROOT, dir), "manifest.ttl"))?
+    let ds = rdf.Dataset.new()
+    let _ = rdf.io.parse_turtle(manifest, "$ROOT_IRI$dir/manifest.ttl", mut ds)?
+    let cases: Vec<Case> = []
+    let .Some(rdf_type) = ds.dict.find_iri(rdf.vocab.RDF_TYPE) else { return cases }
+    // Only the tests the manifest lists under `mf:entries` count; others are parked there.
+    let listed: Set<u32> = Set.new()
+    if ds.dict.find_iri("${MF}entries") is .Some(entries) {
+        for q in ds.quads() {
+            if q.p == entries {
+                let cell = q.o
+                loop {
+                    let first = objects(ds, cell, rdf.vocab.RDF_FIRST)
+                    let rest = objects(ds, cell, rdf.vocab.RDF_REST)
+                    if first.len() == 0 || rest.len() == 0 { break }
+                    let _ = listed.insert(first[0].raw)
+                    cell = rest[0]
+                }
+            }
+        }
+    }
+    for q in ds.quads() {
+        let class: view str = ds.dict.value(q.o)
+        if q.p == rdf_type && class.starts_with(MF) && class.contains("Test") && listed.contains(q.s.raw) {
+            let subject: view str = ds.dict.value(q.s)
+            let hash = subject.find("#") ?? 0
+            let name: view str = subject[hash + 1..]
+            let kind: view str = class[MF.len()..]
+            let approval = objects(ds, q.s, "${DAWGT}approval")
+            let approved = approval.len() == 0 || ds.dict.value(approval[0]) == "${DAWGT}Approved"
+            let t = Case { name: name.to_owned(), kind: kind.to_owned(), query: "", data: [], graphs: [], result: first_path(ds, q.s, "${MF}result"), approved }
+            let actions = objects(ds, q.s, "${MF}action")
+            if actions.len() > 0 {
+                let action = actions[0]
+                if ds.dict.is_iri(action) {
+                    t.query = path_of(ds.dict, action)
+                } else {
+                    t.query = first_path(ds, action, "${QT}query")
+                    for g in objects(ds, action, "${QT}data") { t.data.push(path_of(ds.dict, g)) }
+                    for g in objects(ds, action, "${QT}graphData") { t.graphs.push(path_of(ds.dict, g)) }
+                }
+            }
+            cases.push(t)
+        }
+    }
+    cases
+}
+
+priv fn read_file(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text(std.path.join(ROOT, path))?
+}
+
+/// True when the file parses: as an update request when `update`, else as a query.
+priv fn query_parses(path: str, update: bool) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let text = read_file(path)?
+    try {
+        if update {
+            let _ = parse_update(text, "$ROOT_IRI$path")?
+        } else {
+            let _ = parse_query(text, "$ROOT_IRI$path")?
+        }
+        true
+    } catch {
+        rdf.io.SyntaxError { .. } => false,
+    }
+}
+
+/// Runs the syntax tests of each directory and returns the names of the ones with the wrong
+/// outcome, with how many ran.
+priv fn syntax_failures(dirs: [str]) -> (Vec<str>, u64) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, rdf.io.SyntaxError } {
+    let wrong: Vec<str> = []
+    let ran: u64 = 0
+    for dir in dirs {
+        for t in load_cases(dir)? {
+            let update = t.kind.contains("UpdateSyntaxTest")
+            let positive = t.kind.starts_with("PositiveSyntaxTest") || t.kind.starts_with("PositiveUpdateSyntaxTest")
+            let negative = t.kind.starts_with("NegativeSyntaxTest") || t.kind.starts_with("NegativeUpdateSyntaxTest")
+            if positive || negative {
+                ran += 1
+                if query_parses(t.query, update)? != positive { wrong.push("$dir/${t.name}") }
+            }
+        }
+    }
+    (wrong, ran)
+}
+
+@tag("w3c")
+test "W3C SPARQL 1.0 syntax suites" {
+    provide { std.sys.Host } {
+        let (wrong, ran) = syntax_failures(["sparql10/syntax-sparql1", "sparql10/syntax-sparql2", "sparql10/syntax-sparql3", "sparql10/syntax-sparql4", "sparql10/syntax-sparql5"])?
+        assert std.text.join(wrong, " ") == ""
+        assert ran == 199
+    }
+}
+
+@tag("w3c")
+test "W3C SPARQL 1.1 query syntax suite" {
+    provide { std.sys.Host } {
+        let (wrong, ran) = syntax_failures(["sparql11/syntax-query"])?
+        assert std.text.join(wrong, " ") == ""
+        assert ran == 97
+    }
+}
+
+@tag("w3c")
+test "W3C SPARQL 1.1 federation syntax suite" {
+    provide { std.sys.Host } {
+        let (wrong, ran) = syntax_failures(["sparql11/syntax-fed"])?
+        assert std.text.join(wrong, " ") == ""
+        assert ran == 3
+    }
+}
+
+@tag("w3c")
+test "W3C SPARQL 1.1 update syntax suites" {
+    provide { std.sys.Host } {
+        let (wrong, ran) = syntax_failures(["sparql11/syntax-update-1", "sparql11/syntax-update-2"])?
+        assert std.text.join(wrong, " ") == ""
+        assert ran == 55
+    }
+}

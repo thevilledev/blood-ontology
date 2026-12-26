@@ -1,0 +1,73 @@
+namespace sparql
+
+priv const DATA: str = "@prefix : <http://example.org/> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+:alice :knows :bob ; :age 30 ; :name \"Alice\" .
+:bob :knows :carol ; :age 25 ; :name \"Bob\"@en .
+:carol :age 41 .
+:g1 { :dave :knows :alice . }
+"
+
+priv fn store() -> rdf.store.Store fails { rdf.io.SyntaxError } {
+    let st = rdf.store.Store.new()
+    let ds = rdf.Dataset.new()
+    let _ = rdf.io.parse_trig(DATA, "http://example.org/", mut ds)?
+    let _ = st.add_dataset(ds)
+    st
+}
+
+priv fn term_text(t: rdf.Term) -> str {
+    let d = rdf.Dictionary.new()
+    let out: str = ""
+    rdf.io.push_term(mut out, d, d.intern(t))
+    out
+}
+
+/// The solutions of a query as text: one line per row, cells separated by a space.
+priv fn rows_of(st: rdf.store.Store, text: str) -> str {
+    try {
+        match query(st, text, "http://example.org/", Options {})? {
+            .Solutions { vars, rows } => {
+                let out: str = ""
+                for row in rows {
+                    let cells: Vec<str> = []
+                    for cell in row {
+                        match cell {
+                            .Some(t) => cells.push(term_text(t)),
+                            .None => cells.push("-"),
+                        }
+                    }
+                    out.push(std.text.join(cells, " "))
+                    out.push("\n")
+                }
+                out
+            }
+            .Boolean(b) => if b { "yes" } else { "no" },
+            .Graph(ds) => "graph of ${ds.len()}",
+        }
+    } catch {
+        rdf.io.SyntaxError { msg, .. } => "syntax: $msg",
+        QueryError { msg } => "error: $msg",
+    }
+}
+
+test "a basic graph pattern with a filter and ordering" {
+    let st = store()?
+    assert rows_of(st, "PREFIX : <http://example.org/> SELECT ?s ?a WHERE { ?s :age ?a FILTER(?a > 26) } ORDER BY DESC(?a)") == "<http://example.org/carol> \"41\"^^<http://www.w3.org/2001/XMLSchema#integer>\n<http://example.org/alice> \"30\"^^<http://www.w3.org/2001/XMLSchema#integer>\n"
+}
+
+test "optional leaves a variable unbound" {
+    let st = store()?
+    assert rows_of(st, "PREFIX : <http://example.org/> SELECT ?s ?n WHERE { ?s :age ?a OPTIONAL { ?s :name ?n } } ORDER BY ?a") == "<http://example.org/bob> \"Bob\"@en\n<http://example.org/alice> \"Alice\"\n<http://example.org/carol> -\n"
+}
+
+test "aggregates, paths, graphs and ask" {
+    let st = store()?
+    assert rows_of(st, "PREFIX : <http://example.org/> SELECT (SUM(?a) AS ?total) (COUNT(*) AS ?n) WHERE { ?s :age ?a }") == "\"96\"^^<http://www.w3.org/2001/XMLSchema#integer> \"3\"^^<http://www.w3.org/2001/XMLSchema#integer>\n"
+    assert rows_of(st, "PREFIX : <http://example.org/> SELECT ?x WHERE { :alice :knows+ ?x } ORDER BY ?x") == "<http://example.org/bob>\n<http://example.org/carol>\n"
+    assert rows_of(st, "PREFIX : <http://example.org/> SELECT ?g ?s WHERE { GRAPH ?g { ?s :knows :alice } }") == "<http://example.org/g1> <http://example.org/dave>\n"
+    assert rows_of(st, "PREFIX : <http://example.org/> ASK { :alice :knows/:knows :carol }") == "yes"
+    assert rows_of(st, "PREFIX : <http://example.org/> ASK { :carol :knows ?x }") == "no"
+    assert rows_of(st, "PREFIX : <http://example.org/> CONSTRUCT { ?b :knownBy ?a } WHERE { ?a :knows ?b }") == "graph of 2"
+    assert rows_of(st, "PREFIX : <http://example.org/> SELECT (UCASE(STR(?n)) AS ?u) WHERE { :alice :name ?n }") == "\"ALICE\"\n"
+}

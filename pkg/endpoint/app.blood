@@ -1,0 +1,59 @@
+/// The protocol behind `http.App`: `provide { endpoint.Sparql(move server) } { http.serve(port)? }`.
+namespace endpoint
+
+/// Serves one knowledge graph. Requests are answered one at a time, so an update never
+/// runs while a query reads. A server with a store directory writes each change to it
+/// before it replies.
+pub layer Sparql(move server: Server): http.App needs { std.sys.Clock, std.sys.Fs } {
+    let state: std.sync.Shared<std.sync.Mutex<Server>> = shared(move server)
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", 0)?
+        b.add(.Get, "/sparql", 1)?
+        b.add(.Post, "/sparql", 2)?
+        b.add(.Post, "/update", 3)?
+        b.add(.Get, "/data", 4)?
+        b.add(.Put, "/data", 5)?
+        b.add(.Post, "/data", 6)?
+        b.add(.Delete, "/data", 7)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(early) { return early }
+        let ask = try { ask_of(req, std.time.format_rfc3339(std.sys.Clock.wall()))? } catch {
+            std.Malformed { .. } => return http.Response.text(400, "the request is not UTF-8 text\n"),
+        }
+        let reply = std.sync.Shared.with_mutex(state, { mut s =>
+            let made = answer(mut s, ask)
+            settle(mut s, move made)
+        })
+        response_of(reply)
+    }
+}
+
+/// The server behind a lock the layer holds for as long as it is provided.
+priv fn shared(move server: Server) -> std.sync.Shared<std.sync.Mutex<Server>> {
+    std.sync.Shared.new_mutex<Server>(move server)
+}
+
+/// The parts of an HTTP request the protocols look at. HEAD is answered as GET: the server
+/// sends the headers and leaves the body out.
+priv fn ask_of(req: http.Request, now: str) -> Ask fails { std.Malformed } {
+    let method: str = http.method_name(req.method()).clone()
+    Ask {
+        method: if method == "HEAD" { "GET" } else { method },
+        path: std.bytes.to_str(req.path())?,
+        query: std.bytes.to_str(req.query())?,
+        accept: req.header("accept") ?? "",
+        content_type: req.header("content-type") ?? "",
+        body: std.bytes.to_str(req.body_bytes())?,
+        now: now.clone(),
+    }
+}
+
+priv fn response_of(move reply: Reply) -> http.Response {
+    if reply.body.len() == 0 && (reply.status == 204 || reply.status == 201) { return http.Response.empty(reply.status) }
+    let out = http.Response.text(reply.status, reply.body.clone()).with_content_type(reply.content_type)
+    if reply.allow.len() > 0 { return out.with_header("Allow", reply.allow) }
+    out
+}

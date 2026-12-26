@@ -1,0 +1,425 @@
+/// Stores written, closed and read back, on a file system that exists only in memory.
+namespace persist
+
+/// A graph and its prefixes, with the store directory it is saved to.
+priv struct Open {
+    st: rdf.store.Store
+    prefixes: rdf.io.Prefixes
+    disk: Synced
+}
+
+priv fn opened(dir: str) -> Open needs { std.sys.Fs } fails { Failure } {
+    let st = rdf.store.Store.new()
+    let prefixes = rdf.io.Prefixes.new()
+    let disk = open(dir, true, mut st, mut prefixes)?
+    Open { st, prefixes, disk }
+}
+
+/// Adds TriG text to the graph in memory; nothing is saved.
+priv fn add(mut o: Open, text: str) fails { rdf.io.SyntaxError } {
+    let ds = rdf.Dataset.new()
+    let found = rdf.io.parse_trig(text, "http://e/", mut ds)?
+    for i in 0..found.names().len() { o.prefixes.set(found.names()[i], found.iris()[i]) }
+    let _ = o.st.add_dataset(ds)
+}
+
+/// The statements as sorted N-Quads lines: the same for the same graph, whatever ids its
+/// terms have in memory.
+priv fn lines(st: rdf.store.Store) -> str {
+    let all: Vec<str> = []
+    for line in st.to_nquads().split("\n") {
+        if line.len() > 0 { all.push(line.clone()) }
+    }
+    all.sort()
+    let out: str = ""
+    for line in all {
+        out.push(line)
+        out.push("\n")
+    }
+    out
+}
+
+priv const DATA: str = "@prefix : <http://e/> . @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+:rex a :Dog ; :name \"Rex\" , \"Réx\"@fr , \"7\"^^xsd:integer , \"\" ; :knows _:someone .
+_:someone :name \"line one\\nline \\\"two\\\"\" .
+<http://e/g> { :tom a :Cat . _:someone :p :tom }
+"
+
+test "what is saved is what a new process reads back" {
+    provide { std.sys.MemFs } {
+        assert !exists("/s/kg")
+        let a = opened("/s/kg")?
+        assert a.st.is_empty() && a.disk.len() == 0 && exists("/s/kg")
+        add(mut a, DATA)?
+        let saved = a.disk.save(a.st, a.prefixes)?
+        assert saved == Saved { added: 9, removed: 0, terms: 15 } && a.disk.len() == 9
+
+        let b = opened("/s/kg")?
+        assert b.st.len() == 9 && lines(b.st) == lines(a.st)
+        assert b.prefixes.len() == 2
+        assert b.prefixes.get("") == .Some("http://e/") && b.prefixes.get("xsd") == .Some("http://www.w3.org/2001/XMLSchema#")
+        // Saving what was just read writes nothing.
+        assert b.disk.save(b.st, b.prefixes)? == Saved { added: 0, removed: 0, terms: 0 }
+    }
+}
+
+test "removals, new graphs and new prefixes are saved, and nothing is written when nothing changed" {
+    provide { std.sys.MemFs } {
+        let a = opened("/s/kg")?
+        add(mut a, DATA)?
+        let _ = a.disk.save(a.st, a.prefixes)?
+        assert a.disk.save(a.st, a.prefixes)? == Saved { added: 0, removed: 0, terms: 0 }
+
+        // Drop a graph, remove one statement, add two with one new term and a new prefix.
+        let g = a.st.dict.iri("http://e/g")
+        assert a.st.clear_graph(g) == 2
+        let name = a.st.dict.iri("http://e/name")
+        let rex = a.st.dict.iri("http://e/rex")
+        assert a.st.remove(rdf.Quad { s: rex, p: name, o: a.st.dict.string("Rex"), g: rdf.DEFAULT_GRAPH })
+        add(mut a, "@prefix ex: <http://example.org/> . <http://e/rex> <http://e/name> \"Rexy\" . <http://e/h> { <http://e/rex> a <http://e/Dog> }")?
+        assert a.disk.save(a.st, a.prefixes)? == Saved { added: 2, removed: 3, terms: 2 }
+
+        let b = opened("/s/kg")?
+        assert lines(b.st) == lines(a.st) && b.st.len() == 8
+        assert b.prefixes.get("ex") == .Some("http://example.org/") && b.prefixes.len() == 3
+        // A prefix given a new IRI is saved too.
+        b.prefixes.set("ex", "http://example.com/")
+        let _ = b.disk.save(b.st, b.prefixes)?
+        assert opened("/s/kg")?.prefixes.get("ex") == .Some("http://example.com/")
+
+        // Everything removed: the store reads back empty, and can be filled again.
+        let c = opened("/s/kg")?
+        let _ = c.st.clear_graph(rdf.DEFAULT_GRAPH)
+        let _ = c.st.clear_graph(c.st.dict.iri("http://e/h"))
+        assert c.disk.save(c.st, c.prefixes)?.removed == 8
+        let d = opened("/s/kg")?
+        assert d.st.is_empty()
+        add(mut d, DATA)?
+        // Terms the directory already holds are not written again. The one new term is the
+        // blank node, which is a new node each time the text is read.
+        assert d.disk.save(d.st, d.prefixes)? == Saved { added: 9, removed: 0, terms: 1 }
+        assert lines(opened("/s/kg")?.st) == lines(d.st)
+    }
+}
+
+test "blank nodes keep their identity across a reopen and stay apart from new ones" {
+    provide { std.sys.MemFs } {
+        let a = opened("/s/kg")?
+        add(mut a, "<http://e/a> <http://e/p> [ <http://e/q> 1 ] , _:x . _:x <http://e/q> 2 .")?
+        let _ = a.disk.save(a.st, a.prefixes)?
+        let b = opened("/s/kg")?
+        assert lines(b.st) == lines(a.st)
+        // The same text again makes two more blank nodes, not the two already there.
+        add(mut b, "<http://e/a> <http://e/p> [ <http://e/q> 1 ] , _:x . _:x <http://e/q> 2 .")?
+        assert b.st.len() == 8
+        assert b.disk.save(b.st, b.prefixes)? == Saved { added: 4, removed: 0, terms: 2 }
+        assert opened("/s/kg")?.st.len() == 8
+    }
+}
+
+test "long and odd terms survive" {
+    provide { std.sys.MemFs } {
+        let a = opened("/s/kg")?
+        // Longer than a storage key may be, and longer than what the engine keeps inline.
+        let long: str = ""
+        for i in 0..9000 { long.push("0123456789 $i é ") }
+        let s = a.st.dict.iri("http://e/s")
+        let p = a.st.dict.iri("http://e/p")
+        let objects = [a.st.dict.string(long), a.st.dict.string(""), a.st.dict.lang_string("", "en"), a.st.dict.typed("", "http://e/dt"), a.st.dict.string("L"), a.st.dict.string("I"), a.st.dict.blank("L"), a.st.dict.iri("urn:L")]
+        for o in objects { let _ = a.st.insert(rdf.Quad { s, p, o, g: rdf.DEFAULT_GRAPH }) }
+        // A graph named by a blank node.
+        let _ = a.st.insert(rdf.Quad { s, p, o: s, g: a.st.dict.blank("graph") })
+        let _ = a.disk.save(a.st, a.prefixes)?
+        let b = opened("/s/kg")?
+        assert b.st.len() == 9 && lines(b.st) == lines(a.st)
+        assert b.st.dict.find_literal(long, "http://www.w3.org/2001/XMLSchema#string", "") is .Some(_)
+    }
+}
+
+test "a second process cannot save over changes it has not seen" {
+    provide { std.sys.MemFs } {
+        let a = opened("/s/kg")?
+        add(mut a, "<http://e/a> <http://e/p> 1 .")?
+        let _ = a.disk.save(a.st, a.prefixes)?
+        let b = opened("/s/kg")?
+        let c = opened("/s/kg")?
+        add(mut b, "<http://e/a> <http://e/p> 2 .")?
+        add(mut c, "<http://e/a> <http://e/p> 3 .")?
+        let _ = b.disk.save(b.st, b.prefixes)?
+        let refused: str = try {
+            let _ = c.disk.save(c.st, c.prefixes)?
+            "saved"
+        } catch {
+            Failure { msg } => msg,
+        }
+        assert refused == "/s/kg: the store was changed by another process since it was opened; nothing was saved"
+        // Nothing of the refused save reached the disk, and it is refused again.
+        assert lines(opened("/s/kg")?.st) == lines(b.st)
+        assert (try c.disk.save(c.st, c.prefixes)) is .Err(_)
+        // A save with nothing to write leaves the directory alone: it does not shut others out.
+        let quiet = opened("/s/kg")?
+        assert quiet.disk.save(quiet.st, quiet.prefixes)? == Saved { added: 0, removed: 0, terms: 0 }
+        // The one that is up to date carries on.
+        add(mut b, "<http://e/a> <http://e/p> 4 .")?
+        assert b.disk.save(b.st, b.prefixes)?.added == 1
+        assert opened("/s/kg")?.st.len() == 3
+    }
+}
+
+priv fn refusal(dir: str) -> str needs { std.sys.Fs } {
+    try {
+        let _ = opened(dir)?
+        "opened"
+    } catch {
+        Failure { msg } => msg,
+    }
+}
+
+/// Writes one record straight into the database of a store.
+priv fn poke(dir: str, key: [u8], value: [u8]) needs { std.sys.Fs } fails { kv.Error } {
+    let db = kv.KvDb.open(dir)?
+    let r = try db.put(key, value)
+    db.close_quiet()
+    if r is .Err(e) { fail e }
+}
+
+test "a directory that is not a store, or a damaged one, is refused" {
+    provide { std.sys.MemFs } {
+        // Someone else's database.
+        poke("/s/other", "hello", "world")?
+        assert refusal("/s/other") == "/s/other: not a bonto store"
+        poke("/s/future", "mformat", "bonto-store-2")?
+        assert refusal("/s/future") == "/s/future: a store of a format this bonto does not read"
+
+        let damaged = "/s/kg: the store is damaged: a record cannot be read"
+        let records: Vec<(str, str)> = [
+            // A term that is not a term, a term number out of range, a term twice.
+            ("t\0\0\0\u{1}", "X?"), ("t\0\0\0\u{1}", ""), ("t\0\0\0\u{1}", "L\0\0\0\u{9}ab"), ("t\0\0\0\u{1}", "L\0\0\0\u{9}abcdef"), ("t\0\0\0\u{1}", "L\0\0\0\u{1}a\0\0\0\u{9}b"), ("t\0\0\0\u{1}", "L\0\0\0\u{1}a\0\0"), ("t\0\0\u{1}\0", "Ihttp://e/far"), ("t\0\0\0\0", "Ihttp://e/zero"), ("t\0\0", "Ihttp://e/short"),
+            // A statement about terms the store does not hold, or with the default graph as a term.
+            ("q\0\0\0\0\0\0\0\u{9}\0\0\0\u{9}\0\0\0\u{9}", ""), ("q\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0", ""), ("q\0\0\0", ""),
+        ]
+        for (key, value) in records {
+            let _ = try std.sys.Fs.remove_tree("/s/kg")
+            let a = opened("/s/kg")?
+            add(mut a, "<http://e/a> <http://e/p> <http://e/b> .")?
+            let _ = a.disk.save(a.st, a.prefixes)?
+            assert refusal("/s/kg") == "opened"
+            poke("/s/kg", key, value)?
+            assert refusal("/s/kg") == damaged
+        }
+        // An opened graph must be empty: a store is not merged into another graph.
+        let st = rdf.store.Store.new()
+        let s = st.dict.iri("http://e/s")
+        let _ = st.insert(rdf.Quad { s, p: s, o: s, g: rdf.DEFAULT_GRAPH })
+        let prefixes = rdf.io.Prefixes.new()
+        assert (try open("/s/fresh", true, mut st, mut prefixes)) is .Err(_)
+    }
+}
+
+test "a large change is saved in one go" {
+    provide { std.sys.MemFs } {
+        let a = opened("/s/kg")?
+        let p = a.st.dict.iri("http://e/p")
+        for i in 0..30000 {
+            let _ = a.st.insert(rdf.Quad { s: a.st.dict.iri("http://e/s${i % 3000}"), p, o: a.st.dict.typed("$i", "http://www.w3.org/2001/XMLSchema#integer"), g: rdf.DEFAULT_GRAPH })
+        }
+        assert a.disk.save(a.st, a.prefixes)? == Saved { added: 30000, removed: 0, terms: 33001 }
+        let b = opened("/s/kg")?
+        assert b.st.len() == 30000 && lines(b.st) == lines(a.st)
+        let _ = b.st.clear_graph(rdf.DEFAULT_GRAPH)
+        assert b.disk.save(b.st, b.prefixes)?.removed == 30000
+        assert opened("/s/kg")?.st.is_empty()
+    }
+}
+
+/// A small generator of numbers, so that the runs below are the same every time.
+@derive(Copy)
+priv struct Dice {
+    state: u64
+}
+
+priv fn Dice.pick(mut d: Dice, n: u64) -> u64 {
+    d.state = d.state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    (d.state >> 33) % n
+}
+
+test "any run of changes, saves and reopens reads back as the graph in memory" {
+    provide { std.sys.MemFs } {
+        let random = Dice { state: 20261226 }
+        for round in 0..60 {
+            let dir = "/s/run$round"
+            let o = opened(dir)?
+            // What the directory should hold: the graph as of the last save.
+            let on_disk: str = ""
+            for _ in 0..(2 + random.pick(14)) {
+                let action = random.pick(6)
+                if action < 3 {
+                    let s = o.st.dict.iri("http://e/s${random.pick(4)}")
+                    let p = o.st.dict.iri("http://e/p${random.pick(2)}")
+                    let object = if random.pick(2) == 0 { o.st.dict.iri("http://e/o${random.pick(4)}") } else { o.st.dict.lang_string("v${random.pick(3)}", if random.pick(2) == 0 { "" } else { "en" }) }
+                    let g = if random.pick(3) == 0 { o.st.dict.iri("http://e/g${random.pick(2)}") } else { rdf.DEFAULT_GRAPH }
+                    let q = rdf.Quad { s, p, o: object, g }
+                    if action == 0 { let _ = o.st.remove(q) } else { let _ = o.st.insert(q) }
+                } else if action == 3 {
+                    o.prefixes.set("p${random.pick(3)}", "http://e/ns${random.pick(3)}/")
+                } else if action == 4 {
+                    let _ = o.disk.save(o.st, o.prefixes)?
+                    on_disk = lines(o.st)
+                } else {
+                    // A new process: what was not saved is gone.
+                    o = opened(dir)?
+                    assert lines(o.st) == on_disk
+                }
+            }
+            let _ = o.disk.save(o.st, o.prefixes)?
+            let again = opened(dir)?
+            assert lines(again.st) == lines(o.st) && again.disk.len() == o.st.len()
+            for i in 0..o.prefixes.len() { assert again.prefixes.get(o.prefixes.names()[i]) == .Some(o.prefixes.iris()[i]) }
+        }
+    }
+}
+
+priv const BEFORE: str = "<http://e/a> <http://e/p> 1 , 2 , 3 . <http://e/g> { <http://e/a> <http://e/p> 4 }"
+priv const CHANGE: str = "<http://e/b> <http://e/q> \"new\" , \"newer\" . <http://e/h> { <http://e/b> <http://e/q> 5 }"
+
+/// On a disk that fails its `cut`-th write, saves a graph and then a change to it, loses
+/// power, and says what a new process reads. "setup": the disk failed before the change was
+/// being saved, which says nothing. Otherwise whether the save reported success, and which
+/// graph is there: "old", "new", or something else, which would be a bug.
+priv fn cut_short(cut: u64) -> str needs { std.sim.Disk } fails { rdf.io.SyntaxError } {
+    let dir = "/s/kg"
+    let old: str = ""
+    let new: str = ""
+    let outcome: str = ""
+    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: cut, space: 0 })
+    provide { std.sys.SimFs } {
+        let o = try { opened(dir)? } catch {
+            Failure { .. } => return "setup",
+        }
+        add(mut o, BEFORE)?
+        let first = try o.disk.save(o.st, o.prefixes)
+        if first is .Err(_) { return "setup" }
+        old = lines(o.st)
+        // The change removes a graph and adds three statements with new terms.
+        let _ = o.st.clear_graph(o.st.dict.iri("http://e/g"))
+        add(mut o, CHANGE)?
+        new = lines(o.st)
+        outcome = try {
+            let _ = o.disk.save(o.st, o.prefixes)?
+            "saved"
+        } catch {
+            Failure { .. } => "failed",
+        }
+    }
+    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+    std.sim.Disk.crash(cut.wrapping_mul(11400714819323198485))
+    provide { std.sys.SimFs } {
+        let after = try { opened(dir)? } catch {
+            Failure { msg } => return "$outcome, and then the store does not open: $msg",
+        }
+        let found = lines(after.st)
+        if found == new { return "$outcome, new" }
+        // A save that said it succeeded must be there after the power comes back.
+        if found == old && outcome == "failed" { return "failed, old" }
+        "$outcome, but the store reads back as neither the old graph nor the new one, or lost a save: $found"
+    }
+}
+
+test "a save cut short by a failing disk and a power loss leaves the old graph or the new one" {
+    let setups: u64 = 0
+    let olds: u64 = 0
+    let news: u64 = 0
+    // The save reported a failure, and the change is on disk all the same.
+    let unsure: u64 = 0
+    let unexpected: str = ""
+    for cut in 1..90 {
+        // A new disk each time: the failing write is counted from the disk's first.
+        let result: str = provide { std.sim.SimDisk } { cut_short(cut)? }
+        if result == "setup" {
+            setups += 1
+        } else if result == "failed, old" {
+            olds += 1
+        } else if result == "saved, new" {
+            news += 1
+        } else if result == "failed, new" {
+            unsure += 1
+        } else {
+            unexpected.push("cut $cut: $result\n")
+        }
+    }
+    assert unexpected == ""
+    // The run reaches from failures before the save, through failures inside it, to disks
+    // that fail only after it is done.
+    assert setups > 0 && olds > 0 && news > 0
+    // In this simulation a save that reports a failure has never reached the disk.
+    assert unsure == 0
+}
+
+/// Like `cut_short` without the power loss: when the save fails, the disk is mended and the
+/// same save is tried again. Says how it went: "setup", "no failure", or "retried" with what
+/// a new process then reads.
+priv fn retried(cut: u64) -> str needs { std.sim.Disk } fails { rdf.io.SyntaxError } {
+    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: cut, space: 0 })
+    provide { std.sys.SimFs } {
+        let o = try { opened("/s/kg")? } catch {
+            Failure { .. } => return "setup",
+        }
+        add(mut o, BEFORE)?
+        if (try o.disk.save(o.st, o.prefixes)) is .Err(_) { return "setup" }
+        add(mut o, CHANGE)?
+        if (try o.disk.save(o.st, o.prefixes)) is .Ok(_) { return "no failure" }
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+        let again = try o.disk.save(o.st, o.prefixes)
+        let after = try { opened("/s/kg")? } catch {
+            Failure { msg } => return "retried, and then the store does not open: $msg",
+        }
+        if again is .Ok(_) && lines(after.st) == lines(o.st) { return "retried, saved" }
+        "retried, and the store reads back as ${after.st.len()} statements where ${o.st.len()} were saved"
+    }
+}
+
+test "a save that failed can be tried again once the disk works" {
+    let saved: u64 = 0
+    let unexpected: str = ""
+    for cut in 1..90 {
+        let result: str = provide { std.sim.SimDisk } { retried(cut)? }
+        if result == "retried, saved" {
+            saved += 1
+        } else if result != "setup" && result != "no failure" {
+            unexpected.push("cut $cut: $result\n")
+        }
+    }
+    assert unexpected == "" && saved > 0
+}
+
+/// What opening `dir` without making a store says.
+priv fn found(dir: str) -> str needs { std.sys.Fs } {
+    let st = rdf.store.Store.new()
+    let prefixes = rdf.io.Prefixes.new()
+    try {
+        let _ = open(dir, false, mut st, mut prefixes)?
+        "opened"
+    } catch {
+        Failure { msg } => msg,
+    }
+}
+
+test "a store is made only when asked, and never in a directory that holds something else" {
+    provide { std.sys.MemFs } {
+        // Not there: refused, and nothing is made.
+        assert found("/s/none") == "/s/none: no store here; `bonto load --store` makes one"
+        assert !(std.sys.Fs.exists("/s/none") ?? true)
+        // A directory with someone's files in it is left alone, asked or not.
+        std.sys.Fs.make_dir_all("/s/files")?
+        std.sys.Fs.write("/s/files/notes.txt", std.bytes.of_str("mine"))?
+        assert found("/s/files") == "/s/files: no store here; `bonto load --store` makes one"
+        assert refusal("/s/files") == "/s/files: not a store, and not empty"
+        assert std.sys.Fs.list("/s/files")?.len() == 1
+        // A file is not a directory.
+        assert refusal("/s/files/notes.txt") != "opened"
+        // An empty directory may become a store, and is then found.
+        std.sys.Fs.make_dir_all("/s/empty")?
+        assert refusal("/s/empty") == "opened" && found("/s/empty") == "opened"
+        assert refusal("/s/new/deep") == "opened" && found("/s/new/deep") == "opened"
+    }
+}

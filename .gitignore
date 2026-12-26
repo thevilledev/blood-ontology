@@ -6,3 +6,4 @@ target/
 *.a
 *.so
 .DS_Store
+demo/out/

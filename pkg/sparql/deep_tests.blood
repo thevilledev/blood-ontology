@@ -1,0 +1,73 @@
+/// Very long and very deep queries: the engine answers the ones within its limits and
+/// refuses the rest with an error, never by running out of stack.
+namespace sparql
+
+priv fn repeated(n: u64, piece: str) -> str {
+    let out: str = ""
+    for _ in 0..n { out.push(piece) }
+    out
+}
+
+priv fn outcome(text: str) -> str {
+    let st = rdf.store.Store.new()
+    try {
+        match query(st, text, "http://e/", Options {})? {
+            .Solutions { rows, .. } => "rows ${rows.len()}",
+            .Boolean(b) => if b { "yes" } else { "no" },
+            .Graph(ds) => "graph of ${ds.len()}",
+        }
+    } catch {
+        rdf.io.SyntaxError { msg, .. } => "syntax: $msg",
+        QueryError { msg } => "error: $msg",
+    }
+}
+
+test "long chains within the limits are answered" {
+    assert outcome("SELECT (1${repeated(200, "+1")} AS ?x) {}") == "rows 1"
+    assert outcome("SELECT * { FILTER(false${repeated(200, " || false")} || true) }") == "rows 1"
+    assert outcome("SELECT * { {}${repeated(200, " UNION {}")} }") == "rows 201"
+    assert outcome("SELECT * { ${repeated(200, " OPTIONAL { ?a ?b ?c }")} }") == "rows 1"
+    assert outcome("SELECT * { ${repeated(200, "?a <http://e/p> ?b . ")} }") == "rows 0"
+    assert outcome("SELECT * { ?a ${repeated(200, "<http://e/p>/")}<http://e/p> ?b }") == "rows 0"
+}
+
+test "chains past the limits are refused" {
+    assert outcome("SELECT (1${repeated(30000, "+1")} AS ?x) {}") == "syntax: query nests too deeply"
+    assert outcome("SELECT (1${repeated(30000, "*1")} AS ?x) {}") == "syntax: query nests too deeply"
+    assert outcome("SELECT * { FILTER(true${repeated(30000, " && true")}) }") == "syntax: query nests too deeply"
+    assert outcome("SELECT * { FILTER(true${repeated(30000, " || EXISTS { ?a ?b ?c }")}) }") == "syntax: query nests too deeply"
+    assert outcome("SELECT * { {}${repeated(30000, " UNION {}")} }") == "error: the query is too long a chain of patterns or operators"
+    assert outcome("SELECT * { ${repeated(30000, " OPTIONAL { ?a ?b ?c }")} }") == "error: the query is too long a chain of patterns or operators"
+    assert outcome("SELECT * { ${repeated(30000, " MINUS { ?a ?b ?c }")} }") == "error: the query is too long a chain of patterns or operators"
+    assert outcome("SELECT * { ${repeated(30000, " BIND(1 AS ?x)")} }").starts_with("syntax: ")
+    assert outcome("SELECT * { ${repeated(30000, " { ?a ?b ?c }")} }") == "error: the query is too long a chain of patterns or operators"
+}
+
+test "deep nesting within the limits is answered and past them refused" {
+    assert outcome("SELECT (${repeated(100, "(")}1${repeated(100, ")")} AS ?x) {}") == "rows 1"
+    assert outcome("SELECT * { ${repeated(100, "{ ")}${repeated(100, "} ")} }") == "rows 1"
+    assert outcome("ASK { ${repeated(50, "FILTER EXISTS { ")}${repeated(50, "} ")} }") == "yes"
+    assert outcome("SELECT * { ${repeated(40, "{ SELECT * { ")}${repeated(40, "} } ")} }") == "rows 1"
+    assert outcome("SELECT (${repeated(30000, "(")}1${repeated(30000, ")")} AS ?x) {}") == "syntax: query nests too deeply"
+    assert outcome("SELECT (${repeated(30000, "!")}true AS ?x) {}").starts_with("syntax: ")
+    assert outcome("SELECT * { ${repeated(30000, "{ ")}${repeated(30000, "} ")} }") == "syntax: query nests too deeply"
+    assert outcome("ASK { ${repeated(30000, "FILTER EXISTS { ")}${repeated(30000, "} ")} }") == "syntax: query nests too deeply"
+    assert outcome("SELECT * { ${repeated(30000, "{ SELECT * { ")}${repeated(30000, "} } ")} }") == "syntax: query nests too deeply"
+    assert outcome("SELECT * { ?a ${repeated(30000, "(")}<http://e/p>${repeated(30000, ")")} ?b }") == "syntax: query nests too deeply"
+    assert outcome("SELECT * { ?a <http://e/p> ${repeated(30000, "[ <http://e/p> ")}1${repeated(30000, " ]")} }") == "syntax: query nests too deeply"
+}
+
+test "the deepest queries the limits allow still run" {
+    assert outcome("SELECT * { {}${repeated(254, " UNION {}")} }") == "rows 255"
+    assert outcome("SELECT * { {}${repeated(255, " UNION {}")} }").starts_with("error: ")
+    assert outcome("SELECT * { ${repeated(254, " OPTIONAL { ?a ?b ?c }")} }") == "rows 1"
+    assert outcome("SELECT (1${repeated(250, "+1")} AS ?x) {}") == "rows 1"
+    // Nested EXISTS costs the most stack per level; whichever limit stops a depth, none crashes.
+    let answered: u64 = 0
+    for n in [60u64, 80, 100, 120, 127, 128, 140, 200, 255, 256, 300] {
+        let out = outcome("ASK { ${repeated(n, "FILTER EXISTS { ")}${repeated(n, "} ")} }")
+        assert out == "yes" || out == "syntax: query nests too deeply" || out == "error: the query is too long a chain of patterns or operators"
+        if out == "yes" { answered += 1 }
+    }
+    assert answered >= 3
+}

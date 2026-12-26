@@ -1,0 +1,3 @@
+?city	?halt
+<http://example.org/rail#Helsinki>	<http://example.org/rail#AirportHalt>
+<http://example.org/rail#Vantaa>	<http://example.org/rail#AirportHalt>
