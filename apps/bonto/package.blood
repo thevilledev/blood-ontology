@@ -1,0 +1,16 @@
+/// `bonto`: the command-line face of the stack. Parse, convert, reason, query, update,
+/// explain an inference, and run a pipeline.
+Package {
+    name: "bonto"
+    src: "."
+    entry: "bonto.main"
+    caps: [.Clock, .Env, .Fs, .Process, .Stdio]
+    deps: [
+        Dep { name: "rdf" },
+        Dep { name: "rdf.io" },
+        Dep { name: "rdf.store" },
+        Dep { name: "sparql" },
+        Dep { name: "owlrl" },
+        Dep { name: "pipeline", caps: [.Fs] },
+    ]
+}

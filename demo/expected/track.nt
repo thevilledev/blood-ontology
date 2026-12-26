@@ -1,0 +1,4 @@
+<http://example.org/rail#HelsinkiCentral> <http://example.org/rail#adjacentTo> <http://example.org/rail#Pasila> .
+<http://example.org/rail#Pasila> <http://example.org/rail#adjacentTo> <http://example.org/rail#HelsinkiCentral> .
+<http://example.org/rail#Pasila> <http://example.org/rail#adjacentTo> <http://example.org/rail#Tikkurila> .
+<http://example.org/rail#Tikkurila> <http://example.org/rail#adjacentTo> <http://example.org/rail#Pasila> .

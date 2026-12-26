@@ -1,0 +1,4 @@
+PREFIX : <http://example.org/rail#>
+
+# The custom rule: which cities have a line to an airport station?
+SELECT ?city ?halt WHERE { ?city :hasAirportLink ?halt } ORDER BY ?city ?halt

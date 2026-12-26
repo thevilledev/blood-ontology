@@ -1,0 +1,4 @@
+PREFIX : <http://example.org/rail#>
+
+# A graph as the answer: the track between neighbouring stations, both ways.
+CONSTRUCT { ?a :adjacentTo ?b } WHERE { ?a :adjacentTo ?b }

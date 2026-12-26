@@ -1,0 +1,6 @@
+1 contradiction
+
+cax-dw
+  :Operator owl:disjointWith :Place .
+  :Stockholm a :Operator .
+  :Stockholm a :Place .

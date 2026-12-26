@@ -36,13 +36,16 @@ Run commands from the repository root: conformance tests read fixtures by relati
 | `pkg/rdf/store` | `rdf.store` | indexed quad store: pattern scans, counts, N-Quads snapshot |
 | `pkg/sparql` | `sparql` | SPARQL 1.1 query and update: parser, algebra, evaluator, functions, result writers |
 | `pkg/owlrl` | `owlrl` | OWL 2 RL reasoner: rule language, rule table, forward-chaining engine, consistency report |
+| `pkg/pipeline` | `pipeline` | knowledge graph in memory, pipeline files, stages, consistency and explain text |
+| `apps/bonto` | `bonto` | the command-line tool: parse, convert, reason, query, update, explain, run |
+| `demo` | | railway ontology, data, queries and expected answers; `bonto run demo/pipeline.toml` |
 | `third_party/rdf-tests` | (submodule) | W3C conformance suites, pinned |
 
 ## Rules
 
 - Everything semantic-web is implemented here against the W3C specs. Blood's own packages are
   used only for plumbing (regex, decimal, HTTP, TOML, MCP framing).
-- Every package sets `caps`. Library packages take `caps: []`; only tests and apps touch the host.
+- Every package sets `caps`. Library packages take `caps: []`; only `pipeline`, tests and apps touch the host.
 - Parsers handle untrusted input: return a typed failure with line and column, never trap.
 - Write `pub` or `priv` on every item. Tests go in a sibling `*_tests.blood`.
 - Conformance numbers in `README.md` come from the test runner, not from hand edits.

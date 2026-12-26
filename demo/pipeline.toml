@@ -1,0 +1,102 @@
+# The demo pipeline. Run it from anywhere:  bonto run demo/pipeline.toml
+name = "railway demo"
+
+[[source]]
+path = "ontology.ttl"
+graph = "http://example.org/rail/ontology"
+
+[[source]]
+path = "data.ttl"
+graph = "http://example.org/rail/data"
+
+[[update]]
+path = "updates/names-to-labels.ru"
+
+[reason]
+profile = "owlrl"
+rules = ["rules/airport-link.rules"]
+max_inferred = 100000
+# The data holds one contradiction on purpose. This file is the report it must give.
+report = "expected/consistency.txt"
+
+# Asked before the rules run: what the data says outright.
+[[check]]
+name = "lines, as stated"
+query = "queries/lines.rq"
+expect = "expected/lines-stated.tsv"
+stated = true
+
+[[check]]
+name = "neighbours of Pasila, as stated"
+query = "queries/neighbours.rq"
+expect = "expected/neighbours-stated.tsv"
+stated = true
+
+[[check]]
+name = "stations per city, as stated"
+query = "queries/stations-per-city.rq"
+expect = "expected/stations-per-city-stated.tsv"
+stated = true
+
+# Asked after the rules have run.
+[[check]]
+name = "lines"
+query = "queries/lines.rq"
+expect = "expected/lines.tsv"
+
+[[check]]
+name = "places in Finland"
+query = "queries/finnish-places.rq"
+expect = "expected/finnish-places.tsv"
+
+[[check]]
+name = "cities each line serves"
+query = "queries/serves.rq"
+expect = "expected/serves.tsv"
+
+[[check]]
+name = "neighbours of Pasila"
+query = "queries/neighbours.rq"
+expect = "expected/neighbours.tsv"
+
+[[check]]
+name = "operators of the lines serving Helsinki"
+query = "queries/operators.rq"
+expect = "expected/operators.tsv"
+
+[[check]]
+name = "the two operator records are one"
+query = "queries/same-operator.rq"
+expect = "expected/same-operator.json"
+
+[[check]]
+name = "airport lines"
+query = "queries/airport-lines.rq"
+expect = "expected/airport-lines.csv"
+
+[[check]]
+name = "commuter stations"
+query = "queries/commuter-stations.rq"
+expect = "expected/commuter-stations.tsv"
+
+[[check]]
+name = "stations per city"
+query = "queries/stations-per-city.rq"
+expect = "expected/stations-per-city.tsv"
+
+[[check]]
+name = "airport links"
+query = "queries/airport-links.rq"
+expect = "expected/airport-links.tsv"
+
+[[check]]
+name = "track between neighbours"
+query = "queries/track.rq"
+expect = "expected/track.nt"
+
+[[export]]
+path = "out/railway.nq"
+
+[[export]]
+path = "out/inferred.ttl"
+part = "inferred"

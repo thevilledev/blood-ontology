@@ -1,0 +1,7 @@
+PREFIX : <http://example.org/rail#>
+
+# Range and hierarchy under an aggregate: how many stations has each city?
+SELECT ?city (COUNT(?station) AS ?stations) WHERE {
+  ?station a :Station ; :locatedIn ?city .
+  ?city a :City
+} GROUP BY ?city ORDER BY ?city

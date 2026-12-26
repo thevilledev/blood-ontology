@@ -16,10 +16,66 @@ An RDF, SPARQL and OWL RL pipeline and knowledge graph engine, written from firs
 | M4 SPARQL 1.1 Query, result formats, RDF/XML reader | done |
 | M5 SPARQL 1.1 Update | done |
 | M6 OWL 2 RL reasoner | done |
-| M7 Pipeline, `bonto` CLI, demo ontology | planned |
+| M7 Pipeline, `bonto` CLI, demo ontology | done |
 | M8 SPARQL HTTP endpoint | planned |
 | M9 MCP server | planned |
 | M10 Persistent store on `kv` | planned |
+
+## Quick start
+
+```sh
+blood build bonto.main -o bonto       # one binary
+./bonto run demo/pipeline.toml        # build the demo graph and check its 15 expected answers
+./bonto query -p demo/pipeline.toml -f demo/queries/serves.rq
+./bonto explain -p demo/pipeline.toml -t ':Stockholm a :Operator'
+```
+
+| Command | Does |
+|---|---|
+| `bonto parse FILE...` | checks RDF files and counts their statements |
+| `bonto convert FILE... --to FORMAT` | rewrites RDF as `nt`, `nq`, `ttl` or `trig` |
+| `bonto reason FILE...` | runs the OWL 2 RL rules and writes what follows; `--strict` fails on a contradiction |
+| `bonto query FILE... -e QUERY` | answers a SPARQL query as `tsv`, `csv`, `json` or `xml`; `--reason` infers first |
+| `bonto update FILE... -e UPDATE` | applies a SPARQL update and writes the result |
+| `bonto explain FILE... -t TRIPLE` | shows the rules and stated triples behind an inferred triple |
+| `bonto run PIPELINE.toml` | runs a pipeline; exits 1 if a check fails; `--bless` writes the expected answers |
+
+Every command that takes files also takes `-p PIPELINE.toml` to work on a pipeline's graph.
+Files are read by extension: `.nt`, `.nq`, `.ttl`, `.trig`, `.rdf`, `.owl`.
+
+### Pipeline files
+
+A pipeline is a TOML file. Its paths are relative to it and may not leave its directory.
+
+```toml
+name = "railway demo"
+
+[[source]]                         # one or more, loaded in order
+path = "ontology.ttl"
+graph = "http://example.org/rail/ontology"   # optional: default graph when left out
+
+[[update]]                         # optional: SPARQL updates applied after loading
+path = "updates/names-to-labels.ru"
+
+[reason]                           # optional: the rules run unless profile = "none"
+profile = "owlrl"
+rules = ["rules/airport-link.rules"]         # extra rules, one a line
+max_inferred = 100000
+report = "expected/consistency.txt"          # the consistency report the data must give
+
+[[check]]                          # a competency question
+name = "cities each line serves"
+query = "queries/serves.rq"
+expect = "expected/serves.tsv"     # compared byte for byte; the extension picks the format
+stated = true                      # optional: ask before the rules run
+
+[[export]]
+path = "out/railway.nq"
+part = "all"                       # all, stated, inferred or default; or graph = "<iri>"
+```
+
+Without a `report`, any contradiction fails the run. A key the reader does not know is an
+error. [`demo/`](demo/README.md) walks through a complete example.
 
 ## Conformance
 
@@ -86,7 +142,8 @@ Where it departs from the rule tables:
 - A graph exists exactly while it holds a triple. `CREATE` of a new graph does nothing, and
   `DROP`, `CLEAR`, `COPY`, `MOVE` and `ADD` of a graph with no triples succeed without `SILENT`.
 - `LOAD` reads only documents the caller hands to the engine; the engine opens no files and
-  no connections itself.
+  no connections itself. `bonto` and pipelines hand it local files named by `file:` IRI;
+  nothing is fetched over the network.
 - The Turtle writer does not fold collections or blank nodes into `( )` and `[ ]`.
 
 ## Build and test

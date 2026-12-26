@@ -1,0 +1,4 @@
+PREFIX : <http://example.org/rail#>
+
+# Transitivity and hasValue: which places are in Finland?
+SELECT ?place WHERE { ?place a :FinnishPlace } ORDER BY ?place

@@ -1,0 +1,4 @@
+PREFIX : <http://example.org/rail#>
+
+# Property chain: which cities does each line serve?
+SELECT ?line ?city WHERE { ?line :serves ?city . ?city a :City } ORDER BY ?line ?city

@@ -1,0 +1,4 @@
+PREFIX : <http://example.org/rail#>
+
+# allValuesFrom: which stations are commuter stations?
+SELECT ?station WHERE { ?station a :CommuterStation } ORDER BY ?station

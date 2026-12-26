@@ -1,0 +1,3 @@
+# A rule OWL 2 RL cannot state: a city has an airport link to an airport station when one
+# line both serves the city and calls at that station.
+airport-link: ?line <http://example.org/rail#callsAt> ?halt . ?halt rdf:type <http://example.org/rail#AirportStation> . ?line <http://example.org/rail#serves> ?city . ?city rdf:type <http://example.org/rail#City> -> ?city <http://example.org/rail#hasAirportLink> ?halt

@@ -1,0 +1,435 @@
+/// Pipelines over files that exist only in memory: nothing here touches the disk.
+namespace pipeline
+
+priv const ONTOLOGY: str = "@prefix : <http://e/> . @prefix owl: <http://www.w3.org/2002/07/owl#> . @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+:Dog rdfs:subClassOf :Animal . :Cat rdfs:subClassOf :Animal . :Dog owl:disjointWith :Cat .
+"
+
+priv const QUERY: str = "PREFIX : <http://e/> SELECT ?x WHERE { ?x a :Animal } ORDER BY ?x"
+
+/// A small pipeline in a folder `kg`: an ontology, data, one query asked before and after.
+priv fn write_small(data: str, extra: str) needs { std.sys.Fs } fails { Failure } {
+    write_file("kg/onto.ttl", ONTOLOGY)?
+    write_file("kg/data.ttl", data)?
+    write_file("kg/q/animals.rq", QUERY)?
+    write_file(
+        "kg/pipeline.toml",
+        "name = \"small\"
+[[source]]
+path = \"onto.ttl\"
+graph = \"http://e/graph/onto\"
+[[source]]
+path = \"data.ttl\"
+[[check]]
+name = \"animals, stated\"
+query = \"q/animals.rq\"
+expect = \"want/stated.tsv\"
+stated = true
+[[check]]
+name = \"animals\"
+query = \"q/animals.rq\"
+expect = \"want/animals.tsv\"
+[[export]]
+path = \"out/inferred.nt\"
+part = \"inferred\"
+[[export]]
+path = \"out/all.nq\"
+$extra",
+    )?
+}
+
+priv const REX: str = "@prefix : <http://e/> . :rex a :Dog . :tom a :Cat .\n"
+
+test "a pipeline loads, checks before and after the rules, and exports" {
+    provide { std.sys.MemFs } {
+        write_small(REX, "")?
+        write_file("kg/want/stated.tsv", "?x\n")?
+        write_file("kg/want/animals.tsv", "?x\n<http://e/rex>\n<http://e/tom>\n")?
+        let kg = Kg.new()
+        let o = run_file("kg/pipeline.toml", false, mut kg)?
+        assert o.ok()
+        assert o.checks.len() == 3 && o.checks[0].name == "animals, stated" && o.checks[1].name == "consistency" && o.checks[2].name == "animals"
+        assert o.stated == 5 && o.contradictions == 0 && o.inferred > 0
+        assert o.loaded[0].added == 3 && o.loaded[1].added == 2
+        let inferred = read_file("kg/out/inferred.nt")?
+        assert inferred.contains("<http://e/rex> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://e/Animal> .\n")
+        // What was stated is not written out as inferred.
+        assert !inferred.contains("<http://e/Dog> .\n")
+        let all = read_file("kg/out/all.nq")?
+        assert all.contains("<http://e/rex> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://e/Dog> .\n")
+        assert all.contains("<http://e/Dog> <http://www.w3.org/2000/01/rdf-schema#subClassOf> <http://e/Animal> <http://e/graph/onto> .\n")
+        assert all.contains("<http://e/rex> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://e/Animal> <$INFERRED> .\n")
+        assert o.summary().ends_with("exported  out/inferred.nt\nexported  out/all.nq\n3 of 3 checks passed\n")
+    }
+}
+
+priv const INFERRED: str = "urn:blood-ontology:inferred"
+
+test "a wrong or missing expected answer fails the check and says where it differs" {
+    provide { std.sys.MemFs } {
+        write_small(REX, "")?
+        write_file("kg/want/stated.tsv", "?x\n")?
+        write_file("kg/want/animals.tsv", "?x\n<http://e/rex>\n<http://e/felix>\n")?
+        let kg = Kg.new()
+        let o = run_file("kg/pipeline.toml", false, mut kg)?
+        assert !o.ok()
+        assert o.checks[0].passed && o.checks[1].passed && !o.checks[2].passed
+        assert o.summary().contains("  FAILED  animals (want/animals.tsv)\n          line 3: expected `<http://e/felix>`, got `<http://e/tom>`\n")
+        assert o.summary().ends_with("2 of 3 checks passed\n")
+
+        // A missing file fails too, even when the answer is as empty as no file at all.
+        write_small(REX, "[[check]]\nname = \"nothing\"\nquery = \"q/none.rq\"\nexpect = \"want/none.nt\"\n")?
+        write_file("kg/q/none.rq", "CONSTRUCT { ?s ?p ?o } WHERE { ?s <http://e/unused> ?o . ?s ?p ?o }")?
+        let again = Kg.new()
+        let o2 = run_file("kg/pipeline.toml", false, mut again)?
+        assert o2.checks[3].name == "nothing" && o2.checks[3].actual == "" && !o2.checks[3].passed
+        write_file("kg/want/none.nt", "")?
+        let third = Kg.new()
+        let o3 = run_file("kg/pipeline.toml", false, mut third)?
+        assert o3.checks[3].passed
+    }
+}
+
+test "bless writes the answers, and the next run passes without it" {
+    provide { std.sys.MemFs } {
+        write_small(REX, "")?
+        write_file("kg/want/animals.tsv", "stale\n")?
+        let kg = Kg.new()
+        let o = run_file("kg/pipeline.toml", true, mut kg)?
+        assert o.ok() && o.checks[0].blessed && o.checks[2].blessed && !o.checks[1].blessed
+        assert read_file("kg/want/stated.tsv")? == "?x\n"
+        assert read_file("kg/want/animals.tsv")? == "?x\n<http://e/rex>\n<http://e/tom>\n"
+        let again = Kg.new()
+        let o2 = run_file("kg/pipeline.toml", false, mut again)?
+        assert o2.ok() && !o2.checks[0].blessed && !o2.checks[2].blessed
+    }
+}
+
+test "a contradiction fails the run unless its report is the expected one" {
+    provide { std.sys.MemFs } {
+        let both = "@prefix : <http://e/> . :rex a :Dog , :Cat .\n"
+        write_small(both, "")?
+        let kg = Kg.new()
+        let o = run_file("kg/pipeline.toml", true, mut kg)?
+        assert !o.ok() && o.contradictions == 1 && !o.checks[1].passed
+        assert o.summary().contains("contradictions 1\n")
+
+        let report = "1 contradiction\n\ncax-dw\n  :Dog owl:disjointWith :Cat .\n  :rex a :Cat .\n  :rex a :Dog .\n"
+        write_small(both, "[reason]\nreport = \"want/consistency.txt\"\n")?
+        write_file("kg/want/consistency.txt", report)?
+        let again = Kg.new()
+        let o2 = run_file("kg/pipeline.toml", false, mut again)?
+        assert o2.ok()
+        assert again.consistency() == report
+
+        // The report file is held to as strictly as any answer: consistent data now fails.
+        write_small(REX, "[reason]\nreport = \"want/consistency.txt\"\n")?
+        let third = Kg.new()
+        let o3 = run_file("kg/pipeline.toml", false, mut third)?
+        assert !o3.ok() && !o3.checks[1].passed && o3.checks[1].actual == "consistent\n"
+    }
+}
+
+test "updates, rule files and a pipeline without reasoning" {
+    provide { std.sys.MemFs } {
+        write_small(REX, "[[update]]\npath = \"fix.ru\"\n[reason]\nrules = [\"my.rules\"]\n")?
+        write_file("kg/fix.ru", "PREFIX : <http://e/> DELETE DATA { :tom a :Cat } ; INSERT DATA { :tom a :Dog }")?
+        write_file("kg/my.rules", "# every dog is a friend\n\nfriend: ?x rdf:type <http://e/Dog> -> ?x rdf:type <http://e/Friend>\n")?
+        let kg = Kg.new()
+        let o = run_file("kg/pipeline.toml", true, mut kg)?
+        assert o.ok() && o.updates == 1
+        let friends = kg.query("ASK { <http://e/tom> a <http://e/Friend> , <http://e/Animal> }", "q", "", sparql.Options { union_default: true })?
+        assert friends is .Boolean(true)
+
+        write_small(REX, "[reason]\nprofile = \"none\"\n")?
+        let plain = Kg.new()
+        let o2 = run_file("kg/pipeline.toml", true, mut plain)?
+        // Both checks ran, on stated triples alone; there is no consistency check.
+        assert o2.checks.len() == 2 && !o2.reasoned && o2.inferred == 0
+        assert read_file("kg/want/animals.tsv")? == "?x\n"
+        assert read_file("kg/out/inferred.nt")? == ""
+    }
+}
+
+priv fn refusal(text: str) -> str {
+    try {
+        let _ = parse_config(text)?
+        "accepted"
+    } catch {
+        Failure { msg } => msg,
+    }
+}
+
+test "a pipeline file with a mistake is refused with the place of the mistake" {
+    let source = "[[source]]\npath = \"a.ttl\"\n"
+    assert refusal(source) == "accepted"
+    assert refusal("") == "the pipeline has no [[source]]"
+    assert refusal("nmae = \"x\"\n$source") == "the pipeline: unknown key `nmae`"
+    assert refusal("[[source]]\npath = \"a.ttl\"\ngraf = \"http://e/g\"\n") == "source 1: unknown key `graf`"
+    assert refusal("[[source]]\ngraph = \"http://e/g\"\n") == "source 1: `path` is missing"
+    assert refusal("[[source]]\npath = 3\n") == "source 1: `path` must be a string"
+    assert refusal("[[source]]\npath = \"a.ttl\"\ngraph = \"g\"\n") == "source 1: graph `g` is not an absolute IRI"
+    assert refusal("[[source]]\npath = \"a.data\"\n") == "source 1: cannot tell the syntax of `a.data` from its name; add a format"
+    assert refusal("[[source]]\npath = \"a.data\"\nformat = \"turtle\"\n") == "accepted"
+    assert refusal("[[source]]\npath = \"a.data\"\nformat = \"n3\"\n") == "source 1: unknown format `n3`"
+    assert refusal("${source}[reason]\nprofile = \"owl-dl\"\n") == "reason: profile `owl-dl` is not known; choose owlrl or none"
+    assert refusal("${source}[reason]\nmax_inferred = -1\n") == "reason: `max_inferred` must not be negative"
+    assert refusal("${source}[[check]]\nquery = \"q.rq\"\nexpect = \"q.txt\"\n") == "check 1: the extension of `q.txt` names no result format; use tsv, csv, json, xml, nt or ttl"
+    assert refusal("${source}[[check]]\nquery = \"q.rq\"\nexpect = \"q.tsv\"\nstated = \"yes\"\n") == "check 1: `stated` must be true or false"
+    assert refusal("${source}[[export]]\npath = \"o.nt\"\n") == "export 1: this syntax holds one graph; choose nq or trig, or a part that is one graph"
+    assert refusal("${source}[[export]]\npath = \"o.nq\"\npart = \"some\"\n") == "export 1: part `some` is not known; choose all, stated, inferred or default"
+    assert refusal("${source}[[export]]\npath = \"o.rdf\"\n") == "export 1: RDF/XML can be read but not written"
+    assert refusal("${source}[[export]]\npath = \"o.nt\"\ngraph = \"http://e/g\"\npart = \"all\"\n") == "export 1: give `part` or `graph`, not both"
+    assert refusal("[[source]\n") != "accepted"
+}
+
+test "paths of a pipeline file stay inside its directory" {
+    for path in ["/etc/passwd", "../secret.ttl", "a/../../b.ttl", "C:\\\\x.ttl", "..\\\\x.ttl", ""] {
+        assert refusal("[[source]]\npath = \"$path\"\nformat = \"turtle\"\n") != "accepted"
+        assert refusal("[[source]]\npath = \"a.ttl\"\n[[export]]\npath = \"$path\"\nformat = \"nq\"\n") != "accepted"
+        assert refusal("[[source]]\npath = \"a.ttl\"\n[[check]]\nquery = \"q.rq\"\nexpect = \"$path\"\n") != "accepted"
+        assert refusal("[[source]]\npath = \"a.ttl\"\n[[update]]\npath = \"$path\"\n") != "accepted"
+        assert refusal("[[source]]\npath = \"a.ttl\"\n[reason]\nrules = [\"$path\"]\n") != "accepted"
+        assert refusal("[[source]]\npath = \"a.ttl\"\n[reason]\nreport = \"$path\"\n") != "accepted"
+    }
+    assert refusal("[[source]]\npath = \"sub/dir/a..b.ttl\"\n") == "accepted"
+}
+
+priv fn failure_of(data: str, extra: str) -> str needs { std.sys.Fs } {
+    try {
+        write_small(data, extra)?
+        let kg = Kg.new()
+        let _ = run_file("kg/pipeline.toml", true, mut kg)?
+        "ran"
+    } catch {
+        Failure { msg } => msg,
+    }
+}
+
+test "a file that is missing or does not parse stops the run, naming the file and the place" {
+    provide { std.sys.MemFs } {
+        assert failure_of("@prefix : <http://e/> .\n:rex a .\n", "") == "kg/data.ttl:2:8: expected a term"
+        assert failure_of(REX, "[[update]]\npath = \"gone.ru\"\n").starts_with("kg/gone.ru: cannot read: ")
+        assert failure_of(REX, "[reason]\nrules = [\"bad.rules\"]\n").starts_with("kg/bad.rules: cannot read: ")
+        write_file("kg/bad.rules", "nonsense\n")?
+        assert failure_of(REX, "[reason]\nrules = [\"bad.rules\"]\n").starts_with("rule: ")
+        assert failure_of(REX, "[[check]]\nquery = \"q/broken.rq\"\nexpect = \"want/b.tsv\"\n").starts_with("kg/q/broken.rq: cannot read: ")
+        write_file("kg/q/broken.rq", "SELECT ?x WHERE { ?x a }")?
+        assert failure_of(REX, "[[check]]\nquery = \"q/broken.rq\"\nexpect = \"want/b.tsv\"\n").starts_with("kg/q/broken.rq:1:")
+        // A table cannot be compared with a graph file.
+        assert failure_of(REX, "[[check]]\nname = \"g\"\nquery = \"q/animals.rq\"\nexpect = \"want/b.nt\"\n") == "check `g`: a SELECT answer is a table: choose tsv, csv, json or xml"
+        assert failure_of(REX, "[reason]\nmax_inferred = 3\n").starts_with("reasoning stopped: ")
+        assert failure_of(REX, "") == "ran"
+    }
+}
+
+test "formats are known by name and by extension, and answers are written in each" {
+    assert format_named("Turtle") == .Some(.Turtle) && format_named("NQ") == .Some(.NQuads) && format_named("n3") is .None
+    assert format_of("a/b.c/data.TTL") == .Some(.Turtle) && format_of("x.trig") == .Some(.TriG) && format_of("x.owl") == .Some(.RdfXml)
+    assert format_of("a.b/data") is .None && format_of("data") is .None && format_of("") is .None
+    assert result_format_of("q.srj") == .Some(.Json) && result_format_of("q.srx") == .Some(.Xml) && result_format_of("q") is .None
+
+    let kg = Kg.new()
+    let _ = kg.load_text("@prefix : <http://e/> . :b :p :c . :a :p :b .", .Turtle, "", "", "t")?
+    let options = sparql.Options {}
+    let table = kg.query("SELECT ?s WHERE { ?s ?p ?o } ORDER BY ?s", "q", "", options)?
+    assert render(table, .Tsv, kg.prefixes)? == "?s\n<http://e/a>\n<http://e/b>\n"
+    assert render(table, .Csv, kg.prefixes)? == "s\r\nhttp://e/a\r\nhttp://e/b\r\n"
+    assert render(table, .Json, kg.prefixes)?.starts_with("{\"head\":{\"vars\":[\"s\"]}")
+    assert render(table, .Xml, kg.prefixes)?.contains("<uri>http://e/a</uri>")
+    let yes = kg.query("ASK { <http://e/a> ?p ?o }", "q", "", options)?
+    assert render(yes, .Tsv, kg.prefixes)? == "true\n" && render(yes, .Csv, kg.prefixes)? == "true\n"
+    assert render(yes, .Json, kg.prefixes)? == "{\"head\":{},\"boolean\":true}\n"
+    let graph = kg.query("CONSTRUCT { ?o <http://e/q> ?s } WHERE { ?s ?p ?o }", "q", "", options)?
+    // N-Triples come out sorted whatever order the triples were found in.
+    assert render(graph, .NTriples, kg.prefixes)? == "<http://e/b> <http://e/q> <http://e/a> .\n<http://e/c> <http://e/q> <http://e/b> .\n"
+    assert render(graph, .Turtle, kg.prefixes)?.contains(":c :q :b .")
+    let refused = try {
+        let _ = render(graph, .Tsv, kg.prefixes)?
+        ""
+    } catch {
+        Failure { msg } => msg,
+    }
+    assert refused == "a CONSTRUCT or DESCRIBE answer is a graph: choose nt or ttl"
+}
+
+test "a file: IRI and the path it names turn into each other" {
+    provide { std.sys.MemFs } {
+        write_file("dir/a file ä.ttl", "")?
+        let made = file_iri("dir/a file ä.ttl")
+        assert made.starts_with("file:///") && made.ends_with("/dir/a%20file%20ä.ttl")
+        assert path_of_file_iri(made).unwrap_or("").ends_with("/dir/a file ä.ttl")
+    }
+    assert path_of_file_iri("file:///tmp/x%20y.ttl#frag") == .Some("/tmp/x y.ttl")
+    assert path_of_file_iri("file:///a/%C3%A4.ttl") == .Some("/a/ä.ttl")
+    assert path_of_file_iri("file:///a/%zz") == .Some("/a/%zz")
+    assert path_of_file_iri("file:///a/%FF") is .None
+    assert path_of_file_iri("http://example.org/x.ttl") is .None
+    assert path_of_file_iri("file://host/x.ttl") is .None
+}
+
+priv fn why(kg: Kg, text: str) -> str {
+    try {
+        let found = kg.find_triple(text, "")?
+        kg.explain(found)?
+    } catch {
+        Failure { msg } => msg,
+    }
+}
+
+test "an explanation is the tree of rules and stated triples behind an inferred one" {
+    let kg = Kg.new()
+    let _ = kg.load_text("$ONTOLOGY :rex a :Dog .", .Turtle, "", "", "t")?
+    kg.reason(Reasoning { explain: true })?
+    let t = kg.find_triple(":rex a :Animal", "")?
+    assert kg.explain(t)? == ":rex a :Animal   [cax-sco]\n  :Dog rdfs:subClassOf :Animal   [stated]\n  :rex a :Dog   [stated]\n"
+    let stated = kg.find_triple("<http://e/rex> rdf:type :Dog .", "")?
+    assert kg.explain(stated)? == ":rex a :Dog   [stated]\n"
+
+    assert why(kg, ":rex a :Cat") == ":rex a :Cat is neither stated nor inferred"
+    assert why(kg, ":rex a :Unicorn") == "the graph has no term <http://e/Unicorn>"
+    assert why(kg, ":rex a") == "not a triple: expected a term"
+    assert why(kg, ":rex a :Dog , :Animal") == "expected one triple, found 2"
+
+    // Without a run of the rules there is nothing to explain.
+    let plain = Kg.new()
+    let _ = plain.load_text("$ONTOLOGY :rex a :Dog .", .Turtle, "", "", "t")?
+    let t2 = plain.find_triple(":rex a :Dog", "")?
+    let none = try { plain.explain(t2)? } catch {
+        Failure { msg } => msg,
+    }
+    assert none == "the rules have not been run"
+}
+
+test "reasoning again after a change drops what no longer follows" {
+    let kg = Kg.new()
+    let _ = kg.load_text("$ONTOLOGY :rex a :Dog .", .Turtle, "", "", "t")?
+    kg.reason(Reasoning {})?
+    let options = sparql.Options { union_default: true }
+    assert kg.query("ASK { <http://e/rex> a <http://e/Animal> }", "q", "", options)? is .Boolean(true)
+    let stated = kg.stated()
+    assert stated == 4 && kg.st.len() > stated
+    kg.update("DELETE DATA { <http://e/rex> a <http://e/Dog> }", "u", "", options, [])?
+    kg.reason(Reasoning {})?
+    assert kg.query("ASK { <http://e/rex> a <http://e/Animal> }", "q", "", options)? is .Boolean(false)
+    assert kg.stated() == 3
+    kg.forget()
+    assert kg.st.len() == 3 && kg.report is .None && kg.consistency() == ""
+}
+
+priv fn refused(mut kg: Kg, text: str) -> str needs { std.sys.Fs } {
+    try {
+        kg.update_with_files(text, "u", "", sparql.Options {})?
+        "applied"
+    } catch {
+        Failure { msg } => msg,
+    }
+}
+
+test "an update reads the local files it loads and nothing else" {
+    provide { std.sys.MemFs } {
+        write_file("/data/more.ttl", "<http://e/a> <http://e/p> <http://e/b> .")?
+        let iri = file_iri("/data/more.ttl")
+        assert iri == "file:///data/more.ttl"
+        let kg = Kg.new()
+        assert refused(mut kg, "LOAD <$iri> INTO GRAPH <http://e/g>") == "applied"
+        assert kg.st.len() == 1
+        assert refused(mut kg, "LOAD <http://example.org/remote.ttl>") != "applied"
+        assert refused(mut kg, "LOAD <file:///no/such/file.ttl>") != "applied"
+        assert refused(mut kg, "LOAD SILENT <http://example.org/remote.ttl>") == "applied"
+        assert refused(mut kg, "LOAD <$iri> ; LOAD <file:///no/such/file.ttl>") != "applied"
+        // A request that fails leaves nothing behind.
+        assert kg.st.len() == 1
+    }
+}
+
+test "each part of the graph is what its name says" {
+    let kg = Kg.new()
+    let _ = kg.load_text(ONTOLOGY, .Turtle, "", "http://e/graph/onto", "t")?
+    let _ = kg.load_text("@prefix : <http://e/> . :rex a :Dog .", .Turtle, "", "", "t")?
+    kg.reason(Reasoning {})?
+    let inferred = kg.st.len() - 4
+    assert inferred > 0 && kg.stated() == 4
+    assert kg.dataset(.All).len() == kg.st.len()
+    assert kg.dataset(.Stated).len() == 4
+    assert kg.dataset(.Default).len() == 1
+    assert kg.dataset(.Graph("http://e/graph/onto")).len() == 3
+    assert kg.dataset(.Graph("http://e/graph/none")).len() == 0
+    let only = kg.dataset(.Inferred)
+    assert only.len() == inferred
+    // One graph taken out on its own becomes a default graph; everything keeps its graph.
+    assert write_rdf(only, .NTriples, kg.prefixes)?.contains("<http://e/rex> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://e/Animal> .\n")
+    assert write_rdf(kg.dataset(.Graph("http://e/graph/onto")), .NTriples, kg.prefixes)?.split("\n").len() == 4
+    assert write_rdf(kg.dataset(.Stated), .NQuads, kg.prefixes)?
+        == "<http://e/Cat> <http://www.w3.org/2000/01/rdf-schema#subClassOf> <http://e/Animal> <http://e/graph/onto> .\n<http://e/Dog> <http://www.w3.org/2000/01/rdf-schema#subClassOf> <http://e/Animal> <http://e/graph/onto> .\n<http://e/Dog> <http://www.w3.org/2002/07/owl#disjointWith> <http://e/Cat> <http://e/graph/onto> .\n<http://e/rex> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://e/Dog> .\n"
+    let refused = try {
+        let _ = write_rdf(only, .RdfXml, kg.prefixes)?
+        ""
+    } catch {
+        Failure { msg } => msg,
+    }
+    assert refused.starts_with("RDF/XML can be read but not written")
+    // Before any run there is no inferred graph to take.
+    assert Kg.new().dataset(.Inferred).len() == 0
+}
+
+priv fn report_of(facts: [str], backwards: bool) -> str fails { Failure } {
+    let text: str = ONTOLOGY.clone()
+    for i in 0..facts.len() { text.push("${facts[if backwards { facts.len() - 1 - i } else { i }]}\n") }
+    let kg = Kg.new()
+    let _ = kg.load_text(text, .Turtle, "", "", "t")?
+    kg.reason(Reasoning {})?
+    kg.consistency()
+}
+
+test "contradictions are reported in a fixed order whatever order the data came in" {
+    let facts = [":tom a :Dog .", ":tom a :Cat .", ":rex a :Cat .", ":rex a :Dog .", ":rex owl:differentFrom :ray ."]
+    let want = "2 contradictions\n\ncax-dw\n  :Dog owl:disjointWith :Cat .\n  :rex a :Cat .\n  :rex a :Dog .\n\ncax-dw\n  :Dog owl:disjointWith :Cat .\n  :tom a :Cat .\n  :tom a :Dog .\n"
+    assert report_of(facts, false)? == want
+    assert report_of(facts, true)? == want
+
+    // :rex2 is the same as :rex, so it is a dog and a cat too, and each differs from itself.
+    let more = [":rex a :Cat .", ":rex a :Dog .", ":rex owl:differentFrom :rex2 .", ":rex owl:sameAs :rex2 ."]
+    let forwards = report_of(more, false)?
+    let pairs = [("rex", "rex"), ("rex", "rex2"), ("rex2", "rex"), ("rex2", "rex2")]
+    let all: str = "6 contradictions\n"
+    for who in ["rex", "rex2"] { all.push("\ncax-dw\n  :Dog owl:disjointWith :Cat .\n  :$who a :Cat .\n  :$who a :Dog .\n") }
+    for (a, b) in pairs { all.push("\neq-diff1\n  :$a owl:differentFrom :$b .\n  :$a owl:sameAs :$b .\n") }
+    assert forwards == all
+    assert report_of(more, true)? == forwards
+}
+
+test "any text as a pipeline file, a file IRI, a rule file or a triple is read or refused, never a trap" (seed: u64, mut random: std.Tape) {
+    let pieces: Vec<str> = [
+        "[[source]]\n", "[[check]]\n", "[[export]]\n", "[[update]]\n", "[reason]\n", "path = ", "graph = ", "format = ", "query = ", "expect = ", "part = ", "rules = ", "report = ",
+        "stated = ", "max_inferred = ", "profile = ", "name = ", "base = ", "\"a.ttl\"", "\"q.rq\"", "\"x.tsv\"", "\"http://e/g\"", "\"../x\"", "\"owlrl\"", "\"none\"", "\"all\"", "[\"r.rules\"]",
+        "true", "3", "-1", "\n", "\"", "[", "]", "=", "#", "é", "%C3", "%A4", "%", "file:///", "/", "..", " ", ":a :b :c", ".", "->", "?x", "rdf:type",
+    ]
+    let text: str = ""
+    let count = random.pick(24)
+    for _ in 0..count { text.push(pieces[random.pick(pieces.len())]) }
+    let accepted = try {
+        let config = parse_config(text)?
+        // What is accepted has a source, and no path that leaves the pipeline's directory.
+        assert config.sources.len() > 0
+        for s in config.sources { assert !s.path.starts_with("/") && !s.path.contains("..") }
+        for e in config.exports { assert !e.path.starts_with("/") && !e.path.contains("..") }
+        "accepted"
+    } catch {
+        Failure { msg } => msg,
+    }
+    // A refusal always says why.
+    assert accepted.len() > 0
+    let _ = path_of_file_iri(text)
+    let _ = rules_of(text)
+    let kg = Kg.new()
+    let found = try {
+        let t = kg.find_triple(text, "")?
+        t.s
+    } catch {
+        Failure { .. } => 0,
+    }
+    // The graph is empty, so no triple can be found in it.
+    assert found == 0
+    assert first_difference(text, text) == "the texts are the same"
+}

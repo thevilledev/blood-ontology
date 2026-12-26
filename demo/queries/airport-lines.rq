@@ -1,0 +1,4 @@
+PREFIX : <http://example.org/rail#>
+
+# someValuesFrom: which lines are airport lines?
+SELECT ?line WHERE { ?line a :AirportLine } ORDER BY ?line

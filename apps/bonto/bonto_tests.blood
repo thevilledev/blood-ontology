@@ -1,0 +1,161 @@
+/// `bonto` run on command lines, with standard output and error captured. Files are the demo
+/// under `demo/`, read only, or files that exist only in memory.
+namespace bonto
+
+priv struct Ran {
+    code: u8
+    out: str
+    err: str
+}
+
+priv fn ran(args: Vec<str>) -> Ran needs { std.sys.Fs } {
+    provide { std.sys.Stdio.Capture } {
+        let code = exec(args, "2026-01-02T03:04:05Z")
+        Ran { code, out: std.sys.Stdio.Capture.stdout_text() ?? "?", err: std.sys.Stdio.Capture.stderr_text() ?? "?" }
+    }
+}
+
+priv const DATA: str = "@prefix : <http://e/> . @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> . @prefix owl: <http://www.w3.org/2002/07/owl#> .
+:Dog rdfs:subClassOf :Animal . :Dog owl:disjointWith :Cat . :rex a :Dog .
+"
+
+priv const TYPE: str = "<http://www.w3.org/1999/02/22-rdf-syntax-ns#type>"
+
+test "query and explain over the demo pipeline" {
+    provide { std.sys.Host } {
+        let q = ran(["query", "--pipeline", "demo/pipeline.toml", "-f", "demo/queries/operators.rq"])
+        assert q.err == "" && q.code == 0
+        assert q.out == pipeline.read_file("demo/expected/operators.tsv")?
+        let csv = ran(["query", "-p", "demo/pipeline.toml", "-f", "demo/queries/airport-lines.rq", "--format", "csv"])
+        assert csv.out == pipeline.read_file("demo/expected/airport-lines.csv")? && csv.code == 0
+        let graph = ran(["query", "-p", "demo/pipeline.toml", "-f", "demo/queries/track.rq", "--format", "nt"])
+        assert graph.out == pipeline.read_file("demo/expected/track.nt")? && graph.code == 0
+
+        let why = ran(["explain", "-p", "demo/pipeline.toml", "-t", ":Stockholm a :Operator"])
+        assert why.err == "" && why.code == 0
+        assert why.out == ":Stockholm a :Operator   [prp-dom]\n  :operates rdfs:domain :Operator   [stated]\n  :Stockholm :operates :ArlandaExpress   [stated]\n"
+        let not = ran(["explain", "-p", "demo/pipeline.toml", "-t", ":Helsinki a :Operator"])
+        assert not.code == 1 && not.out == "" && not.err == "bonto: :Helsinki a :Operator is neither stated nor inferred\n"
+    }
+}
+
+test "parse counts statements and reports each bad file" {
+    provide { std.sys.MemFs } {
+        pipeline.write_file("/d/good.ttl", DATA)?
+        pipeline.write_file("/d/bad.nt", "<http://e/a> <http://e/p> oops .\n")?
+        let ok = ran(["parse", "/d/good.ttl"])
+        assert ok.code == 0 && ok.out == "/d/good.ttl: 3 statements\n" && ok.err == ""
+        let mixed = ran(["parse", "/d/bad.nt", "/d/good.ttl", "/d/none.ttl", "/d/what.txt"])
+        assert mixed.code == 1 && mixed.out == "/d/good.ttl: 3 statements\n"
+        let lines = mixed.err.split("\n")
+        assert lines.len() == 4 && lines[0] == "bonto: /d/bad.nt:1:27: expected an object"
+        assert lines[1].starts_with("bonto: /d/none.ttl: cannot read: ") && lines[2].starts_with("bonto: /d/what.txt: cannot tell the syntax")
+    }
+}
+
+test "convert, reason and update write to standard output or to a file" {
+    provide { std.sys.MemFs } {
+        pipeline.write_file("/d/in.ttl", DATA)?
+        let nt = ran(["convert", "/d/in.ttl", "--to", "nt"])
+        assert nt.code == 0 && nt.err == ""
+        assert nt.out.split("\n").len() == 4 && nt.out.contains("<http://e/rex> $TYPE <http://e/Dog> .\n")
+        // The syntax follows the name of the output file.
+        let to_file = ran(["convert", "/d/in.ttl", "-o", "/d/out/copy.ttl"])
+        assert to_file.code == 0 && to_file.out == ""
+        assert pipeline.read_file("/d/out/copy.ttl")?.contains(":rex a :Dog .")
+        let back = ran(["convert", "/d/out/copy.ttl", "--to", "nt"])
+        assert back.out == nt.out
+
+        let inferred = ran(["reason", "/d/in.ttl", "--to", "nt"])
+        assert inferred.code == 0 && inferred.err == ""
+        assert inferred.out.contains("<http://e/rex> $TYPE <http://e/Animal> .\n") && !inferred.out.contains("<http://e/rex> $TYPE <http://e/Dog> .\n")
+        let all = ran(["reason", "/d/in.ttl", "--part", "all"])
+        assert all.out.contains("<http://e/rex> $TYPE <http://e/Dog> .\n")
+        assert all.out.contains("<http://e/rex> $TYPE <http://e/Animal> <urn:blood-ontology:inferred> .\n")
+        assert ran(["reason", "/d/in.ttl", "--part", "all", "--to", "ttl"]).code == 1
+
+        let changed = ran(["update", "/d/in.ttl", "-e", "PREFIX : <http://e/> DELETE { ?x a :Dog } INSERT { ?x a :Cat } WHERE { ?x a :Dog }", "--to", "nt"])
+        assert changed.code == 0 && changed.err == ""
+        assert changed.out.contains("<http://e/rex> $TYPE <http://e/Cat> .\n") && !changed.out.contains("<http://e/rex> $TYPE <http://e/Dog> .\n")
+        // A request that does not parse changes nothing and says where it went wrong.
+        let wrong = ran(["update", "/d/in.ttl", "-e", "DELETE WHERE { ?s ?p }"])
+        assert wrong.code == 1 && wrong.out == "" && wrong.err.starts_with("bonto: update:1:")
+    }
+}
+
+test "a contradiction is reported on standard error, and fails the command only when asked" {
+    provide { std.sys.MemFs } {
+        pipeline.write_file("/d/in.ttl", "$DATA :rex a :Cat .\n")?
+        let report = "1 contradiction\n\ncax-dw\n  :Dog owl:disjointWith :Cat .\n  :rex a :Cat .\n  :rex a :Dog .\n"
+        let lax = ran(["reason", "/d/in.ttl"])
+        assert lax.code == 0 && lax.err == report && lax.out.contains(":rex a :Animal")
+        let strict = ran(["reason", "/d/in.ttl", "--strict"])
+        assert strict.code == 1 && strict.err == report
+        pipeline.write_file("/d/fine.ttl", DATA)?
+        let fine = ran(["reason", "/d/fine.ttl", "--strict"])
+        assert fine.code == 0 && fine.err == ""
+    }
+}
+
+test "query takes text or a file, reasons on request, and reads the clock it is given" {
+    provide { std.sys.MemFs } {
+        pipeline.write_file("/d/in.ttl", DATA)?
+        pipeline.write_file("/d/animals.rq", "SELECT ?x WHERE { ?x a <http://e/Animal> }")?
+        assert ran(["query", "/d/in.ttl", "-f", "/d/animals.rq"]).out == "?x\n"
+        let reasoned = ran(["query", "/d/in.ttl", "-f", "/d/animals.rq", "--reason"])
+        assert reasoned.out == "?x\n<http://e/rex>\n" && reasoned.code == 0
+        assert ran(["query", "/d/in.ttl", "-e", "ASK { ?s ?p ?o }", "--format", "json"]).out == "{\"head\":{},\"boolean\":true}\n"
+        assert ran(["query", "/d/in.ttl", "-e", "SELECT (STR(NOW()) AS ?t) {}"]).out == "?t\n\"2026-01-02T03:04:05Z\"\n"
+        // A graph answer comes as Turtle with the prefixes of the data.
+        assert ran(["query", "/d/in.ttl", "-e", "CONSTRUCT WHERE { ?x a <http://e/Dog> }"]).out.contains(":rex a :Dog .")
+        let to_file = ran(["query", "/d/in.ttl", "-e", "ASK { ?s ?p ?o }", "-o", "/d/answer.tsv"])
+        assert to_file.out == "" && pipeline.read_file("/d/answer.tsv")? == "true\n"
+
+        // The words of each command line, separated by `|`.
+        let cases = [
+            ("query|/d/in.ttl", "bonto: no query: give one with -e or a file with -f\n"),
+            ("query|-e|ASK {}", "bonto: no data: name RDF files or a pipeline with --pipeline\n"),
+            ("query|/d/in.ttl|-e|ASK {}|-f|/d/animals.rq", "bonto: give the query as text or as a file, not both\n"),
+            ("query|/d/in.ttl|-e|ASK {}|--format|nt", "bonto: an ASK answer is true or false: choose tsv, csv, json or xml\n"),
+            ("query|/d/in.ttl|-e|ASK {}|--format|pdf", "bonto: unknown format `pdf`: choose tsv, csv, json, xml, nt or ttl\n"),
+            ("query|/d/in.ttl|-e|SELECT ?x WHERE { ?x a }", "bonto: query:1:24: expected a variable or a term\n"),
+        ]
+        for (line, message) in cases {
+            let r = ran(line.split("|"))
+            assert r.code == 1 && r.out == ""
+            assert r.err == message
+        }
+    }
+}
+
+test "run prints what a pipeline did and fails when a check fails" {
+    provide { std.sys.MemFs } {
+        pipeline.write_file("/kg/data.ttl", DATA)?
+        pipeline.write_file("/kg/animals.rq", "SELECT ?x WHERE { ?x a <http://e/Animal> }")?
+        pipeline.write_file("/kg/pipeline.toml", "[[source]]\npath = \"data.ttl\"\n[[check]]\nname = \"animals\"\nquery = \"animals.rq\"\nexpect = \"animals.tsv\"\n")?
+        let first = ran(["run", "/kg/pipeline.toml"])
+        assert first.code == 1 && first.err == ""
+        assert first.out.contains("  FAILED  animals (animals.tsv)\n          line 1: expected ``, got `?x`\n") && first.out.ends_with("1 of 2 checks passed\n")
+        let blessed = ran(["run", "/kg/pipeline.toml", "--bless"])
+        assert blessed.code == 0 && blessed.out.contains("  written animals -> animals.tsv\n")
+        let second = ran(["run", "/kg/pipeline.toml"])
+        assert second.code == 0
+        assert second.out.starts_with("loaded    data.ttl: 3 statements\nstated    3 statements\ninferred  ")
+        assert second.out.ends_with("consistent\n  ok      consistency\n  ok      animals\n2 of 2 checks passed\n")
+        let missing = ran(["run", "/kg/none.toml"])
+        assert missing.code == 1 && missing.out == "" && missing.err.starts_with("bonto: /kg/none.toml: cannot read: ")
+    }
+}
+
+test "a command line that makes no sense exits with 2, and help with 0" {
+    provide { std.sys.MemFs } {
+        let help = ran(["--help"])
+        assert help.code == 0 && help.err == "" && help.out.contains("Usage: bonto <COMMAND>") && help.out.contains("  explain  Show how a triple was inferred")
+        assert ran(["--version"]).out == "bonto 0.1.0\n"
+        for line in ["frob", "query|--nope", "explain|x.ttl", "run", ""] {
+            let args: Vec<str> = if line == "" { [] } else { line.split("|") }
+            let r = ran(args)
+            assert r.code == 2 && r.out == "" && r.err.len() > 0
+        }
+    }
+}

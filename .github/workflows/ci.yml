@@ -19,3 +19,7 @@ jobs:
       - run: blood check
       - run: blood lint
       - run: blood test
+      - name: Build bonto and run the demo pipeline
+        run: |
+          blood build bonto.main -o bonto
+          ./bonto run demo/pipeline.toml

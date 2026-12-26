@@ -1,0 +1,20 @@
+/// The demo pipeline under `demo/` gives its expected answers.
+namespace pipeline
+
+test "the demo pipeline gives every expected answer, byte for byte" {
+    provide { std.sys.Host } {
+        let kg = Kg.new()
+        let (config, dir) = read_config("demo/pipeline.toml")?
+        // Nothing is exported: a test writes no files.
+        config.exports = []
+        let o = run(config, dir, false, mut kg)?
+        let failed: str = ""
+        for c in o.checks {
+            if !c.passed { failed.push("${c.name}: ${first_difference(c.expected, c.actual)}\n--- actual\n${c.actual}---\n") }
+        }
+        assert failed == ""
+        assert o.checks.len() == 15
+        assert o.ok()
+        assert o.contradictions == 1
+    }
+}

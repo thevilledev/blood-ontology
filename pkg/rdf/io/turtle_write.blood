@@ -112,8 +112,9 @@ priv fn push_graph(mut out: str, d: rdf.Dictionary, prefixes: Prefixes, quads: V
     }
 }
 
-/// Appends one term in Turtle syntax.
-priv fn push_turtle_term(mut out: str, d: rdf.Dictionary, prefixes: Prefixes, id: rdf.TermId) {
+/// Appends one term in Turtle syntax: an IRI as `prefix:local` when a prefix of `prefixes`
+/// covers it, a number or boolean bare, and a blank node as `_:label`.
+pub fn push_turtle_term(mut out: str, d: rdf.Dictionary, prefixes: Prefixes, id: rdf.TermId) {
     match d.kind(id) {
         .Iri => push_short_iri(mut out, prefixes, d.value(id)),
         .Blank => {

@@ -1,0 +1,4 @@
+PREFIX : <http://example.org/rail#>
+
+# Hierarchy, domain and range: which things are lines?
+SELECT ?line WHERE { ?line a :Line } ORDER BY ?line

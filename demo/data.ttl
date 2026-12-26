@@ -1,0 +1,29 @@
+@prefix :     <http://example.org/rail#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+
+:Finland   a :Country .
+:Sweden    a :Country .
+:Uusimaa   a :Region ; :locatedIn :Finland .
+:Pirkanmaa a :Region ; :locatedIn :Finland .
+:Helsinki  a :City ; :locatedIn :Uusimaa .
+:Vantaa    a :City ; :locatedIn :Uusimaa .
+:Tampere   a :City ; :locatedIn :Pirkanmaa .
+:Stockholm a :City ; :locatedIn :Sweden .
+
+:HelsinkiCentral a :Station ; :locatedIn :Helsinki ; :adjacentTo :Pasila .
+:Pasila          a :Station ; :locatedIn :Helsinki ; :adjacentTo :Tikkurila .
+:Tikkurila       :locatedIn :Vantaa .
+:AirportHalt     a :AirportStation ; :locatedIn :Vantaa .
+:TampereCentral  a :Station ; :locatedIn :Tampere .
+
+:MainLine :callsAt :HelsinkiCentral , :Pasila , :Tikkurila , :TampereCentral .
+:RingRail a :CommuterLine ; :callsAt :HelsinkiCentral , :Pasila , :AirportHalt .
+
+:VR :operates :MainLine ; :name "VR" .
+# Two records of one operator. A line has one operator, so they are the same.
+:RingRail :operatedBy :HSL , :HelsinkiRegionTransport .
+:HSL :name "HSL" .
+:HelsinkiRegionTransport rdfs:label "Helsinki Region Transport"@en .
+
+# A mistake, left in on purpose: a city does not operate a line.
+:Stockholm :operates :ArlandaExpress .

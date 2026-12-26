@@ -1,0 +1,4 @@
+PREFIX : <http://example.org/rail#>
+
+# Symmetry: which stations are next to Pasila?
+SELECT ?station WHERE { :Pasila :adjacentTo ?station } ORDER BY ?station

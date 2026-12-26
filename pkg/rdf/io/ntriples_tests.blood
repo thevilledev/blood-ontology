@@ -67,7 +67,7 @@ test "the same blank label is the same node and a repeated statement is stored o
 test "an error names the line and column" {
     let e = error_of("<http://e/s> <http://e/p> <http://e/o> .\n<http://e/s> <http://e/p> oops .")
     assert e.line == 2 && e.col == 27
-    assert e.msg == "expected a object"
+    assert e.msg == "expected an object"
     let cut = error_of("<http://e/s> <http://e/p>")
     assert cut.line == 1 && cut.col == 26
 }
