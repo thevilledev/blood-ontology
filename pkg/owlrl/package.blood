@@ -1,0 +1,9 @@
+/// `owlrl`: an OWL 2 RL reasoner. The OWL 2 RL/RDF rules run forward over an `rdf.store`
+/// until nothing new follows. Pure Blood: no capabilities and no FFI.
+Package {
+    name: "owlrl"
+    src: "."
+    caps: []
+    deps: [Dep { name: "rdf" }, Dep { name: "rdf.store" }]
+    test_deps: [Dep { name: "verify", source: .Blood }, Dep { name: "rdf.io" }]
+}

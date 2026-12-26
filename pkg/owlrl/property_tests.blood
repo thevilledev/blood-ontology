@@ -1,0 +1,285 @@
+/// Properties of the whole engine, on small random ontologies.
+namespace owlrl
+
+priv fn pick_name(mut t: std.Tape, prefix: str, count: u64) -> str { ":$prefix${t.pick(count)}" }
+
+/// One random statement: an axiom or a fact over a few classes, properties and individuals.
+/// List nodes are IRIs, so that the same statements give the same terms in any order.
+priv fn random_statement(mut t: std.Tape, serial: u64) -> str {
+    let c = pick_name(mut t, "C", 4)
+    let d = pick_name(mut t, "C", 4)
+    let e = pick_name(mut t, "C", 4)
+    let p = pick_name(mut t, "p", 3)
+    let q = pick_name(mut t, "p", 3)
+    let a = pick_name(mut t, "a", 4)
+    let b = pick_name(mut t, "a", 4)
+    let l = ":l$serial"
+    let r = ":R$serial"
+    match t.pick(34) {
+        0 => "$a a $c .",
+        1 => "$a $p $b .",
+        2 => "$a $p ${t.pick(3)} .",
+        3 => "$c rdfs:subClassOf $d .",
+        4 => "$c owl:equivalentClass $d .",
+        5 => "$c owl:disjointWith $d .",
+        6 => "$p rdfs:subPropertyOf $q .",
+        7 => "$p owl:equivalentProperty $q .",
+        8 => "$p owl:inverseOf $q .",
+        9 => "$p rdfs:domain $c .",
+        10 => "$p rdfs:range $c .",
+        11 => "$p a owl:FunctionalProperty .",
+        12 => "$p a owl:InverseFunctionalProperty .",
+        13 => "$p a owl:SymmetricProperty .",
+        14 => "$p a owl:TransitiveProperty .",
+        15 => "$p a owl:AsymmetricProperty .",
+        16 => "$p a owl:IrreflexiveProperty .",
+        17 => "$a owl:sameAs $b .",
+        18 => "$a owl:differentFrom $b .",
+        19 => "$c a owl:Class .",
+        20 => "$p a owl:ObjectProperty .",
+        21 => "$c owl:intersectionOf $l . $l rdf:first $d ; rdf:rest ${l}x . ${l}x rdf:first $e ; rdf:rest rdf:nil .",
+        22 => "$c owl:unionOf $l . $l rdf:first $d ; rdf:rest ${l}x . ${l}x rdf:first $e ; rdf:rest rdf:nil .",
+        23 => "$c owl:oneOf $l . $l rdf:first $a ; rdf:rest ${l}x . ${l}x rdf:first $b ; rdf:rest rdf:nil .",
+        24 => "$p owl:propertyChainAxiom $l . $l rdf:first $q ; rdf:rest ${l}x . ${l}x rdf:first $p ; rdf:rest rdf:nil .",
+        25 => "$c owl:hasKey $l . $l rdf:first $p ; rdf:rest rdf:nil .",
+        26 => "$r a owl:AllDifferent ; owl:members $l . $l rdf:first $a ; rdf:rest ${l}x . ${l}x rdf:first $b ; rdf:rest rdf:nil .",
+        27 => "$r a owl:AllDisjointClasses ; owl:members $l . $l rdf:first $c ; rdf:rest ${l}x . ${l}x rdf:first $d ; rdf:rest rdf:nil .",
+        28 => "$r owl:someValuesFrom $c ; owl:onProperty $p . $d rdfs:subClassOf $r .",
+        29 => "$r owl:allValuesFrom $c ; owl:onProperty $p . $d rdfs:subClassOf $r .",
+        30 => "$r owl:hasValue $a ; owl:onProperty $p . $d owl:equivalentClass $r .",
+        31 => "$r owl:maxCardinality \"1\"^^xsd:nonNegativeInteger ; owl:onProperty $p . $d rdfs:subClassOf $r .",
+        32 => "$p owl:propertyDisjointWith $q .",
+        _ => "$c owl:complementOf $d .",
+    }
+}
+
+priv fn random_statements(mut t: std.Tape, most: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let count = 1 + t.pick(most)
+    for i in 0..count { out.push(random_statement(mut t, i)) }
+    out
+}
+
+/// The closure of some statements: every triple of the store after reasoning, as sorted
+/// N-Quads lines, then the contradictions found, as sorted rule names with their premises.
+priv fn closure(statements: Vec<str>, options: Options) -> str {
+    let st = load(std.text.join(statements, "\n"))
+    closure_of(mut st, options)
+}
+
+priv fn closure_of(mut st: rdf.store.Store, options: Options) -> str {
+    let report = try { materialize(mut st, options)? } catch {
+        RuleError { msg } => return "rule error: $msg",
+        TooLarge { .. } => return "too large",
+    }
+    described(st, report)
+}
+
+priv fn described(st: rdf.store.Store, report: Report) -> str {
+    let lines: Vec<str> = []
+    for line in std.text.lines(st.to_nquads()) {
+        if line.len() > 0 { lines.push(line.clone()) }
+    }
+    lines.sort_by { a, b => std.text.cmp(a, b) }
+    let clashes: Vec<str> = []
+    for c in report.clashes {
+        let premises: Vec<str> = []
+        for t in c.premises {
+            let line: str = ""
+            rdf.io.push_term(mut line, st.dict, id(t.s))
+            line.push(" ")
+            rdf.io.push_term(mut line, st.dict, id(t.p))
+            line.push(" ")
+            rdf.io.push_term(mut line, st.dict, id(t.o))
+            premises.push(line)
+        }
+        premises.sort_by { a, b => std.text.cmp(a, b) }
+        clashes.push("${c.rule}: ${std.text.join(premises, " ; ")}")
+    }
+    clashes.sort_by { a, b => std.text.cmp(a, b) }
+    "${std.text.join(lines, "\n")}\n--\n${std.text.join(clashes, "\n")}"
+}
+
+/// Every triple of the store as a line, whichever graphs state it.
+priv fn triples_of(st: rdf.store.Store) -> Set<str> {
+    let out: Set<str> = Set.new()
+    for t in all_triples(st) {
+        let line: str = ""
+        rdf.io.push_term(mut line, st.dict, id(t.s))
+        line.push(" ")
+        rdf.io.push_term(mut line, st.dict, id(t.p))
+        line.push(" ")
+        rdf.io.push_term(mut line, st.dict, id(t.o))
+        let _ = out.insert(line)
+    }
+    out
+}
+
+test "reasoning a second time adds nothing" {
+    verify.property(seed: 31, trials: 150) { mut t =>
+        let st = load(std.text.join(random_statements(mut t, 14), "\n"))
+        let first = closure_of(mut st, Options {})
+        let size = st.len()
+        let again = try { materialize(mut st, Options {})? } catch {
+            RuleError { .. } => Report { proof_of: Map.new(), inferred: 99 },
+            TooLarge { .. } => Report { proof_of: Map.new(), inferred: 99 },
+        }
+        again.inferred == 0 && st.len() == size && described(st, again) == first
+    }
+}
+
+test "running only on the newest triples gives what running on everything gives" {
+    verify.property(seed: 37, trials: 200) { mut t =>
+        let statements = random_statements(mut t, 14)
+        let fast = closure(statements, Options {})
+        let slow = closure(statements, Options { naive: true })
+        fast == slow && !fast.starts_with("rule error")
+    }
+}
+
+test "the order of the statements does not matter" {
+    verify.property(seed: 41, trials: 150) { mut t =>
+        let statements = random_statements(mut t, 14)
+        let shuffled: Vec<str> = []
+        for s in statements { shuffled.push(s.clone()) }
+        for i in 0..shuffled.len() {
+            let j = i + t.pick(shuffled.len() - i)
+            let held = shuffled[i].clone()
+            shuffled[i] = shuffled[j].clone()
+            shuffled[j] = held
+        }
+        closure(statements, Options {}) == closure(shuffled, Options {})
+    }
+}
+
+test "more statements never take a conclusion away" {
+    verify.property(seed: 43, trials: 150) { mut t =>
+        let some = random_statements(mut t, 10)
+        let more: Vec<str> = []
+        for s in some { more.push(s.clone()) }
+        // Serial numbers past the first batch keep the list nodes of the two apart.
+        let extra = 1 + t.pick(6)
+        for i in 0..extra { more.push(random_statement(mut t, 100 + i)) }
+        let small = load(std.text.join(some, "\n"))
+        let large = load(std.text.join(more, "\n"))
+        let small_text = closure_of(mut small, Options {})
+        let large_text = closure_of(mut large, Options {})
+        // A triple inferred from the few may be stated among the many, so compare triples
+        // whatever graph they are in.
+        let have = triples_of(large)
+        let kept = true
+        for line in triples_of(small).items_view() {
+            if !have.contains_str(line) { kept = false }
+        }
+        // Contradictions stay too.
+        let small_clashes: view str = small_text[(small_text.find("\n--\n") ?? 0)..]
+        for line in std.text.lines(small_clashes) {
+            if line.len() > 2 && !large_text.contains(line) { kept = false }
+        }
+        kept
+    }
+}
+
+test "reasoning from added triples gives what reasoning from scratch gives" {
+    verify.property(seed: 47, trials: 200) { mut t =>
+        let some = random_statements(mut t, 10)
+        let extra: Vec<str> = []
+        let count = 1 + t.pick(6)
+        for i in 0..count { extra.push(random_statement(mut t, 100 + i)) }
+        let all: Vec<str> = []
+        for s in some { all.push(s.clone()) }
+        for s in extra { all.push(s.clone()) }
+        let scratch = load(std.text.join(all, "\n"))
+        let whole = try { materialize(mut scratch, Options {})? } catch {
+            RuleError { .. } => return false,
+            TooLarge { .. } => return false,
+        }
+        // In steps: reason, add the rest, then reason from what was added.
+        let st = load(std.text.join(some, "\n"))
+        let before = try { materialize(mut st, Options {})? } catch {
+            RuleError { .. } => return false,
+            TooLarge { .. } => return false,
+        }
+        let added: Vec<rdf.Quad> = []
+        let ds = rdf.Dataset.with_dictionary(std.mem.replace(mut st.dict, rdf.Dictionary.new()))
+        let parsed = try {
+            let _ = rdf.io.parse_turtle("$HEAD${std.text.join(extra, "\n")}", "http://e/", mut ds)?
+            true
+        } catch {
+            rdf.io.SyntaxError { .. } => false,
+        }
+        for q in ds.quads() { added.push(q) }
+        st.dict = std.mem.replace(mut ds.dict, rdf.Dictionary.new())
+        for q in added { let _ = st.insert(q) }
+        let after = try { materialize_added(mut st, added, Options {})? } catch {
+            RuleError { .. } => return false,
+            TooLarge { .. } => return false,
+        }
+        // A triple inferred first and stated later is in two graphs, so compare triples. The
+        // stepwise run reports only the contradictions the added triples take part in.
+        let stepwise = triples_of(st)
+        let direct = triples_of(scratch)
+        let same = stepwise.len() == direct.len()
+        for line in direct.items_view() {
+            if !stepwise.contains_str(line) { same = false }
+        }
+        parsed && same && whole.clashes.len() <= before.clashes.len() + after.clashes.len()
+    }
+}
+
+test "a limit on what is inferred stops a runaway closure" {
+    let lines: Vec<str> = [":p a owl:TransitiveProperty ."]
+    for i in 0..40u64 { lines.push(":n$i :p :n${i + 1} .") }
+    let st = load(std.text.join(lines, "\n"))
+    let stopped = try {
+        let _ = materialize(mut st, Options { max_inferred: 100 })?
+        "finished"
+    } catch {
+        RuleError { .. } => "rule error",
+        TooLarge { inferred } => if inferred > 100 { "too large" } else { "too large too early" },
+    }
+    assert stopped == "too large"
+    // Without the limit: every pair in order, 41 * 40 / 2 links, 40 of them stated.
+    let free = load(std.text.join(lines, "\n"))
+    let report = try { materialize(mut free, Options { axioms: false })? } catch {
+        RuleError { .. } => Report { proof_of: Map.new() },
+        TooLarge { .. } => Report { proof_of: Map.new() },
+    }
+    assert report.inferred == 41 * 40 / 2 - 40
+    assert forget(mut free, Options {}) == 41 * 40 / 2 - 40
+    assert free.len() == 41
+}
+
+test "any statements reason without a trap, and a second run agrees" (seed: u64, mut random: std.Tape) {
+    let words: Vec<str> = [
+        ":a", ":b", ":c", ":C", ":D", ":p", ":q", ":l", ":m", "rdf:nil", "rdf:first", "rdf:rest", "rdf:type", "owl:sameAs", "owl:differentFrom", "owl:Thing", "owl:Nothing",
+        "owl:intersectionOf", "owl:unionOf", "owl:oneOf", "owl:propertyChainAxiom", "owl:hasKey", "owl:members", "owl:distinctMembers", "owl:AllDifferent",
+        "owl:AllDisjointClasses", "owl:AllDisjointProperties", "owl:onProperty", "owl:someValuesFrom", "owl:allValuesFrom", "owl:hasValue", "owl:maxCardinality",
+        "owl:maxQualifiedCardinality", "owl:onClass", "owl:FunctionalProperty", "owl:InverseFunctionalProperty", "owl:TransitiveProperty", "owl:SymmetricProperty",
+        "owl:inverseOf", "owl:equivalentClass", "owl:equivalentProperty", "owl:disjointWith", "owl:complementOf", "rdfs:subClassOf", "rdfs:subPropertyOf", "rdfs:domain",
+        "rdfs:range", "0", "1", "\"1\"^^xsd:nonNegativeInteger", "\"x\"^^xsd:integer", "\"a\"@en", "1.0", "true",
+    ]
+    let lines: Vec<str> = []
+    let count = random.pick(14)
+    for _ in 0..count {
+        // Any word as subject and predicate: a triple Turtle refuses is left out.
+        let s = words[random.pick(47)]
+        let p = words[random.pick(47)]
+        let o = words[random.pick(words.len())]
+        if s.starts_with(":") || s.starts_with("rdf:nil") { lines.push("$s $p $o .") }
+    }
+    let st = load(std.text.join(lines, "\n"))
+    let first = try { materialize(mut st, Options { max_inferred: 20000 })? } catch {
+        RuleError { .. } => {
+            assert false
+            return
+        }
+        TooLarge { .. } => return,
+    }
+    let again = try { materialize(mut st, Options { max_inferred: 20000 })? } catch {
+        RuleError { .. } => Report { proof_of: Map.new(), inferred: 1 },
+        TooLarge { .. } => Report { proof_of: Map.new(), inferred: 1 },
+    }
+    assert again.inferred == 0
+    assert again.clashes.len() == first.clashes.len()
+}

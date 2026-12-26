@@ -1,0 +1,124 @@
+/// Runs the W3C SPARQL 1.1 entailment suite with the OWL 2 RL reasoner: the data is
+/// reasoned over first, then the query runs on what was stated and what follows.
+namespace sparql
+
+priv const SD: str = "http://www.w3.org/ns/sparql-service-description#"
+
+priv struct EntailmentCase {
+    case: Case
+    /// The last part of each regime and profile IRI the test names, such as `RDFS` and `RL`.
+    regimes: Vec<str>
+    profiles: Vec<str>
+}
+
+/// The local names of what `node predicate` points at: one IRI, or a list of them.
+priv fn named(ds: rdf.Dataset, node: rdf.TermId, predicate: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for o in objects(ds, node, predicate) {
+        let cell = o
+        if ds.dict.is_iri(cell) {
+            let value: view str = ds.dict.value(cell)
+            let cut = (value.rfind("/") ?? 0) + 1
+            out.push(value[cut..].clone())
+            continue
+        }
+        loop {
+            let first = objects(ds, cell, rdf.vocab.RDF_FIRST)
+            let rest = objects(ds, cell, rdf.vocab.RDF_REST)
+            if first.len() == 0 || rest.len() == 0 { break }
+            let value: view str = ds.dict.value(first[0])
+            let cut = (value.rfind("/") ?? 0) + 1
+            out.push(value[cut..].clone())
+            cell = rest[0]
+        }
+    }
+    out
+}
+
+priv fn load_entailment_cases() -> Vec<EntailmentCase> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, rdf.io.SyntaxError } {
+    let dir = "sparql11/entailment"
+    let manifest = std.sys.Fs.read_text(std.path.join(std.path.join(ROOT, dir), "manifest.ttl"))?
+    let ds = rdf.Dataset.new()
+    let _ = rdf.io.parse_turtle(manifest, "$ROOT_IRI$dir/manifest.ttl", mut ds)?
+    let out: Vec<EntailmentCase> = []
+    for t in load_cases(dir)? {
+        if t.kind != "QueryEvaluationTest" { continue }
+        let .Some(subject) = ds.dict.find_iri("http://www.w3.org/2009/sparql/docs/tests/data-sparql11/entailment/manifest#${t.name}") else { continue }
+        let regimes: Vec<str> = []
+        let profiles: Vec<str> = []
+        for action in objects(ds, subject, "${MF}action") {
+            regimes = named(ds, action, "${SD}entailmentRegime")
+            profiles = named(ds, action, "${SD}EntailmentProfile")
+        }
+        let copy = Case { name: t.name.clone(), kind: t.kind.clone(), query: t.query.clone(), data: t.data.clone(), graphs: t.graphs.clone(), result: t.result.clone(), approved: t.approved }
+        out.push(EntailmentCase { case: copy, regimes, profiles })
+    }
+    out
+}
+
+/// Runs one test: reason, then query what is stated together with what follows.
+priv fn entails(t: Case) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, rdf.io.SyntaxError, Skip, xml.Error, std.json.Bad, NotFound, QueryError } {
+    let text = read_file(t.query)?
+    let q = parse_query(text, "$ROOT_IRI${t.query}")?
+    let st = rdf.store.Store.new()
+    for path in t.data { load_graph(mut st, path, false)? }
+    let reasoned = try {
+        let _ = owlrl.materialize(mut st, owlrl.Options {})?
+        true
+    } catch {
+        owlrl.RuleError { .. } => false,
+        owlrl.TooLarge { .. } => false,
+    }
+    if !reasoned { return false }
+    answers(st, q, t, Options { union_default: true })?
+}
+
+/// The tests that reasoning with the OWL 2 RL rules does not answer, by the reason.
+priv const BEYOND_RL: [str; 27] = [
+    // Marked by the suite for OWL 2 DL only: they need more than the RL profile.
+    "paper-sparqldl-Q2", "paper-sparqldl-Q3", "parent4", "parent5", "parent6", "parent7", "parent8", "parent9", "parent10", "simple2", "simple3", "simple4",
+    "simple5", "simple6", "simple7", "simple8", "sparqldl-10", "sparqldl-11", "sparqldl-12",
+    // A class expression written in the query itself, which no stored triple matches.
+    "simple1",
+    // RDF and RDFS entailment: every predicate is an rdf:Property, and the like. The RDFS
+    // answer of paper-sparqldl-Q1 is smaller than the OWL answer, which is the one given.
+    "rdf01", "rdfs11", "paper-sparqldl-Q1-rdfs",
+    // RIF rule sets, which are not read.
+    "rif01", "rif03", "rif04", "rif06",
+]
+
+@tag("w3c")
+test "W3C SPARQL 1.1 entailment suite, as far as OWL 2 RL reaches" {
+    provide { std.sys.Host } {
+        let wrong: Vec<str> = []
+        let ran: u64 = 0
+        let passed: u64 = 0
+        for c in load_entailment_cases()? {
+            ran += 1
+            let ok = try {
+                entails(c.case)?
+            } catch {
+                Skip { why } => {
+                    wrong.push("${c.case.name} was skipped: $why")
+                    false
+                }
+                rdf.io.SyntaxError { line, col, msg } => {
+                    wrong.push("${c.case.name} did not parse: $line:$col $msg")
+                    false
+                }
+                _ => ?,
+            }
+            if ok { passed += 1 }
+            let beyond = false
+            for name in BEYOND_RL {
+                if name == c.case.name { beyond = true }
+            }
+            // Every test the suite marks for the RL profile is answered, bar simple1.
+            if c.profiles.contains("RL") && c.case.name != "simple1" && beyond { wrong.push("${c.case.name} is an RL test listed as out of reach") }
+            if ok == beyond { wrong.push("${c.case.name} ${if ok { "now passes: take it off the list" } else { "fails" }}") }
+        }
+        assert std.text.join(wrong, "\n") == ""
+        assert ran == 70
+        assert passed == 43
+    }
+}

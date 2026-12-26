@@ -392,8 +392,13 @@ priv fn evaluates(t: Case, naive: bool) -> bool needs { std.sys.Fs } fails { std
         for path in t.data { load_graph(mut st, path, false)? }
         for path in t.graphs { load_graph(mut st, path, true)? }
     }
+    answers(st, q, t, Options { naive })?
+}
+
+/// True when the query over the store gives the test's expected result.
+priv fn answers(st: rdf.store.Store, q: Query, t: Case, options: Options) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, rdf.io.SyntaxError, Skip, xml.Error, std.json.Bad, NotFound, QueryError } {
     let results = try {
-        run_query(st, q, Options { naive })?
+        run_query(st, q, options)?
     } catch {
         QueryError { .. } => return false,
     }

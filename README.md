@@ -15,7 +15,7 @@ An RDF, SPARQL and OWL RL pipeline and knowledge graph engine, written from firs
 | M3 Indexed quad store | done |
 | M4 SPARQL 1.1 Query, result formats, RDF/XML reader | done |
 | M5 SPARQL 1.1 Update | done |
-| M6 OWL 2 RL reasoner | planned |
+| M6 OWL 2 RL reasoner | done |
 | M7 Pipeline, `bonto` CLI, demo ontology | planned |
 | M8 SPARQL HTTP endpoint | planned |
 | M9 MCP server | planned |
@@ -40,12 +40,38 @@ Run them with `blood test --tag w3c`.
 | SPARQL 1.1 query evaluation and result formats (14 directories) | 258 | 258 |
 | SPARQL 1.1 update syntax | 55 | 55 |
 | SPARQL 1.1 update evaluation (11 directories) | 94 | 94 |
+| SPARQL 1.1 entailment, answered by OWL 2 RL reasoning | 70 | 43 |
+
+The entailment row is not a full pass, and cannot be with rules alone. Of the 27 cases not
+answered, 19 are marked by the suite for OWL 2 DL only, 4 need RIF rule sets, 3 need RDF or
+RDFS entailment that OWL 2 RL does not include, and 1 writes a class expression in the query.
+The test fails if any case changes sides.
 
 The two evaluation rows run a second time with every optimization switched off, and a
 randomized test checks that the optimizer never changes an answer.
 
 Not run: the SPARQL 1.1 `entailment`, `service`, `protocol`, `service-description`,
 `http-rdf-update` and `graph-store-protocol` directories.
+
+## The reasoner
+
+`owlrl.materialize` runs the OWL 2 RL/RDF rules (OWL 2 Profiles, section 4.3) forward until
+nothing new follows. Inferred triples go to a named graph of their own; the data is not
+touched. Contradictions are reported with the triples that make them, not raised as errors.
+Each rule has a test with data it must fire on and data one step away that it must not.
+
+Where it departs from the rule tables:
+
+- eq-ref is not applied to every term. `x owl:sameAs x` is inferred only for an `x` that is
+  the same as some other term.
+- A triple RDF cannot state is not inferred: one with a literal as subject, or with a
+  predicate that is not an IRI. So dt-type2, dt-eq and dt-diff add no triples. Two literals a
+  rule makes equal are compared by value instead, and different values are a contradiction.
+- The rules over lists (`owl:intersectionOf`, `owl:propertyChainAxiom`, `owl:hasKey` and the
+  rest) read a list from stated triples only, and cls-int1, prp-spo2 and prp-key take lists
+  of at most 28 members. Longer ones are named in the report, not silently dropped.
+- Literals are checked against the OWL 2 RL datatypes except `rdf:XMLLiteral` and
+  `rdf:PlainLiteral`.
 
 ## Known limits
 

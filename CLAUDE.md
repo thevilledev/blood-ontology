@@ -31,10 +31,11 @@ Run commands from the repository root: conformance tests read fixtures by relati
 | Path | Package | Holds |
 |---|---|---|
 | `pkg/iri` | `iri` | RFC 3987 parsing, RFC 3986 reference resolution |
-| `pkg/rdf` | `rdf` | terms, literals, quads, dictionary, graphs, datasets, isomorphism |
+| `pkg/rdf` | `rdf` | terms, literals, quads, dictionary, graphs, datasets, isomorphism, XSD datatype checks |
 | `pkg/rdf/io` | `rdf.io` | N-Triples, N-Quads, Turtle, TriG; RDF/XML reader |
 | `pkg/rdf/store` | `rdf.store` | indexed quad store: pattern scans, counts, N-Quads snapshot |
 | `pkg/sparql` | `sparql` | SPARQL 1.1 query and update: parser, algebra, evaluator, functions, result writers |
+| `pkg/owlrl` | `owlrl` | OWL 2 RL reasoner: rule language, rule table, forward-chaining engine, consistency report |
 | `third_party/rdf-tests` | (submodule) | W3C conformance suites, pinned |
 
 ## Rules

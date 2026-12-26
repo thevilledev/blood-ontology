@@ -1,0 +1,503 @@
+/// The forward-chaining engine: rules run over the store until nothing new follows.
+namespace owlrl
+
+/// The named graph that receives inferred triples unless `Options.graph` names another.
+pub const INFERRED_GRAPH: str = "urn:blood-ontology:inferred"
+
+pub struct Options {
+    /// The named graph that receives what follows from the data. What the store states in
+    /// any graph is a premise; only this graph is written.
+    pub graph: str = INFERRED_GRAPH
+    /// Whether to add the triples the rules state outright: the datatypes, the annotation
+    /// properties, `owl:Thing` and `owl:Nothing` (dt-type1, prp-ap, cls-thing, cls-nothing1).
+    pub axioms: bool = true
+    /// Runs every rule over every triple each round. Slow; the answer is the same.
+    pub naive: bool = false
+    /// Records, for each inferred triple, the rule and the premises that first gave it.
+    pub explain: bool = false
+    /// Fails once more than this many triples have been inferred. 0 is no limit.
+    pub max_inferred: u64 = 0
+    /// Extra rules in the syntax `parse_rule` reads, run alongside the OWL 2 RL rules.
+    pub rules: Vec<str> = []
+    /// When not empty, the only rules that run, by name: `["cax-sco", "prp-dom"]`.
+    pub only: Vec<str> = []
+}
+
+/// A contradiction the data holds: a rule whose conclusion is `false` matched.
+pub struct Clash {
+    /// The rule's name, such as `cax-dw`.
+    pub rule: str
+    /// The triples that together contradict.
+    pub premises: Vec<Triple>
+}
+
+/// How one inferred triple came about.
+pub struct Derivation {
+    pub rule: str
+    pub premises: Vec<Triple>
+}
+
+pub struct Report {
+    /// How many triples were added to the inferred graph.
+    pub inferred: u64 = 0
+    /// How many times the rules ran over the newest triples.
+    pub rounds: u64 = 0
+    /// Every contradiction found. Empty when the data is consistent under OWL 2 RL.
+    pub clashes: Vec<Clash> = []
+    /// List axioms that were not turned into rules, and why.
+    pub skipped: Vec<str> = []
+    proofs: Vec<Derivation> = []
+    proof_of: Map<Triple, u32>
+}
+
+/// More was inferred than `Options.max_inferred` allows.
+@derive(Copy)
+pub struct TooLarge {
+    pub inferred: u64
+}
+
+/// The rule and premises that first gave an inferred triple. `.None` for a triple that was
+/// not inferred in this run, and whenever `Options.explain` was off.
+pub fn Report.why(r: Report, t: Triple) -> Option<Derivation> {
+    let at = r.proof_of.lookup(t)?
+    let d = r.proofs[at.to_u64()]
+    .Some(Derivation { rule: d.rule.clone(), premises: d.premises.clone() })
+}
+
+/// True when the data holds no contradiction.
+pub fn Report.consistent(r: Report) -> bool { r.clashes.len() == 0 }
+
+/// The ids of the vocabulary the engine itself looks at.
+priv struct Vocab {
+    same_as: u32
+    rdf_type: u32
+    first: u32
+    rest: u32
+    nil: u32
+    intersection_of: u32
+    union_of: u32
+    one_of: u32
+    chain: u32
+    has_key: u32
+    members: u32
+    distinct_members: u32
+    all_different: u32
+    all_disjoint_classes: u32
+    all_disjoint_properties: u32
+    sub_class_of: u32
+    /// The graph that inferred triples go to.
+    inferred: u32
+}
+
+priv fn vocab_of(mut d: rdf.Dictionary, graph: str) -> Vocab {
+    Vocab {
+        inferred: d.iri(graph).raw,
+        same_as: d.iri("${OWL}sameAs").raw,
+        rdf_type: d.iri("${RDF}type").raw,
+        first: d.iri("${RDF}first").raw,
+        rest: d.iri("${RDF}rest").raw,
+        nil: d.iri("${RDF}nil").raw,
+        intersection_of: d.iri("${OWL}intersectionOf").raw,
+        union_of: d.iri("${OWL}unionOf").raw,
+        one_of: d.iri("${OWL}oneOf").raw,
+        chain: d.iri("${OWL}propertyChainAxiom").raw,
+        has_key: d.iri("${OWL}hasKey").raw,
+        members: d.iri("${OWL}members").raw,
+        distinct_members: d.iri("${OWL}distinctMembers").raw,
+        all_different: d.iri("${OWL}AllDifferent").raw,
+        all_disjoint_classes: d.iri("${OWL}AllDisjointClasses").raw,
+        all_disjoint_properties: d.iri("${OWL}AllDisjointProperties").raw,
+        sub_class_of: d.iri("${RDFS}subClassOf").raw,
+    }
+}
+
+/// What a round has found so far.
+priv struct Work {
+    /// Triples to add when the round ends, and the same as a set.
+    pending: Vec<Triple> = []
+    queued: Set<Triple>
+    clashes: Vec<Clash> = []
+    clash_keys: Set<str>
+    skipped: Vec<str> = []
+    proofs: Vec<Derivation> = []
+    proof_of: Map<Triple, u32>
+    explain: bool
+    same_as: u32
+    /// The rules that may conclude anything; empty for all of them.
+    only: Vec<str> = []
+}
+
+priv fn enabled(w: Work, rule: str) -> bool { w.only.len() == 0 || w.only.contains(rule) }
+
+priv fn id(raw: u32) -> rdf.TermId { rdf.TermId { raw } }
+
+/// True when some graph of the store states the triple.
+priv fn holds(st: rdf.store.Store, t: Triple) -> bool {
+    st.count_up_to(rdf.store.Pattern { s: .Some(id(t.s)), p: .Some(id(t.p)), o: .Some(id(t.o)) }, 1) > 0
+}
+
+/// Reports a contradiction once.
+priv fn clash(mut w: Work, rule: str, premises: [Triple]) {
+    if !enabled(w, rule) { return }
+    let sorted: Vec<Triple> = []
+    for t in premises { sorted.push(t) }
+    sorted.sort()
+    let key: str = rule.clone()
+    for t in sorted { key.push(" ${t.s} ${t.p} ${t.o}") }
+    if !w.clash_keys.insert(key) { return }
+    let kept: Vec<Triple> = []
+    for t in premises { kept.push(t) }
+    w.clashes.push(Clash { rule: rule.clone(), premises: kept })
+}
+
+/// The value of a literal as a key, or `.None` when its datatype is not compared.
+priv fn literal_key(d: rdf.Dictionary, term: u32) -> Option<str> {
+    let t = id(term)
+    if !d.is_literal(t) { return .None }
+    rdf.value_key(d.datatype(t), d.value(t), d.lang(t))
+}
+
+/// Queues a triple a rule concluded, unless the store has it or RDF cannot state it.
+priv fn derive(st: rdf.store.Store, mut w: Work, t: Triple, rule: str, premises: [Triple]) {
+    if !enabled(w, rule) { return }
+    if t.p == w.same_as {
+        // eq-ref is not applied: `x owl:sameAs x` is written down only for an x that is the
+        // same as some other term, which is what eq-trans gives.
+        if t.s == t.o && rule != "eq-trans" { return }
+        if st.dict.is_literal(id(t.s)) && st.dict.is_literal(id(t.o)) {
+            // Two literals are the same exactly when their values are: dt-eq and dt-diff.
+            if literal_key(st.dict, t.s) is .Some(a) && literal_key(st.dict, t.o) is .Some(b) && a != b {
+                let all: Vec<Triple> = []
+                for p in premises { all.push(p) }
+                all.push(t)
+                clash(mut w, "dt-diff", all)
+            }
+            return
+        }
+    }
+    // RDF has no triple with a literal subject or with a predicate that is not an IRI.
+    if st.dict.is_literal(id(t.s)) || !st.dict.is_iri(id(t.p)) { return }
+    if w.queued.contains(t) || holds(st, t) { return }
+    let _ = w.queued.insert(t)
+    w.pending.push(t)
+    if w.explain {
+        let kept: Vec<Triple> = []
+        for p in premises { kept.push(p) }
+        w.proof_of.insert(t, w.proofs.len().to_u32())
+        w.proofs.push(Derivation { rule: rule.clone(), premises: kept })
+    }
+}
+
+priv fn value_of(a: Arg, b: [u32]) -> u32 {
+    match a {
+        .Const(c) => c,
+        .Var(v) => b[v.to_u64()],
+    }
+}
+
+/// Matches one position against a term, binding its variable when that is still free.
+priv fn bind_arg(a: Arg, value: u32, mut b: Vec<u32>) -> bool {
+    match a {
+        .Const(c) => c == value,
+        .Var(v) => {
+            if b[v.to_u64()] == 0 {
+                b[v.to_u64()] = value
+                true
+            } else {
+                b[v.to_u64()] == value
+            }
+        }
+    }
+}
+
+priv fn saved(a: Arg, b: [u32]) -> u32 {
+    match a {
+        .Const(_) => 0,
+        .Var(v) => b[v.to_u64()],
+    }
+}
+
+priv fn restore(a: Arg, old: u32, mut b: Vec<u32>) {
+    if a is .Var(v) { b[v.to_u64()] = old }
+}
+
+/// The body has matched: checks the conditions, then concludes.
+priv fn fire(st: rdf.store.Store, rule: Rule, b: [u32], trail: [Triple], mut w: Work) {
+    for g in rule.guards {
+        match g {
+            .Number(v, n) => {
+                let .Some(key) = literal_key(st.dict, b[v.to_u64()]) else { return }
+                if key != "n$n" { return }
+            }
+        }
+    }
+    let premises: Vec<Triple> = []
+    for t in rule.given { premises.push(t) }
+    for t in trail { premises.push(t) }
+    if rule.contradiction {
+        clash(mut w, rule.name, premises)
+        return
+    }
+    for h in rule.head {
+        derive(st, mut w, Triple { s: value_of(h.s, b), p: value_of(h.p, b), o: value_of(h.o, b) }, rule.name, premises)
+    }
+}
+
+/// How much of a pattern is already fixed: the more, the fewer triples it can match.
+priv fn fixedness(a: Atom, b: [u32]) -> u32 {
+    let score: u32 = 0
+    if value_of(a.s, b) != 0 { score += 4 }
+    if value_of(a.o, b) != 0 { score += 4 }
+    if value_of(a.p, b) != 0 { score += 1 }
+    score
+}
+
+priv fn some_id(raw: u32) -> Option<rdf.TermId> { if raw == 0 { .None } else { .Some(id(raw)) } }
+
+/// Matches the patterns of `rule` not yet in `done` against the store, most fixed first,
+/// and fires for every way they all match.
+priv fn solve(st: rdf.store.Store, rule: Rule, mut b: Vec<u32>, done: u64, mut trail: Vec<Triple>, mut w: Work) {
+    let next: u64 = rule.body.len()
+    let best: u32 = 0
+    for i in 0..rule.body.len() {
+        if done & (1 << i) != 0 { continue }
+        let score = fixedness(rule.body[i], b) + 1
+        if score > best {
+            best = score
+            next = i
+        }
+    }
+    if next == rule.body.len() {
+        fire(st, rule, b, trail, mut w)
+        return
+    }
+    let atom = rule.body[next]
+    let found = st.matching(rdf.store.Pattern { s: some_id(value_of(atom.s, b)), p: some_id(value_of(atom.p, b)), o: some_id(value_of(atom.o, b)) })
+    for q in found {
+        let old_s = saved(atom.s, b)
+        let old_p = saved(atom.p, b)
+        let old_o = saved(atom.o, b)
+        if bind_arg(atom.s, q.s.raw, mut b) && bind_arg(atom.p, q.p.raw, mut b) && bind_arg(atom.o, q.o.raw, mut b) {
+            trail.push(Triple { s: q.s.raw, p: q.p.raw, o: q.o.raw })
+            solve(st, rule, mut b, done | (1 << next), mut trail, mut w)
+            trail.truncate(trail.len() - 1)
+        }
+        restore(atom.o, old_o, mut b)
+        restore(atom.p, old_p, mut b)
+        restore(atom.s, old_s, mut b)
+    }
+}
+
+/// One pattern of one rule.
+@derive(Copy)
+priv struct Slot {
+    rule: u32
+    atom: u32
+}
+
+/// The patterns a new triple can match, by what they fix.
+priv struct Index {
+    /// Patterns with a fixed predicate and object, by both; with only a fixed predicate, by
+    /// it. Each value is a place in `buckets`.
+    by_both: Map<u64, u32>
+    by_predicate: Map<u32, u32>
+    buckets: Vec<Vec<Slot>> = []
+    /// Patterns whose predicate is a variable: every triple may match.
+    any: Vec<Slot> = []
+    /// How many rules are indexed.
+    rules: u64 = 0
+}
+
+priv fn both_key(p: u32, o: u32) -> u64 { (p.to_u64() << 32) | o.to_u64() }
+
+/// Adds the rules from `ix.rules` on to the index.
+priv fn index_rules(mut ix: Index, rules: [Rule]) {
+    for r in ix.rules..rules.len() {
+        for a in 0..rules[r].body.len() {
+            let atom = rules[r].body[a]
+            let slot = Slot { rule: r.to_u32(), atom: a.to_u32() }
+            let .Const(p) = atom.p else {
+                ix.any.push(slot)
+                continue
+            }
+            let bucket: u32 = 0
+            if atom.o is .Const(o) {
+                match ix.by_both.lookup(both_key(p, o)) {
+                    .Some(at) => bucket = at,
+                    .None => {
+                        bucket = ix.buckets.len().to_u32()
+                        ix.buckets.push([])
+                        ix.by_both.insert(both_key(p, o), bucket)
+                    }
+                }
+            } else {
+                match ix.by_predicate.lookup(p) {
+                    .Some(at) => bucket = at,
+                    .None => {
+                        bucket = ix.buckets.len().to_u32()
+                        ix.buckets.push([])
+                        ix.by_predicate.insert(p, bucket)
+                    }
+                }
+            }
+            ix.buckets[bucket.to_u64()].push(slot)
+        }
+    }
+    ix.rules = rules.len()
+}
+
+/// Starts a rule from one of its patterns matching a new triple.
+priv fn start(st: rdf.store.Store, rules: [Rule], slot: Slot, t: Triple, mut b: Vec<u32>, mut trail: Vec<Triple>, mut w: Work) {
+    let rule = rules[slot.rule.to_u64()]
+    let atom = rule.body[slot.atom.to_u64()]
+    let old_s = saved(atom.s, b)
+    let old_p = saved(atom.p, b)
+    let old_o = saved(atom.o, b)
+    if bind_arg(atom.s, t.s, mut b) && bind_arg(atom.p, t.p, mut b) && bind_arg(atom.o, t.o, mut b) {
+        trail.push(t)
+        solve(st, rule, mut b, 1 << slot.atom.to_u64(), mut trail, mut w)
+        trail.truncate(0)
+    }
+    restore(atom.o, old_o, mut b)
+    restore(atom.p, old_p, mut b)
+    restore(atom.s, old_s, mut b)
+}
+
+/// Every triple of the store once, whatever graphs state it.
+priv fn all_triples(st: rdf.store.Store) -> Vec<Triple> {
+    let out: Vec<Triple> = []
+    let seen: Set<Triple> = Set.new()
+    for q in st.matching(rdf.store.Pattern {}) {
+        let t = Triple { s: q.s.raw, p: q.p.raw, o: q.o.raw }
+        if seen.insert(t) { out.push(t) }
+    }
+    out
+}
+
+/// The triples the rules state without a premise.
+priv fn axioms(mut d: rdf.Dictionary) -> Vec<(str, Triple)> {
+    let out: Vec<(str, Triple)> = []
+    let rdf_type = d.iri("${RDF}type").raw
+    let annotation = d.iri("${OWL}AnnotationProperty").raw
+    let annotations: [str; 9] = ["${RDFS}label", "${RDFS}comment", "${RDFS}seeAlso", "${RDFS}isDefinedBy", "${OWL}deprecated", "${OWL}versionInfo", "${OWL}priorVersion", "${OWL}backwardCompatibleWith", "${OWL}incompatibleWith"]
+    for name in annotations { out.push(("prp-ap", Triple { s: d.iri(name).raw, p: rdf_type, o: annotation })) }
+    let class = d.iri("${OWL}Class").raw
+    out.push(("cls-thing", Triple { s: d.iri("${OWL}Thing").raw, p: rdf_type, o: class }))
+    out.push(("cls-nothing1", Triple { s: d.iri("${OWL}Nothing").raw, p: rdf_type, o: class }))
+    let datatype = d.iri("${RDFS}Datatype").raw
+    out.push(("dt-type1", Triple { s: d.iri("${RDF}PlainLiteral").raw, p: rdf_type, o: datatype }))
+    out.push(("dt-type1", Triple { s: d.iri("${RDF}XMLLiteral").raw, p: rdf_type, o: datatype }))
+    out.push(("dt-type1", Triple { s: d.iri("${RDFS}Literal").raw, p: rdf_type, o: datatype }))
+    let xsd: [str; 29] = [
+        "decimal", "integer", "nonNegativeInteger", "nonPositiveInteger", "positiveInteger", "negativeInteger", "long", "int", "short", "byte", "unsignedLong",
+        "unsignedInt", "unsignedShort", "unsignedByte", "float", "double", "string", "normalizedString", "token", "language", "Name", "NCName", "NMTOKEN", "boolean",
+        "hexBinary", "base64Binary", "anyURI", "dateTime", "dateTimeStamp",
+    ]
+    for local in xsd { out.push(("dt-type1", Triple { s: d.iri("$XSD$local").raw, p: rdf_type, o: datatype })) }
+    out
+}
+
+/// Infers everything the OWL 2 RL rules give from the store's triples and adds it to the
+/// graph `options.graph`. Running it again adds nothing.
+pub fn materialize(mut st: rdf.store.Store, options: Options) -> Report fails { RuleError, TooLarge } {
+    run(mut st, options, .None)?
+}
+
+/// Infers what follows now that `added` is in the store, given that `materialize` ran
+/// before those quads were added. Only for additions: after a removal, empty the inferred
+/// graph with `forget` and run `materialize` again.
+pub fn materialize_added(mut st: rdf.store.Store, added: [rdf.Quad], options: Options) -> Report fails { RuleError, TooLarge } {
+    let delta: Vec<Triple> = []
+    for q in added { delta.push(Triple { s: q.s.raw, p: q.p.raw, o: q.o.raw }) }
+    run(mut st, options, .Some(delta))?
+}
+
+/// Removes every inferred triple: the whole graph `options.graph`. Returns how many.
+pub fn forget(mut st: rdf.store.Store, options: Options) -> u64 {
+    match st.dict.find_iri(options.graph) {
+        .Some(g) => st.clear_graph(g),
+        .None => 0,
+    }
+}
+
+priv fn run(mut st: rdf.store.Store, options: Options, seed: Option<Vec<Triple>>) -> Report fails { RuleError, TooLarge } {
+    let v = vocab_of(mut st.dict, options.graph)
+    let graph = id(v.inferred)
+    let rules: Vec<Rule> = []
+    for text in RULES {
+        let rule = parse_rule(text, mut st.dict)?
+        if options.only.len() == 0 || options.only.contains(rule.name) { rules.push(rule) }
+    }
+    for text in options.rules { rules.push(parse_rule(text, mut st.dict)?) }
+    let w = Work { queued: Set.new(), clash_keys: Set.new(), proof_of: Map.new(), explain: options.explain, same_as: v.same_as, only: options.only.clone() }
+    // A rule the caller wrote always runs.
+    if w.only.len() > 0 {
+        for text in options.rules {
+            let rule = parse_rule(text, mut st.dict)?
+            w.only.push(rule.name.clone())
+        }
+    }
+    let report = Report { proof_of: Map.new() }
+    if options.axioms {
+        let stated = axioms(mut st.dict)
+        for (name, t) in stated { derive(st, mut w, t, name, []) }
+    }
+    let lists = Lists { seen: Set.new(), member_groups: Map.new() }
+    let ix = Index { by_both: Map.new(), by_predicate: Map.new() }
+    let checked: Set<u32> = Set.new()
+    // With a seed, the rules made from lists the store already had are taken as run.
+    let full = seed is .None
+    let delta: Vec<Triple> = seed ?? []
+    let first = true
+    let b: Vec<u32> = []
+    let trail: Vec<Triple> = []
+    loop {
+        let touched = first || full
+        for t in delta {
+            if touches_lists(v, t) { touched = true }
+        }
+        if touched {
+            let seeded_start = first && !full
+            let grew = refresh_lists(st, v, mut rules, mut lists, mut w)
+            let relevant = full
+            for t in delta {
+                if touches_lists(v, t) { relevant = true }
+            }
+            if grew && (!seeded_start || relevant) { full = true }
+        }
+        first = false
+        index_rules(mut ix, rules)
+        let widest: u64 = 0
+        for r in rules { widest = std.num.max(widest, r.vars.to_u64()) }
+        if b.len() < widest { b = Vec.filled(widest, 0) }
+        let frontier: Vec<Triple> = if full || options.naive { all_triples(st) } else { std.mem.replace(mut delta, []) }
+        full = false
+        for t in frontier {
+            if st.dict.is_literal(id(t.o)) && checked.insert(t.o) {
+                // dt-not-type: a literal whose text its datatype does not allow.
+                if rdf.check_lexical(st.dict.datatype(id(t.o)), st.dict.value(id(t.o))) == .Invalid { clash(mut w, "dt-not-type", [t]) }
+            }
+            check_groups(st, v, lists, t, mut w)
+            if ix.by_both.lookup(both_key(t.p, t.o)) is .Some(at) {
+                for slot in ix.buckets[at.to_u64()] { start(st, rules, slot, t, mut b, mut trail, mut w) }
+            }
+            if ix.by_predicate.lookup(t.p) is .Some(at) {
+                for slot in ix.buckets[at.to_u64()] { start(st, rules, slot, t, mut b, mut trail, mut w) }
+            }
+            for slot in ix.any { start(st, rules, slot, t, mut b, mut trail, mut w) }
+        }
+        report.rounds += 1
+        if w.pending.len() == 0 { break }
+        delta = std.mem.replace(mut w.pending, [])
+        w.queued.clear()
+        for t in delta {
+            if st.insert(rdf.Quad { s: id(t.s), p: id(t.p), o: id(t.o), g: graph }) { report.inferred += 1 }
+        }
+        if options.max_inferred > 0 && report.inferred > options.max_inferred { fail TooLarge { inferred: report.inferred } }
+    }
+    report.clashes = std.mem.replace(mut w.clashes, [])
+    report.skipped = std.mem.replace(mut w.skipped, [])
+    report.proofs = std.mem.replace(mut w.proofs, [])
+    report.proof_of = std.mem.replace(mut w.proof_of, Map.new())
+    report
+}

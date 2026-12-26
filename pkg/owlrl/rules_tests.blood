@@ -1,0 +1,374 @@
+/// Every rule on its own: data it must fire on, and nearly the same data it must not.
+namespace owlrl
+
+priv const HEAD: str = "@prefix : <http://e/> .
+@prefix owl: <http://www.w3.org/2002/07/owl#> .
+@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+"
+
+priv fn load(data: str) -> rdf.store.Store {
+    let st = rdf.store.Store.new()
+    let ds = rdf.Dataset.new()
+    let parsed = try {
+        let _ = rdf.io.parse_turtle("$HEAD$data", "http://e/", mut ds)?
+        true
+    } catch {
+        rdf.io.SyntaxError { .. } => false,
+    }
+    assert parsed
+    let _ = st.add_dataset(ds)
+    st
+}
+
+/// The triple a line of Turtle states, as ids of the store. Zeros when it does not parse or
+/// names a term the store has never seen.
+priv fn triple_of(st: rdf.store.Store, text: str) -> Triple {
+    let ds = rdf.Dataset.new()
+    let none = Triple { s: 0, p: 0, o: 0 }
+    let parsed = try {
+        let _ = rdf.io.parse_turtle("$HEAD$text .", "http://e/", mut ds)?
+        true
+    } catch {
+        rdf.io.SyntaxError { .. } => false,
+    }
+    if !parsed || ds.len() != 1 { return none }
+    let q = ds.quads()[0]
+    let .Some(s) = ds.dict.term(q.s) else { return none }
+    let .Some(p) = ds.dict.term(q.p) else { return none }
+    let .Some(o) = ds.dict.term(q.o) else { return none }
+    if st.dict.find(s) is .Some(a) && st.dict.find(p) is .Some(b) && st.dict.find(o) is .Some(c) { return Triple { s: a.raw, p: b.raw, o: c.raw } }
+    none
+}
+
+/// What running only `rules` over `data` says about `expected`: `clash` when one of them
+/// reported a contradiction, `inferred` when the triple was added, else `nothing`.
+priv fn outcome(rules: str, data: str, expected: str) -> str {
+    let st = load(data)
+    let only: Vec<str> = []
+    for name in std.text.split(rules, "+") { only.push(name.clone()) }
+    let first: str = only[0].clone()
+    let report = try { materialize(mut st, Options { only, explain: true })? } catch {
+        RuleError { msg } => return "rule error: $msg",
+        TooLarge { .. } => return "too large",
+    }
+    if expected == "false" {
+        for c in report.clashes {
+            if c.rule == first { return "clash" }
+        }
+        return "nothing"
+    }
+    let t = triple_of(st, expected)
+    if t.s == 0 { return "nothing" }
+    let .Some(g) = st.dict.find_iri(INFERRED_GRAPH) else { return "nothing" }
+    if !st.contains(rdf.Quad { s: id(t.s), p: id(t.p), o: id(t.o), g }) { return "nothing" }
+    match report.why(t) {
+        .Some(d) => if d.rule == first { "inferred" } else { "inferred by ${d.rule}" },
+        .None => "inferred without a record",
+    }
+}
+
+priv struct RuleCase {
+    rule: str
+    /// Data the rule fires on, and what it then concludes: a triple, or `false`.
+    data: str
+    expected: str
+    /// Data one step away, on which the rule must not conclude that.
+    near: str
+}
+
+priv fn case(rule: str, data: str, expected: str, near: str) -> RuleCase { RuleCase { rule: rule.clone(), data: data.clone(), expected: expected.clone(), near: near.clone() } }
+
+priv fn rule_cases() -> Vec<RuleCase> {
+    let zero = "\"0\"^^xsd:nonNegativeInteger"
+    let one = "\"1\"^^xsd:nonNegativeInteger"
+    let two = "\"2\"^^xsd:nonNegativeInteger"
+    [
+        case("eq-sym", ":a owl:sameAs :b .", ":b owl:sameAs :a", ":a owl:differentFrom :b ."),
+        case("eq-trans", ":a owl:sameAs :b . :b owl:sameAs :c .", ":a owl:sameAs :c", ":a owl:sameAs :b . :c owl:sameAs :b ."),
+        case("eq-rep-s", ":a owl:sameAs :b . :a :p :o .", ":b :p :o", ":b owl:sameAs :a . :a :p :o ."),
+        case("eq-rep-p", ":p owl:sameAs :q . :a :p :o .", ":a :q :o", ":q owl:sameAs :p . :a :p :o ."),
+        case("eq-rep-o", ":o owl:sameAs :o2 . :a :p :o .", ":a :p :o2", ":o2 owl:sameAs :o . :a :p :o ."),
+        case("eq-diff1", ":a owl:sameAs :b . :a owl:differentFrom :b .", "false", ":a owl:sameAs :b . :b owl:differentFrom :a ."),
+        case("eq-diff2", "[] a owl:AllDifferent ; owl:members (:a :b :c) . :c owl:sameAs :a .", "false", "[] a owl:AllDifferent ; owl:members (:a :b :c) . :c owl:sameAs :d ."),
+        case("eq-diff3", "[] a owl:AllDifferent ; owl:distinctMembers (:a :b) . :a owl:sameAs :b .", "false", "[] a owl:AllDisjointClasses ; owl:distinctMembers (:a :b) . :a owl:sameAs :b ."),
+        case("prp-dom", ":p rdfs:domain :C . :a :p :b .", ":a rdf:type :C", ":p rdfs:range :C . :a :p :b ."),
+        case("prp-rng", ":p rdfs:range :C . :a :p :b .", ":b rdf:type :C", ":p rdfs:domain :C . :a :p :b ."),
+        case("prp-fp", ":p a owl:FunctionalProperty . :a :p :b , :c .", ":b owl:sameAs :c", ":p a owl:InverseFunctionalProperty . :a :p :b , :c ."),
+        case("prp-ifp", ":p a owl:InverseFunctionalProperty . :a :p :c . :b :p :c .", ":a owl:sameAs :b", ":p a owl:FunctionalProperty . :a :p :c . :b :p :c ."),
+        case("prp-irp", ":p a owl:IrreflexiveProperty . :a :p :a .", "false", ":p a owl:IrreflexiveProperty . :a :p :b ."),
+        case("prp-symp", ":p a owl:SymmetricProperty . :a :p :b .", ":b :p :a", ":p a owl:TransitiveProperty . :a :p :b ."),
+        case("prp-asyp", ":p a owl:AsymmetricProperty . :a :p :b . :b :p :a .", "false", ":p a owl:AsymmetricProperty . :a :p :b . :b :p :c ."),
+        case("prp-trp", ":p a owl:TransitiveProperty . :a :p :b . :b :p :c .", ":a :p :c", ":p a owl:SymmetricProperty . :a :p :b . :b :p :c ."),
+        case("prp-spo1", ":p rdfs:subPropertyOf :q . :a :p :b .", ":a :q :b", ":q rdfs:subPropertyOf :p . :a :p :b ."),
+        case("prp-spo2", ":r owl:propertyChainAxiom (:p :q :p) . :a :p :b . :b :q :c . :c :p :d .", ":a :r :d", ":r owl:propertyChainAxiom (:p :q :p) . :a :p :b . :b :q :c . :d :p :c ."),
+        case("prp-eqp1", ":p owl:equivalentProperty :q . :a :p :b .", ":a :q :b", ":q owl:equivalentProperty :p . :a :p :b ."),
+        case("prp-eqp2", ":p owl:equivalentProperty :q . :a :q :b .", ":a :p :b", ":q owl:equivalentProperty :p . :a :q :b ."),
+        case("prp-pdw", ":p owl:propertyDisjointWith :q . :a :p :b . :a :q :b .", "false", ":p owl:propertyDisjointWith :q . :a :p :b . :a :q :c ."),
+        case("prp-adp", "[] a owl:AllDisjointProperties ; owl:members (:p :q :r) . :a :p :b . :a :r :b .", "false", "[] a owl:AllDisjointProperties ; owl:members (:p :q :r) . :a :p :b . :a :r :c ."),
+        case("prp-inv1", ":p owl:inverseOf :q . :a :p :b .", ":b :q :a", ":q owl:inverseOf :p . :a :p :b ."),
+        case("prp-inv2", ":p owl:inverseOf :q . :a :q :b .", ":b :p :a", ":q owl:inverseOf :p . :a :q :b ."),
+        case("prp-key", ":C owl:hasKey (:k1 :k2) . :a a :C ; :k1 1 ; :k2 2 . :b a :C ; :k1 1 ; :k2 2 .", ":a owl:sameAs :b", ":C owl:hasKey (:k1 :k2) . :a a :C ; :k1 1 ; :k2 2 . :b a :C ; :k1 1 ; :k2 3 ."),
+        case("prp-key", ":C owl:hasKey (:k1) . :a a :C ; :k1 1 . :b a :C ; :k1 1 .", ":a owl:sameAs :b", ":C owl:hasKey (:k1) . :a a :C ; :k1 1 . :b a :D ; :k1 1 ."),
+        case("prp-npa1", "[] owl:sourceIndividual :a ; owl:assertionProperty :p ; owl:targetIndividual :b . :a :p :b .", "false", "[] owl:sourceIndividual :a ; owl:assertionProperty :p ; owl:targetIndividual :b . :a :p :c ."),
+        case("prp-npa2", "[] owl:sourceIndividual :a ; owl:assertionProperty :p ; owl:targetValue 5 . :a :p 5 .", "false", "[] owl:sourceIndividual :a ; owl:assertionProperty :p ; owl:targetValue 5 . :a :p 6 ."),
+        case("cls-nothing2", ":a a owl:Nothing .", "false", ":a a owl:Thing ."),
+        case("cls-int1", ":C owl:intersectionOf (:A :B) . :x a :A , :B .", ":x rdf:type :C", ":C owl:intersectionOf (:A :B) . :x a :A . :y a :B ."),
+        case("cls-int2", ":C owl:intersectionOf (:A :B) . :x a :C .", ":x rdf:type :B", ":C owl:unionOf (:A :B) . :x a :C ."),
+        case("cls-uni", ":C owl:unionOf (:A :B) . :x a :B .", ":x rdf:type :C", ":C owl:intersectionOf (:A :B) . :x a :B ."),
+        case("cls-com", ":A owl:complementOf :B . :x a :A , :B .", "false", ":A owl:complementOf :B . :x a :A . :y a :B ."),
+        case("cls-svf1", ":R owl:someValuesFrom :D ; owl:onProperty :p . :u :p :v . :v a :D .", ":u rdf:type :R", ":R owl:someValuesFrom :D ; owl:onProperty :p . :u :p :v . :w a :D ."),
+        case("cls-svf2", ":R owl:someValuesFrom owl:Thing ; owl:onProperty :p . :u :p :v .", ":u rdf:type :R", ":R owl:someValuesFrom :D ; owl:onProperty :p . :u :p :v ."),
+        case("cls-avf", ":R owl:allValuesFrom :D ; owl:onProperty :p . :u a :R ; :p :v .", ":v rdf:type :D", ":R owl:allValuesFrom :D ; owl:onProperty :p . :u a :S ; :p :v ."),
+        case("cls-hv1", ":R owl:hasValue :v ; owl:onProperty :p . :u a :R .", ":u :p :v", ":R owl:hasValue :v ; owl:onProperty :p . :u a :S . :x :p :v ."),
+        case("cls-hv2", ":R owl:hasValue :v ; owl:onProperty :p . :u :p :v .", ":u rdf:type :R", ":R owl:hasValue :v ; owl:onProperty :p . :u :p :w . :x a :R ."),
+        case("cls-maxc1", ":R owl:maxCardinality $zero ; owl:onProperty :p . :u a :R ; :p :y .", "false", ":R owl:maxCardinality $one ; owl:onProperty :p . :u a :R ; :p :y ."),
+        case("cls-maxc2", ":R owl:maxCardinality $one ; owl:onProperty :p . :u a :R ; :p :y1 , :y2 .", ":y1 owl:sameAs :y2", ":R owl:maxCardinality $two ; owl:onProperty :p . :u a :R ; :p :y1 , :y2 ."),
+        case("cls-maxqc1", ":R owl:maxQualifiedCardinality $zero ; owl:onProperty :p ; owl:onClass :C . :u a :R ; :p :y . :y a :C .", "false", ":R owl:maxQualifiedCardinality $zero ; owl:onProperty :p ; owl:onClass :C . :u a :R ; :p :y . :y a :D ."),
+        case("cls-maxqc2", ":R owl:maxQualifiedCardinality $zero ; owl:onProperty :p ; owl:onClass owl:Thing . :u a :R ; :p :y .", "false", ":R owl:maxQualifiedCardinality $zero ; owl:onProperty :p ; owl:onClass :C . :u a :R ; :p :y ."),
+        case("cls-maxqc3", ":R owl:maxQualifiedCardinality $one ; owl:onProperty :p ; owl:onClass :C . :u a :R ; :p :y1 , :y2 . :y1 a :C . :y2 a :C .", ":y1 owl:sameAs :y2", ":R owl:maxQualifiedCardinality $one ; owl:onProperty :p ; owl:onClass :C . :u a :R ; :p :y1 , :y2 . :y1 a :C . :y2 a :D ."),
+        case("cls-maxqc4", ":R owl:maxQualifiedCardinality $one ; owl:onProperty :p ; owl:onClass owl:Thing . :u a :R ; :p :y1 , :y2 .", ":y1 owl:sameAs :y2", ":R owl:maxQualifiedCardinality $two ; owl:onProperty :p ; owl:onClass owl:Thing . :u a :R ; :p :y1 , :y2 ."),
+        case("cls-oo", ":C owl:oneOf (:a :b) .", ":b rdf:type :C", ":C owl:unionOf (:a :b) ."),
+        case("cax-sco", ":A rdfs:subClassOf :B . :x a :A .", ":x rdf:type :B", ":B rdfs:subClassOf :A . :x a :A ."),
+        case("cax-eqc1", ":A owl:equivalentClass :B . :x a :A .", ":x rdf:type :B", ":B owl:equivalentClass :A . :x a :A ."),
+        case("cax-eqc2", ":A owl:equivalentClass :B . :x a :B .", ":x rdf:type :A", ":B owl:equivalentClass :A . :x a :B ."),
+        case("cax-dw", ":A owl:disjointWith :B . :x a :A , :B .", "false", ":A owl:disjointWith :B . :x a :A . :y a :B ."),
+        case("cax-adc", "[] a owl:AllDisjointClasses ; owl:members (:A :B :C) . :x a :C , :A .", "false", "[] a owl:AllDisjointClasses ; owl:members (:A :B :C) . :x a :C . :y a :A ."),
+        case("dt-not-type", ":a :p \"abc\"^^xsd:integer .", "false", ":a :p \"12\"^^xsd:integer ."),
+        case("dt-diff+prp-fp", ":p a owl:FunctionalProperty . :a :p 1 , 2 .", "false", ":p a owl:FunctionalProperty . :a :p 1 , 1.0 , \"01\"^^xsd:byte ."),
+        case("scm-cls", ":C a owl:Class .", ":C rdfs:subClassOf owl:Thing", ":C a rdfs:Class . :D rdfs:subClassOf owl:Thing ."),
+        case("scm-cls", ":C a owl:Class .", "owl:Nothing rdfs:subClassOf :C", ":C a rdfs:Class . owl:Nothing rdfs:subClassOf :D ."),
+        case("scm-cls", ":C a owl:Class .", ":C owl:equivalentClass :C", ":C a rdfs:Class ; owl:equivalentClass :D ."),
+        case("scm-cls", ":C a owl:Class .", ":C rdfs:subClassOf :C", ":C a rdfs:Class ; rdfs:subClassOf :D ."),
+        case("scm-sco", ":A rdfs:subClassOf :B . :B rdfs:subClassOf :C .", ":A rdfs:subClassOf :C", ":A rdfs:subClassOf :B . :C rdfs:subClassOf :B ."),
+        case("scm-eqc1", ":A owl:equivalentClass :B .", ":B rdfs:subClassOf :A", ":A owl:equivalentProperty :B . :B rdfs:subClassOf :C ."),
+        case("scm-eqc1", ":A owl:equivalentClass :B .", ":A rdfs:subClassOf :B", ":A owl:equivalentProperty :B ; rdfs:subClassOf :C ."),
+        case("scm-eqc2", ":A rdfs:subClassOf :B . :B rdfs:subClassOf :A .", ":A owl:equivalentClass :B", ":A rdfs:subClassOf :B . :B rdfs:subClassOf :C ; owl:equivalentClass :C ."),
+        case("scm-op", ":p a owl:ObjectProperty .", ":p rdfs:subPropertyOf :p", ":p a owl:AnnotationProperty ; rdfs:subPropertyOf :q ."),
+        case("scm-op", ":p a owl:ObjectProperty .", ":p owl:equivalentProperty :p", ":p a owl:AnnotationProperty ; owl:equivalentProperty :q ."),
+        case("scm-dp", ":p a owl:DatatypeProperty .", ":p rdfs:subPropertyOf :p", ":p a owl:AnnotationProperty ; rdfs:subPropertyOf :q ."),
+        case("scm-dp", ":p a owl:DatatypeProperty .", ":p owl:equivalentProperty :p", ":p a owl:AnnotationProperty ; owl:equivalentProperty :q ."),
+        case("scm-spo", ":p rdfs:subPropertyOf :q . :q rdfs:subPropertyOf :r .", ":p rdfs:subPropertyOf :r", ":p rdfs:subPropertyOf :q . :r rdfs:subPropertyOf :q ."),
+        case("scm-eqp1", ":p owl:equivalentProperty :q .", ":q rdfs:subPropertyOf :p", ":p owl:equivalentClass :q . :q rdfs:subPropertyOf :r ."),
+        case("scm-eqp1", ":p owl:equivalentProperty :q .", ":p rdfs:subPropertyOf :q", ":p owl:equivalentClass :q ; rdfs:subPropertyOf :r ."),
+        case("scm-eqp2", ":p rdfs:subPropertyOf :q . :q rdfs:subPropertyOf :p .", ":p owl:equivalentProperty :q", ":p rdfs:subPropertyOf :q . :q rdfs:subPropertyOf :r ; owl:equivalentProperty :r ."),
+        case("scm-dom1", ":p rdfs:domain :A . :A rdfs:subClassOf :B .", ":p rdfs:domain :B", ":p rdfs:domain :A . :B rdfs:subClassOf :A ."),
+        case("scm-dom2", ":q rdfs:domain :A . :p rdfs:subPropertyOf :q .", ":p rdfs:domain :A", ":q rdfs:domain :A ; rdfs:subPropertyOf :p ."),
+        case("scm-rng1", ":p rdfs:range :A . :A rdfs:subClassOf :B .", ":p rdfs:range :B", ":p rdfs:range :A . :B rdfs:subClassOf :A ."),
+        case("scm-rng2", ":q rdfs:range :A . :p rdfs:subPropertyOf :q .", ":p rdfs:range :A", ":q rdfs:range :A ; rdfs:subPropertyOf :p ."),
+        case("scm-hv", ":C1 owl:hasValue :i ; owl:onProperty :p1 . :C2 owl:hasValue :i ; owl:onProperty :p2 . :p1 rdfs:subPropertyOf :p2 .", ":C1 rdfs:subClassOf :C2", ":C1 owl:hasValue :i ; owl:onProperty :p1 . :C2 owl:hasValue :j ; owl:onProperty :p2 . :p1 rdfs:subPropertyOf :p2 . :j rdfs:subClassOf :C2 ."),
+        case("scm-svf1", ":C1 owl:someValuesFrom :Y1 ; owl:onProperty :p . :C2 owl:someValuesFrom :Y2 ; owl:onProperty :p . :Y1 rdfs:subClassOf :Y2 .", ":C1 rdfs:subClassOf :C2", ":C1 owl:someValuesFrom :Y1 ; owl:onProperty :p . :C2 owl:someValuesFrom :Y2 ; owl:onProperty :q . :Y1 rdfs:subClassOf :Y2 . :q rdfs:subClassOf :C2 ."),
+        case("scm-svf2", ":C1 owl:someValuesFrom :Y ; owl:onProperty :p1 . :C2 owl:someValuesFrom :Y ; owl:onProperty :p2 . :p1 rdfs:subPropertyOf :p2 .", ":C1 rdfs:subClassOf :C2", ":C1 owl:someValuesFrom :Y ; owl:onProperty :p1 . :C2 owl:someValuesFrom :Z ; owl:onProperty :p2 . :p1 rdfs:subPropertyOf :p2 . :Z rdfs:subClassOf :C2 ."),
+        case("scm-avf1", ":C1 owl:allValuesFrom :Y1 ; owl:onProperty :p . :C2 owl:allValuesFrom :Y2 ; owl:onProperty :p . :Y1 rdfs:subClassOf :Y2 .", ":C1 rdfs:subClassOf :C2", ":C1 owl:allValuesFrom :Y1 ; owl:onProperty :p . :C2 owl:allValuesFrom :Y2 ; owl:onProperty :q . :Y1 rdfs:subClassOf :Y2 . :q rdfs:subClassOf :C2 ."),
+        case("scm-avf2", ":C1 owl:allValuesFrom :Y ; owl:onProperty :p1 . :C2 owl:allValuesFrom :Y ; owl:onProperty :p2 . :p1 rdfs:subPropertyOf :p2 .", ":C2 rdfs:subClassOf :C1", ":C1 owl:allValuesFrom :Y ; owl:onProperty :p1 . :C2 owl:allValuesFrom :Y ; owl:onProperty :p2 . :p2 rdfs:subPropertyOf :p1 . :C1 rdfs:subClassOf :C3 ."),
+        case("scm-int", ":C owl:intersectionOf (:A :B) .", ":C rdfs:subClassOf :B", ":C owl:unionOf (:A :B) ; rdfs:subClassOf :D ."),
+        case("scm-uni", ":C owl:unionOf (:A :B) .", ":A rdfs:subClassOf :C", ":C owl:intersectionOf (:A :B) . :A rdfs:subClassOf :D ."),
+    ]
+}
+
+test "each rule fires on its premises and not on a near miss" {
+    let wrong: Vec<str> = []
+    for c in rule_cases() {
+        let want = if c.expected == "false" { "clash" } else { "inferred" }
+        let fired = outcome(c.rule, c.data, c.expected)
+        if fired != want { wrong.push("${c.rule}: $fired on its premises") }
+        let near = outcome(c.rule, c.near, c.expected)
+        if near != "nothing" { wrong.push("${c.rule}: $near on the near miss") }
+    }
+    assert std.text.join(wrong, "\n") == ""
+}
+
+test "every rule of the table has a case, and every rule parses" {
+    let covered: Set<str> = Set.new()
+    for c in rule_cases() {
+        for name in std.text.split(c.rule, "+") { let _ = covered.insert(name.clone()) }
+    }
+    let d = rdf.Dictionary.new()
+    let missing: Vec<str> = []
+    let names: Set<str> = Set.new()
+    for text in rule_texts() {
+        let name = try { parse_rule(text, mut d)?.name } catch {
+            RuleError { msg } => "unreadable: $msg",
+        }
+        if !covered.contains_str(name) { missing.push(name.clone()) }
+        assert names.insert(name)
+    }
+    assert std.text.join(missing, " ") == ""
+    assert rule_texts().len() == 57
+    // The rules made from lists, the group checks and the datatype checks.
+    for name in ["eq-diff2", "eq-diff3", "prp-spo2", "prp-adp", "prp-key", "cls-int1", "cls-int2", "cls-uni", "cls-oo", "cax-adc", "scm-int", "scm-uni", "dt-not-type", "dt-diff"] {
+        assert covered.contains_str(name)
+    }
+}
+
+test "the triples the rules state outright are added, unless switched off" {
+    let st = load("")
+    let report = try { materialize(mut st, Options { explain: true })? } catch {
+        RuleError { .. } => Report { proof_of: Map.new() },
+        TooLarge { .. } => Report { proof_of: Map.new() },
+    }
+    let expected: Vec<(str, str)> = [
+        ("prp-ap", "rdfs:label rdf:type owl:AnnotationProperty"),
+        ("prp-ap", "owl:incompatibleWith rdf:type owl:AnnotationProperty"),
+        ("cls-thing", "owl:Thing rdf:type owl:Class"),
+        ("cls-nothing1", "owl:Nothing rdf:type owl:Class"),
+        ("dt-type1", "xsd:integer rdf:type rdfs:Datatype"),
+        ("dt-type1", "xsd:dateTimeStamp rdf:type rdfs:Datatype"),
+        ("dt-type1", "rdf:PlainLiteral rdf:type rdfs:Datatype"),
+        ("scm-cls", "owl:Nothing rdfs:subClassOf owl:Thing"),
+    ]
+    for (rule, text) in expected {
+        let t = triple_of(st, text)
+        assert t.s != 0
+        assert holds(st, t)
+        assert (report.why(t) ?? Derivation { rule: "", premises: [] }).rule == rule
+    }
+    assert report.consistent()
+    // 9 annotation properties, 2 classes, 32 datatypes, and what scm-cls adds for owl:Thing
+    // (3 triples) and for owl:Nothing (2 more).
+    assert report.inferred == 9 + 2 + 32 + 5
+    let bare = load("")
+    let none = try { materialize(mut bare, Options { axioms: false })? } catch {
+        RuleError { .. } => Report { proof_of: Map.new(), inferred: 99 },
+        TooLarge { .. } => Report { proof_of: Map.new(), inferred: 99 },
+    }
+    assert none.inferred == 0
+    assert bare.is_empty()
+}
+
+/// A rule as its name and sizes, or why it was refused.
+priv fn message(text: str) -> str {
+    let d = rdf.Dictionary.new()
+    try {
+        let r = parse_rule(text, mut d)?
+        "${r.name} ${r.body.len()} ${r.head.len()} ${r.vars} ${r.guards.len()} ${r.contradiction}"
+    } catch {
+        RuleError { msg } => msg,
+    }
+}
+
+test "rules are read from text and bad ones are refused" {
+    assert message("r: ?x <http://e/p> ?y . ?y <http://e/p> ?z -> ?x <http://e/q> ?z") == "r 2 1 3 0 false"
+    assert message("r: ?x rdf:type owl:Nothing -> false") == "r 1 0 1 0 true"
+    assert message("r: ?x owl:maxCardinality ?n -> ?x rdf:type owl:Thing where ?n = 1") == "r 1 1 2 1 false"
+    assert message("") == "a rule starts with its name and a colon"
+    assert message("?x ?p ?y -> ?y ?p ?x") == "a rule starts with its name and a colon"
+    assert message("r: ?x ?p ?y") == "rule r has no ->"
+    assert message("r: -> ?x ?p ?y") == "rule r has no body"
+    assert message("r: ?x ?p ?y ->") == "rule r has no head"
+    assert message("r: ?x ?p -> ?x ?p ?x") == "a pattern needs a subject, a predicate and an object"
+    assert message("r: ?x ?p ?y ?z ?p ?y -> false") == "patterns are separated by a full stop"
+    assert message("r: ?x ?p ?y . -> false") == "a pattern is missing after the full stop"
+    assert message("r: ?x ?p ?y -> ?x ?p ?z") == "rule r uses a variable in its head that its body does not bind"
+    assert message("r: ?x foaf:knows ?y -> false") == "unknown name foaf:knows in a rule"
+    assert message("r: ?x ?p ?y -> false where ?y = many") == "rule r: a condition compares with a small whole number"
+    assert message("r: ?x ?p ?y -> false where ?z = 1") == "rule r: a condition is on a variable the body does not bind"
+    assert message("r: ? ?p ?y -> false") == "a variable needs a name"
+}
+
+/// Reasons over the store without the triples the rules state outright. A failure shows as
+/// a report of 99 skipped lists, which no test expects.
+priv fn reasoned(mut st: rdf.store.Store, options: Options) -> Report {
+    try { materialize(mut st, options)? } catch {
+        RuleError { msg } => Report { proof_of: Map.new(), skipped: Vec.filled(99, msg) },
+        TooLarge { .. } => Report { proof_of: Map.new(), skipped: Vec.filled(99, "too large") },
+    }
+}
+
+test "equality spreads to every statement, and a thing equals itself only when it equals another" {
+    let st = load(":a owl:sameAs :b . :b owl:sameAs :c . :a :p :x . :y :q :c . :c a :C . :p a owl:FunctionalProperty . :a :p :x2 . :m :p :v . :v :q :v .")
+    let report = reasoned(mut st, Options { axioms: false })
+    assert report.consistent() && report.skipped.len() == 0
+    for text in [":c owl:sameAs :a", ":b :p :x", ":c :p :x", ":y :q :a", ":y :q :b", ":a rdf:type :C", ":x owl:sameAs :x2", ":x2 owl:sameAs :x", ":b :p :x2", ":a owl:sameAs :a", ":x2 owl:sameAs :x2"] {
+        let t = triple_of(st, text)
+        assert t.s != 0 && holds(st, t)
+    }
+    let same = st.dict.find_iri("${OWL}sameAs") ?? rdf.DEFAULT_GRAPH
+    let equalities: u64 = 0
+    for _ in st.matching(rdf.store.Pattern { p: .Some(same) }) { equalities += 1 }
+    // a, b and c in every pairing, and x with x2. Nothing for :v, :m or :y, which equal
+    // nothing else, although :v is the one value of a functional property.
+    assert equalities == 9 + 4
+    for text in [":v owl:sameAs :v", ":m owl:sameAs :m", ":y owl:sameAs :y", ":p owl:sameAs :p"] {
+        let t = triple_of(st, text)
+        assert t.s == 0 || !holds(st, t)
+    }
+}
+
+test "what RDF cannot state is not inferred" {
+    // The range of :p would type a literal, and the inverse would make it a subject.
+    let st = load(":p rdfs:range :C ; owl:inverseOf :q . :a :p 5 . :a :p :b . _:n owl:sameAs :p . :b owl:sameAs 7 .")
+    let report = reasoned(mut st, Options { axioms: false })
+    assert report.consistent() && report.skipped.len() == 0
+    assert holds(st, triple_of(st, ":b rdf:type :C"))
+    assert holds(st, triple_of(st, ":b :q :a"))
+    let seen: u64 = 0
+    for q in st.matching(rdf.store.Pattern {}) {
+        seen += 1
+        assert !st.dict.is_literal(q.s)
+        assert st.dict.is_iri(q.p)
+    }
+    assert seen > 6
+}
+
+test "a contradiction comes with the statements that make it" {
+    let st = load(":Cat rdfs:subClassOf :Animal . :Animal owl:disjointWith :Plant . :tom a :Cat , :Plant .")
+    let report = reasoned(mut st, Options { axioms: false, explain: true })
+    assert !report.consistent()
+    assert report.clashes.len() == 1
+    assert report.clashes[0].rule == "cax-dw"
+    let premises = report.clashes[0].premises.clone()
+    assert premises.len() == 3
+    assert premises.contains(triple_of(st, ":Animal owl:disjointWith :Plant"))
+    assert premises.contains(triple_of(st, ":tom rdf:type :Animal"))
+    assert premises.contains(triple_of(st, ":tom rdf:type :Plant"))
+    // The inferred premise has a record of its own, back to what was stated.
+    let step = report.why(triple_of(st, ":tom rdf:type :Animal")) ?? Derivation { rule: "none", premises: [] }
+    assert step.rule == "cax-sco"
+    assert step.premises.contains(triple_of(st, ":Cat rdfs:subClassOf :Animal"))
+    assert step.premises.contains(triple_of(st, ":tom rdf:type :Cat"))
+    assert report.why(triple_of(st, ":tom rdf:type :Cat")) is .None
+    // The data stays as it was, and everything inferred is in its own graph.
+    let g = st.dict.find_iri(INFERRED_GRAPH) ?? rdf.DEFAULT_GRAPH
+    assert st.graphs().len() == 1 && st.graphs()[0] == g
+    assert st.count_up_to(rdf.store.Pattern { g: .Some(rdf.DEFAULT_GRAPH) }, 100) == 4
+}
+
+test "a rule of the caller's own runs with the built-in ones" {
+    let st = load(":a :parent :b . :b :parent :c . :c a :Person .")
+    let rules: Vec<str> = ["grand: ?x <http://e/parent> ?y . ?y <http://e/parent> ?z -> ?x <http://e/grandparent> ?z", "no-self: ?x <http://e/parent> ?x -> false"]
+    let report = reasoned(mut st, Options { axioms: false, rules, explain: true })
+    assert report.consistent() && report.skipped.len() == 0
+    let t = triple_of(st, ":a :grandparent :c")
+    assert t.s != 0 && holds(st, t)
+    assert (report.why(t) ?? Derivation { rule: "", premises: [] }).rule == "grand"
+    let bad = load(":a :parent :a .")
+    let broken = reasoned(mut bad, Options { rules: ["no-self: ?x <http://e/parent> ?x -> false"] })
+    assert broken.clashes.len() == 1 && broken.clashes[0].rule == "no-self"
+    // With only one built-in rule switched on, the caller's rule still runs.
+    let alone = load(":a :parent :a .")
+    let narrowed = reasoned(mut alone, Options { rules: ["no-self: ?x <http://e/parent> ?x -> false"], only: ["cax-sco"] })
+    assert narrowed.clashes.len() == 1 && narrowed.inferred == 0
+    let refused = reasoned(mut bad, Options { rules: ["nonsense"] })
+    assert refused.skipped.len() == 99 && refused.skipped[0] == "a rule starts with its name and a colon"
+}
+
+test "lists the engine cannot use are reported or skipped, never a trap" {
+    // A list that loops, one with no end, two too long for a rule, and two with a member twice.
+    let long: str = ""
+    for i in 0..40u64 { long.push(" :P$i") }
+    let st = load(":Loop owl:intersectionOf :l1 . :l1 rdf:first :A ; rdf:rest :l1 . :Open owl:unionOf :o1 . :o1 rdf:first :A . :Long owl:propertyChainAxiom ($long) . :Big owl:intersectionOf ($long) . :x a :Big . [] a owl:AllDifferent ; owl:members (:a :b :a) . [] a owl:AllDisjointClasses ; owl:members (:K :K) . :k a :K .")
+    let report = reasoned(mut st, Options { axioms: false })
+    let skipped = std.text.join(report.skipped, "\n")
+    assert skipped.contains("prp-spo2: a chain of 40 properties is longer than 28")
+    assert skipped.contains("cls-int1: a list of 40 classes is longer than 28")
+    assert report.skipped.len() == 2
+    // The parts of a long intersection that need no long rule still hold.
+    assert holds(st, triple_of(st, ":x rdf:type :P39"))
+    assert holds(st, triple_of(st, ":Big rdfs:subClassOf :P0"))
+    let rules: Vec<str> = []
+    for c in report.clashes { rules.push(c.rule.clone()) }
+    rules.sort_by { a, b => std.text.cmp(a, b) }
+    assert std.text.join(rules, " ") == "cax-adc eq-diff2"
+}

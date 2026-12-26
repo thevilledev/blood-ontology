@@ -176,25 +176,6 @@ priv fn context_of(n: XNode, outer: Context) -> Context {
     cx
 }
 
-/// True when a character may start an XML name.
-priv fn is_name_start_char(c: u32) -> bool {
-    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || (c >= 0xC0 && c <= 0xD6) || (c >= 0xD8 && c <= 0xF6) || (c >= 0xF8 && c <= 0x2FF) || (c >= 0x370 && c <= 0x37D) || (c >= 0x37F && c <= 0x1FFF) || c == 0x200C || c == 0x200D || (c >= 0x2070 && c <= 0x218F) || (c >= 0x2C00 && c <= 0x2FEF) || (c >= 0x3001 && c <= 0xD7FF) || (c >= 0xF900 && c <= 0xFDCF) || (c >= 0xFDF0 && c <= 0xFFFD) || (c >= 0x10000 && c <= 0xEFFFF)
-}
-
-/// True for an XML name without a colon.
-priv fn is_ncname(text: str) -> bool {
-    if text.len() == 0 { return false }
-    let at: u64 = 0
-    while at < text.len() {
-        let d = std.text.decode_char(text, at)
-        let c: u32 = d.c
-        let later = (c >= '0' && c <= '9') || c == '-' || c == '.' || c == 0xB7 || (c >= 0x300 && c <= 0x36F) || c == 0x203F || c == 0x2040
-        if !is_name_start_char(c) && !(later && at > 0) { return false }
-        at += d.len
-    }
-    true
-}
-
 /// Appends character data with the characters canonical XML escapes. `attribute` selects the
 /// rules for an attribute value.
 priv fn push_canonical_text(mut out: str, text: str, attribute: bool) {
@@ -310,7 +291,7 @@ priv fn xml_emit(mut ds: rdf.Dataset, s: rdf.TermId, p: str, o: rdf.TermId) {
 
 /// The IRI an `rdf:ID` names. Using the same one twice is an error.
 priv fn id_iri(text: str, n: XNode, mut x: RdfXml, cx: Context, id: str) -> str fails { SyntaxError } {
-    if !is_ncname(id) { fail error_at(text, n.at, "rdf:ID is not an XML name") }
+    if !rdf.is_ncname(id) { fail error_at(text, n.at, "rdf:ID is not an XML name") }
     let value = iri.resolve(cx.base, "#$id")
     if !x.ids.insert(value.clone()) { fail error_at(text, n.at, "the same rdf:ID is used twice") }
     value
@@ -361,7 +342,7 @@ priv fn node_element(text: str, nodes: [XNode], i: u64, mut ds: rdf.Dataset, mut
     if id is .Some(value) {
         s = ds.dict.iri(id_iri(text, n, mut x, cx, value)?)
     } else if node_id is .Some(label) {
-        if !is_ncname(label) { fail error_at(text, n.at, "rdf:nodeID is not an XML name") }
+        if !rdf.is_ncname(label) { fail error_at(text, n.at, "rdf:nodeID is not an XML name") }
         s = x.scope.node(mut ds.dict, label)
     } else if about is .Some(value) {
         s = ds.dict.iri(iri.resolve(cx.base, value))
@@ -444,7 +425,7 @@ priv fn property_element(text: str, nodes: [XNode], i: u64, mut ds: rdf.Dataset,
         if resource is .Some(value) {
             o = ds.dict.iri(iri.resolve(cx.base, value))
         } else if node_id is .Some(label) {
-            if !is_ncname(label) { fail error_at(text, n.at, "rdf:nodeID is not an XML name") }
+            if !rdf.is_ncname(label) { fail error_at(text, n.at, "rdf:nodeID is not an XML name") }
             o = x.scope.node(mut ds.dict, label)
         }
         property_attributes(text, n, mut ds, cx, o)?

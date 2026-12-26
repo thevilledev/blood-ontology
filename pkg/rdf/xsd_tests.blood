@@ -1,0 +1,182 @@
+namespace rdf
+
+priv fn check(local: str, lexical: str) -> Validity { check_lexical("${vocab.XSD}$local", lexical) }
+
+priv fn key(local: str, lexical: str) -> str { value_key("${vocab.XSD}$local", lexical, "") ?? "none" }
+
+test "integers are checked against the range of their datatype" {
+    assert check("integer", "0") == .Valid
+    assert check("integer", "-00012345678901234567890123456789") == .Valid
+    assert check("integer", "+7") == .Valid
+    assert check("integer", "") == .Invalid
+    assert check("integer", "+") == .Invalid
+    assert check("integer", "1.0") == .Invalid
+    assert check("integer", " 1") == .Invalid
+    assert check("integer", "1e3") == .Invalid
+    assert check("nonNegativeInteger", "-0") == .Valid
+    assert check("nonNegativeInteger", "-1") == .Invalid
+    assert check("positiveInteger", "0") == .Invalid
+    assert check("positiveInteger", "1") == .Valid
+    assert check("nonPositiveInteger", "0") == .Valid
+    assert check("nonPositiveInteger", "1") == .Invalid
+    assert check("negativeInteger", "-1") == .Valid
+    assert check("negativeInteger", "0") == .Invalid
+    assert check("byte", "127") == .Valid
+    assert check("byte", "128") == .Invalid
+    assert check("byte", "-128") == .Valid
+    assert check("byte", "-129") == .Invalid
+    assert check("short", "-32768") == .Valid
+    assert check("short", "32768") == .Invalid
+    assert check("int", "2147483647") == .Valid
+    assert check("int", "2147483648") == .Invalid
+    assert check("int", "-2147483649") == .Invalid
+    assert check("long", "9223372036854775807") == .Valid
+    assert check("long", "9223372036854775808") == .Invalid
+    assert check("long", "-9223372036854775808") == .Valid
+    assert check("long", "-9223372036854775809") == .Invalid
+    assert check("unsignedByte", "255") == .Valid
+    assert check("unsignedByte", "256") == .Invalid
+    assert check("unsignedByte", "-1") == .Invalid
+    assert check("unsignedShort", "65536") == .Invalid
+    assert check("unsignedInt", "4294967295") == .Valid
+    assert check("unsignedInt", "4294967296") == .Invalid
+    assert check("unsignedLong", "18446744073709551615") == .Valid
+    assert check("unsignedLong", "18446744073709551616") == .Invalid
+    assert check("unsignedLong", "000000000000000000000000000001") == .Valid
+}
+
+test "decimals, floats and booleans are checked" {
+    assert check("decimal", "1.") == .Valid
+    assert check("decimal", ".5") == .Valid
+    assert check("decimal", "-0.0") == .Valid
+    assert check("decimal", ".") == .Invalid
+    assert check("decimal", "1e0") == .Invalid
+    assert check("decimal", "1.2.3") == .Invalid
+    assert check("double", "1") == .Valid
+    assert check("double", "-1.5E-3") == .Valid
+    assert check("double", ".5e+10") == .Valid
+    assert check("double", "INF") == .Valid
+    assert check("double", "-INF") == .Valid
+    assert check("double", "NaN") == .Valid
+    assert check("double", "inf") == .Invalid
+    assert check("double", "1e") == .Invalid
+    assert check("double", "e1") == .Invalid
+    assert check("double", "1.5f") == .Invalid
+    assert check("float", "3.25") == .Valid
+    assert check("float", "0x10") == .Invalid
+    assert check("boolean", "true") == .Valid
+    assert check("boolean", "0") == .Valid
+    assert check("boolean", "TRUE") == .Invalid
+    assert check("boolean", "yes") == .Invalid
+}
+
+test "strings, names and binaries are checked" {
+    assert check("string", "any\ttext\n") == .Valid
+    assert check("normalizedString", "a  b ") == .Valid
+    assert check("normalizedString", "a\tb") == .Invalid
+    assert check("token", "a b") == .Valid
+    assert check("token", "a  b") == .Invalid
+    assert check("token", " a") == .Invalid
+    assert check("language", "en-GB") == .Valid
+    assert check("language", "x-private1") == .Valid
+    assert check("language", "1en") == .Invalid
+    assert check("language", "en-") == .Invalid
+    assert check("language", "abcdefghi") == .Invalid
+    assert check("Name", "a:b") == .Valid
+    assert check("Name", "1a") == .Invalid
+    assert check("NCName", "a-b.c") == .Valid
+    assert check("NCName", "a:b") == .Invalid
+    assert check("NCName", "") == .Invalid
+    assert check("NMTOKEN", "1-a") == .Valid
+    assert check("NMTOKEN", "a b") == .Invalid
+    assert check("anyURI", "not really a uri") == .Valid
+    assert check("hexBinary", "") == .Valid
+    assert check("hexBinary", "0aFF") == .Valid
+    assert check("hexBinary", "0aF") == .Invalid
+    assert check("hexBinary", "0g") == .Invalid
+    assert check("base64Binary", "") == .Valid
+    assert check("base64Binary", "TWFu") == .Valid
+    assert check("base64Binary", "TWE=") == .Valid
+    assert check("base64Binary", "TQ==") == .Valid
+    assert check("base64Binary", "TW Fu") == .Valid
+    assert check("base64Binary", "TWF") == .Invalid
+    assert check("base64Binary", "TR==") == .Invalid
+    assert check("base64Binary", "T=Fu") == .Invalid
+    assert check("base64Binary", "TW*u") == .Invalid
+}
+
+test "date-times are checked field by field" {
+    assert check("dateTime", "2024-02-29T23:59:59") == .Valid
+    assert check("dateTime", "2023-02-29T00:00:00") == .Invalid
+    assert check("dateTime", "1900-02-29T00:00:00") == .Invalid
+    assert check("dateTime", "2000-02-29T00:00:00Z") == .Valid
+    assert check("dateTime", "2024-13-01T00:00:00") == .Invalid
+    assert check("dateTime", "2024-04-31T00:00:00") == .Invalid
+    assert check("dateTime", "2024-01-01T24:00:00") == .Valid
+    assert check("dateTime", "2024-01-01T24:00:01") == .Invalid
+    assert check("dateTime", "2024-01-01T12:60:00") == .Invalid
+    assert check("dateTime", "2024-01-01T12:00:00.5+14:00") == .Valid
+    assert check("dateTime", "2024-01-01T12:00:00+14:01") == .Invalid
+    assert check("dateTime", "2024-01-01T12:00:00.") == .Invalid
+    assert check("dateTime", "-0044-03-15T12:00:00Z") == .Valid
+    assert check("dateTime", "02024-01-01T00:00:00") == .Invalid
+    assert check("dateTime", "24-01-01T00:00:00") == .Invalid
+    assert check("dateTime", "2024-01-01") == .Invalid
+    assert check("dateTime", "2024-01-01T00:00:00z") == .Invalid
+    assert check("dateTimeStamp", "2024-01-01T00:00:00Z") == .Valid
+    assert check("dateTimeStamp", "2024-01-01T00:00:00") == .Invalid
+}
+
+test "datatypes outside OWL 2 RL are not judged" {
+    assert check("date", "not a date") == .Unknown
+    assert check_lexical("http://example.org/mine", "x") == .Unknown
+    assert check_lexical("${vocab.RDF}XMLLiteral", "<a>") == .Unknown
+    assert check_lexical(vocab.RDF_LANG_STRING, "x") == .Valid
+    assert key("date", "2024-01-01") == "none"
+    assert key("integer", "one") == "none"
+}
+
+test "literals with the same value share a key and others do not" {
+    assert key("integer", "1") == key("decimal", "1.0")
+    assert key("integer", "+001") == key("unsignedByte", "1")
+    assert key("integer", "-0") == key("decimal", "0.000")
+    assert key("decimal", "-.50") == key("decimal", "-0.5")
+    assert key("integer", "1") != key("integer", "-1")
+    assert key("integer", "1") != key("double", "1")
+    assert key("double", "1") != key("float", "1")
+    assert key("double", "1.0") == key("double", "10e-1")
+    assert key("double", "0") != key("double", "-0")
+    assert key("double", "+INF") == key("double", "INF")
+    assert key("double", "NaN") == key("double", "NaN")
+    assert key("float", "0.1") == key("float", "0.10000000149")
+    assert key("double", "0.1") != key("double", "0.10000000149")
+    assert key("boolean", "1") == key("boolean", "true")
+    assert key("boolean", "0") != key("boolean", "true")
+    assert key("string", "a") == key("token", "a")
+    assert key("string", "a") != key("anyURI", "a")
+    assert key("string", "1") != key("integer", "1")
+    assert key("hexBinary", "ff") == key("hexBinary", "FF")
+    assert key("hexBinary", "4d") != key("base64Binary", "TQ==")
+    assert key("base64Binary", "TW Fu") == key("base64Binary", "TWFu")
+    assert key("dateTime", "2024-01-01T12:00:00Z") == key("dateTime", "2024-01-01T13:00:00+01:00")
+    assert key("dateTime", "2024-01-01T12:00:00Z") == key("dateTimeStamp", "2024-01-01T07:00:00.000-05:00")
+    assert key("dateTime", "2024-01-01T24:00:00") == key("dateTime", "2024-01-02T00:00:00")
+    assert key("dateTime", "2024-01-01T12:00:00") != key("dateTime", "2024-01-01T12:00:00Z")
+    assert key("dateTime", "2024-01-01T12:00:00.5Z") != key("dateTime", "2024-01-01T12:00:00Z")
+    assert key("dateTime", "1969-12-31T23:59:59Z") != key("dateTime", "1970-01-01T00:00:00Z")
+    assert value_key(vocab.RDF_LANG_STRING, "a", "en") != value_key(vocab.RDF_LANG_STRING, "a", "fr")
+    assert value_key(vocab.RDF_LANG_STRING, "a", "en") != value_key(vocab.XSD_STRING, "a", "")
+}
+
+test "any text is judged without a trap" (seed: u64, mut random: std.Tape) {
+    let locals: Vec<str> = ["integer", "byte", "unsignedLong", "decimal", "double", "float", "boolean", "token", "language", "NCName", "hexBinary", "base64Binary", "dateTime", "dateTimeStamp", "date"]
+    let pieces: Vec<str> = ["0", "1", "9", "-", "+", ".", "e", "E", "INF", "NaN", "T", "Z", ":", "=", "A", "f", " ", "\t", "2024-02-29", "12:00:00", "é", "99999999999999999999"]
+    let text: str = ""
+    let count = random.pick(12)
+    for _ in 0..count { text.push(pieces[random.pick(pieces.len())]) }
+    let local = locals[random.pick(locals.len())]
+    let verdict = check(local, text)
+    // A value is compared only when its form is valid.
+    if key(local, text) != "none" { assert verdict == .Valid }
+    if verdict == .Invalid { assert key(local, text) == "none" }
+}

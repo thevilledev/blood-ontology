@@ -1,0 +1,428 @@
+/// The datatypes of OWL 2 RL: which lexical forms belong to each, and when two literals
+/// denote the same value.
+namespace rdf
+
+/// Whether a lexical form belongs to a datatype.
+@derive(Copy, Eq, Show)
+pub enum Validity {
+    Valid
+    Invalid
+    /// The datatype is not one this module knows, or it is not checked.
+    Unknown
+}
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// The index after the run of digits that starts at `from`.
+priv fn digits_end(s: str, from: u64) -> u64 {
+    let at = from
+    while at < s.len() && is_digit(s.byte(at)) { at += 1 }
+    at
+}
+
+priv fn xml_name_start_char(c: u32) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || (c >= 0xC0 && c <= 0xD6) || (c >= 0xD8 && c <= 0xF6) || (c >= 0xF8 && c <= 0x2FF) || (c >= 0x370 && c <= 0x37D) || (c >= 0x37F && c <= 0x1FFF) || c == 0x200C || c == 0x200D || (c >= 0x2070 && c <= 0x218F) || (c >= 0x2C00 && c <= 0x2FEF) || (c >= 0x3001 && c <= 0xD7FF) || (c >= 0xF900 && c <= 0xFDCF) || (c >= 0xFDF0 && c <= 0xFFFD) || (c >= 0x10000 && c <= 0xEFFFF)
+}
+
+priv fn xml_name_char(c: u32) -> bool {
+    xml_name_start_char(c) || (c >= '0' && c <= '9') || c == '-' || c == '.' || c == 0xB7 || (c >= 0x300 && c <= 0x36F) || c == 0x203F || c == 0x2040
+}
+
+/// True when every character is an XML name character, the first a name start character
+/// when `start`, with a colon allowed only when `colons`.
+priv fn xml_name_like(text: str, start: bool, colons: bool) -> bool {
+    if text.len() == 0 { return false }
+    let at: u64 = 0
+    while at < text.len() {
+        let d = std.text.decode_char(text, at)
+        let c: u32 = d.c
+        let colon = c == ':'
+        if colon && !colons { return false }
+        let ok = if at == 0 && start { xml_name_start_char(c) || colon } else { xml_name_char(c) || colon }
+        if !ok { return false }
+        at += d.len
+    }
+    true
+}
+
+/// True for an XML name without a colon.
+pub fn is_ncname(text: str) -> bool { xml_name_like(text, true, false) }
+
+/// True for an XML name.
+pub fn is_xml_name(text: str) -> bool { xml_name_like(text, true, true) }
+
+/// True for an XML name token: name characters in any order.
+pub fn is_nmtoken(text: str) -> bool { xml_name_like(text, false, true) }
+
+/// An integer's sign and its digits without leading zeros, or `.None` when the text is not
+/// an integer. Zero is never negative.
+priv fn integer_parts(s: str) -> Option<(bool, str)> {
+    let at: u64 = 0
+    let negative = false
+    if s.len() > 0 && (s.byte(0) == '+' || s.byte(0) == '-') {
+        negative = s.byte(0) == '-'
+        at = 1
+    }
+    if at >= s.len() || digits_end(s, at) != s.len() { return .None }
+    while at + 1 < s.len() && s.byte(at) == '0' { at += 1 }
+    let magnitude: str = s[at..].clone()
+    if magnitude == "0" { negative = false }
+    .Some((negative, magnitude))
+}
+
+/// Orders two integers given as sign and magnitude.
+priv fn compare_integers(a_negative: bool, a: str, b_negative: bool, b: str) -> std.Ordering {
+    if a_negative != b_negative { return if a_negative { .Less } else { .Greater } }
+    let by_size: std.Ordering = if a.len() != b.len() {
+        if a.len() < b.len() { .Less } else { .Greater }
+    } else {
+        std.text.cmp(a, b)
+    }
+    if !a_negative { return by_size }
+    match by_size {
+        .Less => .Greater,
+        .Greater => .Less,
+        .Equal => .Equal,
+    }
+}
+
+/// True when the integer lies in `low..=high`; an empty bound is no bound. Bounds are
+/// written as a canonical integer with an optional `-`.
+priv fn integer_within(negative: bool, magnitude: str, low: str, high: str) -> bool {
+    if low.len() > 0 {
+        let low_negative = low.byte(0) == '-'
+        let low_digits: str = if low_negative { low[1..].clone() } else { low.clone() }
+        if compare_integers(negative, magnitude, low_negative, low_digits) == .Less { return false }
+    }
+    if high.len() > 0 {
+        let high_negative = high.byte(0) == '-'
+        let high_digits: str = if high_negative { high[1..].clone() } else { high.clone() }
+        if compare_integers(negative, magnitude, high_negative, high_digits) == .Greater { return false }
+    }
+    true
+}
+
+/// The bounds of an integer datatype by local name, or `.None` for any other name.
+priv fn integer_bounds(local: str) -> Option<(str, str)> {
+    if local == "integer" { return .Some(("", "")) }
+    if local == "nonNegativeInteger" { return .Some(("0", "")) }
+    if local == "positiveInteger" { return .Some(("1", "")) }
+    if local == "nonPositiveInteger" { return .Some(("", "0")) }
+    if local == "negativeInteger" { return .Some(("", "-1")) }
+    if local == "long" { return .Some(("-9223372036854775808", "9223372036854775807")) }
+    if local == "int" { return .Some(("-2147483648", "2147483647")) }
+    if local == "short" { return .Some(("-32768", "32767")) }
+    if local == "byte" { return .Some(("-128", "127")) }
+    if local == "unsignedLong" { return .Some(("0", "18446744073709551615")) }
+    if local == "unsignedInt" { return .Some(("0", "4294967295")) }
+    if local == "unsignedShort" { return .Some(("0", "65535")) }
+    if local == "unsignedByte" { return .Some(("0", "255")) }
+    .None
+}
+
+/// A decimal in canonical form: no sign for zero, no leading zeros, no trailing zeros in the
+/// fraction and no fraction point without a fraction. `.None` when the text is no decimal.
+priv fn canonical_decimal(s: str) -> Option<str> {
+    let at: u64 = 0
+    let negative = false
+    if s.len() > 0 && (s.byte(0) == '+' || s.byte(0) == '-') {
+        negative = s.byte(0) == '-'
+        at = 1
+    }
+    let whole_end = digits_end(s, at)
+    let fraction_start = whole_end
+    let fraction_end = whole_end
+    if whole_end < s.len() && s.byte(whole_end) == '.' {
+        fraction_start = whole_end + 1
+        fraction_end = digits_end(s, fraction_start)
+    }
+    if fraction_end != s.len() { return .None }
+    if whole_end == at && fraction_end == fraction_start { return .None }
+    let whole_start = at
+    while whole_start < whole_end && s.byte(whole_start) == '0' { whole_start += 1 }
+    while fraction_end > fraction_start && s.byte(fraction_end - 1) == '0' { fraction_end -= 1 }
+    let whole: str = s[whole_start..whole_end].clone()
+    let fraction: str = s[fraction_start..fraction_end].clone()
+    if whole.len() == 0 && fraction.len() == 0 { return .Some("0") }
+    let out: str = if negative { "-" } else { "" }
+    if whole.len() == 0 { out.push("0") } else { out.push(whole) }
+    if fraction.len() > 0 {
+        out.push(".")
+        out.push(fraction)
+    }
+    .Some(out)
+}
+
+/// A floating-point literal as text `std.num.parse_f64` reads, or one of `INF`, `-INF` and
+/// `NaN`. `.None` when the text is not in the lexical space of `xsd:double`.
+priv fn float_text(s: str) -> Option<str> {
+    if s == "INF" || s == "+INF" { return .Some("INF") }
+    if s == "-INF" || s == "NaN" { return .Some(s.clone()) }
+    let at: u64 = 0
+    let out: str = ""
+    if s.len() > 0 && (s.byte(0) == '+' || s.byte(0) == '-') {
+        if s.byte(0) == '-' { out.push("-") }
+        at = 1
+    }
+    let whole_end = digits_end(s, at)
+    let fraction_start = whole_end
+    let fraction_end = whole_end
+    if whole_end < s.len() && s.byte(whole_end) == '.' {
+        fraction_start = whole_end + 1
+        fraction_end = digits_end(s, fraction_start)
+    }
+    if whole_end == at && fraction_end == fraction_start { return .None }
+    if whole_end == at { out.push("0") } else { out.push(s[at..whole_end]) }
+    out.push(".")
+    if fraction_end == fraction_start { out.push("0") } else { out.push(s[fraction_start..fraction_end]) }
+    let rest = fraction_end
+    if rest < s.len() {
+        if s.byte(rest) != 'e' && s.byte(rest) != 'E' { return .None }
+        let exponent = rest + 1
+        let digits = exponent
+        if digits < s.len() && (s.byte(digits) == '+' || s.byte(digits) == '-') { digits += 1 }
+        if digits >= s.len() || digits_end(s, digits) != s.len() { return .None }
+        out.push("e")
+        out.push(s[exponent..])
+    }
+    .Some(out)
+}
+
+priv fn is_hex(c: u8) -> bool { is_digit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') }
+
+/// Base64 text without its white space, or `.None` when it is not in the lexical space of
+/// `xsd:base64Binary`.
+priv fn base64_text(s: str) -> Option<str> {
+    let out: str = ""
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == ' ' { continue }
+        let symbol = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || is_digit(c) || c == '+' || c == '/' || c == '='
+        if !symbol { return .None }
+        out.push(s[i..i + 1])
+    }
+    let n = out.len()
+    if n % 4 != 0 { return .None }
+    let padding: u64 = 0
+    for i in 0..n {
+        if out.byte(i) == '=' {
+            padding += 1
+            if i + 2 < n { return .None }
+        } else if padding > 0 {
+            return .None
+        }
+    }
+    // The symbol before the padding may only carry the bits that are used.
+    if padding == 2 && !"AQgw".contains(out[n - 3..n - 2]) { return .None }
+    if padding == 1 && !"AEIMQUYcgkosw048".contains(out[n - 2..n - 1]) { return .None }
+    .Some(out)
+}
+
+/// A point in time read from an `xsd:dateTime`.
+priv struct Moment {
+    /// Seconds from 1970-01-01T00:00:00, on the UTC time line when `zoned`.
+    seconds: i64
+    /// The digits of the fractional second, without trailing zeros.
+    fraction: str
+    zoned: bool
+}
+
+/// Reads exactly `count` digits at `at`, or fails with `.None`.
+priv fn fixed_digits(s: str, at: u64, count: u64) -> Option<i64> {
+    if at + count > s.len() { return .None }
+    let value: i64 = 0
+    for i in at..at + count {
+        if !is_digit(s.byte(i)) { return .None }
+        value = value * 10 + (s.byte(i) - '0').to_i64()
+    }
+    .Some(value)
+}
+
+priv fn days_in_month(year: i64, month: i64) -> i64 {
+    if month == 2 {
+        let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+        return if leap { 29 } else { 28 }
+    }
+    if month == 4 || month == 6 || month == 9 || month == 11 { 30 } else { 31 }
+}
+
+/// Days from 1970-01-01 to a date of the proleptic Gregorian calendar.
+priv fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = if y >= 0 { y / 400 } else { (y - 399) / 400 }
+    let year_of_era = y - era * 400
+    let shifted = if month > 2 { month - 3 } else { month + 9 }
+    let day_of_year = (153 * shifted + 2) / 5 + day - 1
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year
+    era * 146097 + day_of_era - 719468
+}
+
+/// Reads an `xsd:dateTime`. `.None` when the text is not one, or its year has more than
+/// nine digits.
+priv fn moment_of(s: str) -> Option<Moment> {
+    let at: u64 = 0
+    let negative = s.len() > 0 && s.byte(0) == '-'
+    if negative { at = 1 }
+    let year_end = digits_end(s, at)
+    let year_digits = year_end - at
+    if year_digits < 4 || year_digits > 9 { return .None }
+    if year_digits > 4 && s.byte(at) == '0' { return .None }
+    let year = fixed_digits(s, at, year_digits)?
+    if negative { year = 0 - year }
+    at = year_end
+    if at >= s.len() || s.byte(at) != '-' { return .None }
+    let month = fixed_digits(s, at + 1, 2)?
+    if at + 3 >= s.len() || s.byte(at + 3) != '-' { return .None }
+    let day = fixed_digits(s, at + 4, 2)?
+    if at + 6 >= s.len() || s.byte(at + 6) != 'T' { return .None }
+    let hour = fixed_digits(s, at + 7, 2)?
+    if at + 9 >= s.len() || s.byte(at + 9) != ':' { return .None }
+    let minute = fixed_digits(s, at + 10, 2)?
+    if at + 12 >= s.len() || s.byte(at + 12) != ':' { return .None }
+    let second = fixed_digits(s, at + 13, 2)?
+    at += 15
+    if month < 1 || month > 12 || day < 1 || day > days_in_month(year, month) { return .None }
+    if minute > 59 || second > 59 { return .None }
+    let fraction: str = ""
+    if at < s.len() && s.byte(at) == '.' {
+        let end = digits_end(s, at + 1)
+        if end == at + 1 { return .None }
+        let trimmed = end
+        while trimmed > at + 1 && s.byte(trimmed - 1) == '0' { trimmed -= 1 }
+        fraction = s[at + 1..trimmed].clone()
+        at = end
+    }
+    // Midnight at the end of a day may be written 24:00:00.
+    if hour > 24 || (hour == 24 && (minute != 0 || second != 0 || fraction.len() > 0)) { return .None }
+    let seconds = days_from_civil(year, month, day) * 86400 + hour * 3600 + minute * 60 + second
+    if at == s.len() { return .Some(Moment { seconds, fraction, zoned: false }) }
+    if s.byte(at) == 'Z' {
+        if at + 1 != s.len() { return .None }
+        return .Some(Moment { seconds, fraction, zoned: true })
+    }
+    if s.byte(at) != '+' && s.byte(at) != '-' { return .None }
+    let east = s.byte(at) == '+'
+    let zone_hour = fixed_digits(s, at + 1, 2)?
+    if at + 3 >= s.len() || s.byte(at + 3) != ':' { return .None }
+    let zone_minute = fixed_digits(s, at + 4, 2)?
+    if at + 6 != s.len() { return .None }
+    if zone_minute > 59 || zone_hour > 14 || (zone_hour == 14 && zone_minute != 0) { return .None }
+    let offset = zone_hour * 3600 + zone_minute * 60
+    .Some(Moment { seconds: if east { seconds - offset } else { seconds + offset }, fraction, zoned: true })
+}
+
+priv fn is_language(s: str) -> bool {
+    let run: u64 = 0
+    let first = true
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '-' {
+            if run == 0 { return false }
+            run = 0
+            first = false
+        } else {
+            let letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+            if !(letter || (is_digit(c) && !first)) { return false }
+            run += 1
+            if run > 8 { return false }
+        }
+    }
+    run > 0
+}
+
+priv fn is_normalized(s: str) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '\t' || c == '\n' || c == '\r' { return false }
+    }
+    true
+}
+
+priv fn is_token(s: str) -> bool {
+    if !is_normalized(s) { return false }
+    if s.len() == 0 { return true }
+    !(s.byte(0) == ' ' || s.byte(s.len() - 1) == ' ' || s.contains("  "))
+}
+
+/// The value of a literal as a key, with the datatype's lexical check: `.Some(key)` for a
+/// valid form of a datatype whose values are compared, `.Some("")` for a valid form of a
+/// datatype whose values are not, `.None` for an invalid form. The first byte of a key
+/// names the value space, and value spaces are disjoint.
+priv fn keyed_value(local: str, lexical: str) -> Option<str> {
+    if integer_bounds(local) is .Some((low, high)) {
+        let (negative, magnitude) = integer_parts(lexical)?
+        if !integer_within(negative, magnitude, low, high) { return .None }
+        return .Some(if negative { "n-$magnitude" } else { "n$magnitude" })
+    }
+    if local == "decimal" { return .Some("n${canonical_decimal(lexical)?}") }
+    if local == "double" || local == "float" {
+        let text = float_text(lexical)?
+        let space = if local == "double" { "d" } else { "f" }
+        if text == "INF" || text == "-INF" || text == "NaN" { return .Some("$space$text") }
+        if local == "double" {
+            let value = try { std.num.parse_f64(text)? } catch {
+                std.Malformed { .. } => return .Some(""),
+            }
+            return .Some("d${value.to_bits()}")
+        }
+        let value = try { std.num.parse_f32(text)? } catch {
+            std.Malformed { .. } => return .Some(""),
+        }
+        return .Some("f${value.to_bits()}")
+    }
+    if local == "boolean" {
+        if lexical == "true" || lexical == "1" { return .Some("btrue") }
+        if lexical == "false" || lexical == "0" { return .Some("bfalse") }
+        return .None
+    }
+    if local == "string" { return .Some("s $lexical") }
+    if local == "normalizedString" { return if is_normalized(lexical) { .Some("s $lexical") } else { .None } }
+    if local == "token" { return if is_token(lexical) { .Some("s $lexical") } else { .None } }
+    if local == "language" { return if is_language(lexical) { .Some("s $lexical") } else { .None } }
+    if local == "Name" { return if is_xml_name(lexical) { .Some("s $lexical") } else { .None } }
+    if local == "NCName" { return if is_ncname(lexical) { .Some("s $lexical") } else { .None } }
+    if local == "NMTOKEN" { return if is_nmtoken(lexical) { .Some("s $lexical") } else { .None } }
+    if local == "anyURI" { return .Some("u$lexical") }
+    if local == "hexBinary" {
+        if lexical.len() % 2 != 0 { return .None }
+        for i in 0..lexical.len() {
+            if !is_hex(lexical.byte(i)) { return .None }
+        }
+        return .Some("h${std.text.ascii_upper_str(lexical)}")
+    }
+    if local == "base64Binary" { return .Some("x${base64_text(lexical)?}") }
+    if local == "dateTime" || local == "dateTimeStamp" {
+        let moment = moment_of(lexical)?
+        if local == "dateTimeStamp" && !moment.zoned { return .None }
+        return .Some("${if moment.zoned { "t" } else { "l" }}${moment.seconds}.${moment.fraction}")
+    }
+    .Some("?")
+}
+
+/// True for a datatype of the XML Schema namespace that this module checks.
+priv fn checked_local(local: str) -> bool {
+    integer_bounds(local) is .Some(_) || local == "decimal" || local == "double" || local == "float" || local == "boolean" || local == "string" || local == "normalizedString" || local == "token" || local == "language" || local == "Name" || local == "NCName" || local == "NMTOKEN" || local == "anyURI" || local == "hexBinary" || local == "base64Binary" || local == "dateTime" || local == "dateTimeStamp"
+}
+
+/// Whether `lexical` is in the lexical space of `datatype`, for the datatypes of OWL 2 RL.
+/// `rdf:XMLLiteral` and `rdf:PlainLiteral` are not checked.
+pub fn check_lexical(datatype: str, lexical: str) -> Validity {
+    if datatype == vocab.RDF_LANG_STRING || datatype == "${vocab.RDFS}Literal" { return .Valid }
+    if !datatype.starts_with(vocab.XSD) { return .Unknown }
+    let local: str = datatype[vocab.XSD.len()..].clone()
+    if !checked_local(local) { return .Unknown }
+    if keyed_value(local, lexical) is .Some(_) { .Valid } else { .Invalid }
+}
+
+/// A key two literals share exactly when they denote the same value: `"1"^^xsd:integer` and
+/// `"1.0"^^xsd:decimal` do, `"1"^^xsd:integer` and `"1"^^xsd:double` do not. `.None` when
+/// the datatype is not one whose values this module compares, or the form is invalid.
+pub fn value_key(datatype: str, lexical: str, lang: str) -> Option<str> {
+    if datatype == vocab.RDF_LANG_STRING { return .Some("s$lang $lexical") }
+    if !datatype.starts_with(vocab.XSD) { return .None }
+    let local: str = datatype[vocab.XSD.len()..].clone()
+    if !checked_local(local) { return .None }
+    let key = keyed_value(local, lexical)?
+    if key.len() == 0 { return .None }
+    .Some(key)
+}
