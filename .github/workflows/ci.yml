@@ -27,3 +27,7 @@ jobs:
           ./bonto run demo/pipeline.toml
       - name: Exercise loopback HTTP, worker recovery and MCP stdio
         run: python3 scripts/smoke.py
+      - name: Rehearse restore and run a small capacity probe
+        run: |
+          python3 scripts/recovery.py
+          python3 -B scripts/capacity.py --runs 2 10000
