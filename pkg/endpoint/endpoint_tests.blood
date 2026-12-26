@@ -396,7 +396,8 @@ priv fn interrupted_save(cut: u64, graph: bool) -> bool needs { std.sim.Disk } f
     std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: cut, space: 0 })
     provide { std.sys.SimFs } {
         let s = try { stored("/s/kg", false)? } catch {
-            _ => return false,
+            persist.Failure { .. } => return false,
+            _ => ?,
         }
         let reply = if graph {
             settled(mut s, "PUT", "/data", "default", "text/turtle", "<http://e/a> <http://e/p> 1, 2 .")
