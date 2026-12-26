@@ -2,32 +2,66 @@ name: ci
 on:
   push:
   pull_request:
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:
   test:
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           submodules: true
-      - name: Install Blood
+          persist-credentials: false
+      - name: Verify and install Blood 0.0.23
+        working-directory: ${{ runner.temp }}
         run: |
-          curl -fsSLO https://raw.githubusercontent.com/anomalyco/blood/v0.0.23/tools/install/install.sh
-          sh install.sh --version 0.0.23
+          archive=blood-0.0.23-linux-x86_64.tar.gz
+          curl --retry 3 -fsSLO https://raw.githubusercontent.com/anomalyco/blood/v0.0.23/tools/install/install.sh
+          echo 'efcfc001edd1fe2ca77705a0efbed7b780ce7efc7516ed6d64ec13699e1c6fc3  install.sh' | sha256sum -c -
+          curl --retry 3 -fsSLO "https://github.com/anomalyco/blood/releases/download/v0.0.23/$archive"
+          echo "22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a  $archive" > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          sh install.sh --version 0.0.23 --archive "$archive" --checksums SHA256SUMS.txt
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - name: Fetch the pinned Blood packages
         run: blood pkg fetch
       - run: blood check
       - run: blood lint
       - run: blood test
-      - name: Build bonto and run the demo pipeline
+      - name: Build and verify repeatable packaging
         run: |
           blood build bonto.main -o bonto
-          ./bonto run demo/pipeline.toml
-      - name: Exercise loopback HTTP, worker recovery and MCP stdio
-        run: python3 scripts/smoke.py
-      - name: Rehearse restore and run a small capacity probe
+          scripts/package.sh
+          cp target/*.sha256 "$RUNNER_TEMP/expected"
+          scripts/package.sh
+          (cd target && sha256sum -c "$RUNNER_TEMP/expected")
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: bonto-linux-x86_64
+          path: target/bonto-*.tar.gz*
+          if-no-files-found: error
+  verify:
+    needs: test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: bonto-linux-x86_64
+          path: candidate
+      - name: Verify the extracted candidate on a fresh runner
+        working-directory: candidate
         run: |
-          python3 scripts/recovery.py
-          python3 -B scripts/capacity.py --runs 2 10000
+          sha256sum -c *.sha256
+          tar -xzf bonto-*.tar.gz
+          cd bonto-*-linux-x86_64
+          ./bonto run demo/pipeline.toml
+          python3 ../../scripts/smoke.py --supervisor scripts/serve_readonly.py
+          python3 ../../scripts/recovery.py
+          python3 -B ../../scripts/capacity.py --runs 2 10000
