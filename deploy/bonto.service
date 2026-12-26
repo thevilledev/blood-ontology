@@ -1,0 +1,36 @@
+[Unit]
+Description=Blood Ontology read-only SPARQL endpoint
+StartLimitIntervalSec=5min
+StartLimitBurst=3
+
+[Service]
+Type=exec
+User=bonto
+Group=bonto
+WorkingDirectory=/opt/bonto
+ExecStart=/usr/bin/python3 -I scripts/serve_readonly.py --bonto ./bonto --store /var/lib/bonto/kg --seconds 10 --memory-mib 4096
+ExecStartPost=/usr/bin/curl --noproxy * --silent --show-error --fail --retry 60 --retry-connrefused --retry-delay 1 --max-time 3 --output /dev/null http://127.0.0.1:3030/
+TimeoutStartSec=75
+TimeoutStopSec=15
+Restart=on-failure
+RestartSec=5
+MemoryMax=4G
+TasksMax=128
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ReadWritePaths=/var/lib/bonto/kg
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_INET AF_UNIX
+IPAddressDeny=any
+IPAddressAllow=localhost
+
+[Install]
+WantedBy=multi-user.target

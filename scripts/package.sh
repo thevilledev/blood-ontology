@@ -11,6 +11,7 @@ root="$stage/$name"
 mkdir -p "$root" target
 git ls-files -z demo docs | tar --null -T - -cf - | tar -xf - -C "$root"
 cp LICENSE README.md CHANGELOG.md package.lock "$root/"
+install -Dm644 deploy/bonto.service "$root/deploy/bonto.service"
 install -Dm755 scripts/serve_readonly.py "$root/scripts/serve_readonly.py"
 install -m755 bonto "$root/bonto"
 cp "$HOME/.blood/toolchains/v0.0.23/LICENSE" "$root/BLOOD-LICENSE"
