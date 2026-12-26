@@ -25,3 +25,5 @@ jobs:
         run: |
           blood build bonto.main -o bonto
           ./bonto run demo/pipeline.toml
+      - name: Exercise loopback HTTP, worker recovery and MCP stdio
+        run: python3 scripts/smoke.py

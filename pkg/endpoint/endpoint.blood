@@ -10,6 +10,7 @@ namespace endpoint
 pub struct Settings {
     /// Accept update requests and graph writes. Off, every change is refused with 403.
     pub allow_update: bool = false
+    pub port: u16 = 0
     /// A query that produces more rows than this in all is refused; 0 for no limit.
     pub max_rows: u64 = 1000000
     pub max_work: u64 = 10000000

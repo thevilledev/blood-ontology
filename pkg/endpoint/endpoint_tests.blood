@@ -244,7 +244,7 @@ test "an Accept header is weighed by quality and by how exactly it names a type"
 
 test "through HTTP: routes, headers and bodies" {
     let served = server(true, false)?
-    provide { std.sys.Clock.Fixed, std.sys.MemFs, Sparql(move served) } {
+    provide { std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.sys.MemFs, Sparql(move served) } {
         let q = http.call(.Get, "/sparql?query=${enc("SELECT ?x WHERE { ?x a <http://e/Dog> }")}", "Accept: text/csv\r\n")
         assert q.status == 200 && q.content_type == "text/csv; charset=utf-8"
         assert std.bytes.eq(q.body.as_bytes(), "x\r\nhttp://e/rex\r\n")
@@ -272,7 +272,7 @@ test "through HTTP: routes, headers and bodies" {
 test "through HTTP: a change reaches the store directory" {
     provide { std.sys.MemFs } {
         let served = stored("/s/kg", false)?
-        provide { std.sys.Clock.Fixed, Sparql(move served) } {
+        provide { std.sys.Stdio.Capture, std.sys.Clock.Fixed, Sparql(move served) } {
             assert http.call(.Post, "/update", "Content-Type: application/sparql-update\r\n", "INSERT DATA { <http://e/a> <http://e/p> 1 }").status == 204
         }
         assert on_disk("/s/kg", "<http://e/a> <http://e/p> 1")? == "n\r\n1\r\n"

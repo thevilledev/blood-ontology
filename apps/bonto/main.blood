@@ -379,12 +379,13 @@ pub fn step(words: Vec<str>, now: str) -> Next needs { std.sys.Fs, std.sys.Stdio
 
 /// Serves until the process is stopped. Binds 127.0.0.1 only.
 priv fn serve(move server: endpoint.Server, port: u16, max_body: u64) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
+    server.settings.port = port
     let mode = if server.settings.allow_update { "updates allowed" } else { "read-only" }
     let rules = if server.settings.reason { ", OWL 2 RL rules on" } else { "" }
     std.sys.Stdio.eprintln("bonto: serving ${server.kg.st.len()} statements at http://127.0.0.1:$port/sparql ($mode$rules)")
     provide { endpoint.Sparql(move server) } {
         try {
-            http.serve_with(port, http.ServeOptions { config: http.Config { max_body } }, { _ => .Continue })?
+            http.serve_with(port, http.ServeOptions { max_conns: 32, config: http.Config { max_body, read_progress_ms: 10000, idle_ms: 15000 } }, { _ => .Continue })?
             0
         } catch {
             std.sys.IoError { kind, .. } => {

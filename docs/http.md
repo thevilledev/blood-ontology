@@ -85,3 +85,33 @@ The `Accept` header chooses, with `q` values honoured. A graph is sent to the se
 The protocol is a plain function, `endpoint.answer(mut server, ask) -> Reply`, with no HTTP
 machinery in it; the tests call it directly. `endpoint.Sparql` is the `http.App` layer around
 it. See [`pkg/endpoint`](../pkg/endpoint).
+
+## Running locally
+
+Use Host `127.0.0.1:PORT` or `localhost:PORT`. The CLI rejects writes with Origin or
+Sec-Fetch-Site headers. Use a trusted local client. Any process on the machine can
+send requests. The listener accepts up to 32 connections, with a 10 second read
+progress timeout and a 15 second idle timeout.
+
+Check readiness with GET / and expect 200. Watch stderr for paired `bonto.begin` and
+`bonto.end` records around evaluation. They include status, outcome, milliseconds
+waiting for the graph lock, elapsed milliseconds and the writer's last acknowledged
+generation (0 without a writer). These records omit request bodies, graph names and
+query text. Transport rejections before evaluation can occur without these records.
+Drain clients before stopping the process. After an interrupted write follow
+[store recovery](store.md#what-to-avoid).
+
+### Supervised read-only store on Linux
+
+Run with Python 3 and the matching binary from the same release.
+
+```sh
+python3 scripts/serve_readonly.py --bonto ./bonto --store kg --seconds 10 --memory-mib 4096
+```
+
+The supervisor limits worker virtual address space. Its monotonic deadline starts
+when evaluation begins. A timeout closes all client connections and reloads the
+store in a fresh worker. Wait for readiness before retrying. A startup failure or
+worker crash exits the supervisor for investigation. Keep stderr draining to a log.
+Stop the supervisor with SIGTERM. The worker always opens an existing store read-only.
+Direct `bonto serve`, writes and MCP use logical budgets without a wall-clock deadline.
