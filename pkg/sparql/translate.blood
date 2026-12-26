@@ -1,0 +1,315 @@
+/// Turns a parsed query into algebra, following section 18.2 of the SPARQL 1.1 Query spec.
+namespace sparql
+
+priv struct Translator {
+    plan: Plan
+    /// The variables of the query being translated, by name. A subquery pushes its own map,
+    /// in which only the variables it projects share an index with the enclosing query.
+    scopes: Vec<std.SecureMap<str, u32>>
+    /// How many variables the translator has invented.
+    fresh: u64 = 0
+    /// The aggregates met while translating the expressions of the innermost `SELECT`.
+    aggs: Vec<AggSpec> = []
+}
+
+priv fn var_map() -> std.SecureMap<str, u32> {
+    std.SecureMap.with_key(std.crypto.SipKey.from_bytes(b"blood-sparql-vr!"))
+}
+
+priv fn new_translator() -> Translator {
+    Translator { plan: Plan { ops: [], vars: [] }, scopes: [var_map()] }
+}
+
+priv fn unsupported(msg: str) -> QueryError { QueryError { msg: msg.clone() } }
+
+/// The index of the variable with this name in the current scope, made if new.
+priv fn var_index(mut tr: Translator, name: str) -> u32 {
+    let top = tr.scopes.len() - 1
+    if tr.scopes[top].get_cloned_str(name) is .Some(i) { return i }
+    let i = tr.plan.vars.len().to_u32()
+    tr.plan.vars.push(name.clone())
+    tr.scopes[top].insert(name.clone(), i)
+    i
+}
+
+/// A variable no query text can name.
+priv fn fresh_var(mut tr: Translator) -> u32 {
+    let name = "//${tr.fresh}"
+    tr.fresh += 1
+    var_index(mut tr, name)
+}
+
+priv fn push_op(mut tr: Translator, move op: Op) -> u32 {
+    tr.plan.ops.push(op)
+    (tr.plan.ops.len() - 1).to_u32()
+}
+
+priv fn is_unit(tr: Translator, op: u32) -> bool { tr.plan.ops[op.to_u64()] is .Unit }
+
+/// `Join(a, b)`, or just `b` when `a` is the unit table.
+priv fn join_ops(mut tr: Translator, a: u32, b: u32) -> u32 {
+    if is_unit(tr, a) { return b }
+    if is_unit(tr, b) { return a }
+    push_op(mut tr, .Join(a, b))
+}
+
+priv fn slot_of(mut tr: Translator, mut ts: Terms, base: rdf.Dictionary, n: Node) -> Slot {
+    match n {
+        .Var(name) => .Var(var_index(mut tr, name)),
+        .Term(t) => .Const(intern_term(mut ts, base, t)),
+    }
+}
+
+/// Translates a query or subquery to an operator that yields its solutions before any
+/// template or `DESCRIBE` step. With `sub`, the variables it does not project stay private.
+priv fn translate_query(mut tr: Translator, mut ts: Terms, base: rdf.Dictionary, q: Query, sub: bool) -> u32 fails { QueryError } {
+    if sub {
+        let shared = names()
+        projected_vars(q, mut shared)
+        let inner = var_map()
+        for name in shared.keys_view() {
+            let i = var_index(mut tr, name)
+            inner.insert(name.clone(), i)
+        }
+        tr.scopes.push(inner)
+    }
+    let p = translate_group(mut tr, mut ts, base, q.pattern)?
+    // Translate every expression first: that is what finds the aggregates.
+    let outer_aggs = std.mem.replace(mut tr.aggs, [])
+    let keys: Vec<CExpr> = []
+    let key_vars: Vec<u32> = []
+    for k in q.group {
+        keys.push(translate_expr(mut tr, mut ts, base, k.expr)?)
+        if k.name.len() > 0 {
+            key_vars.push(var_index(mut tr, k.name))
+        } else if k.expr is .Var(v) {
+            key_vars.push(var_index(mut tr, v))
+        } else {
+            key_vars.push(NO_VAR)
+        }
+    }
+    let having: Vec<CExpr> = []
+    for e in q.having { having.push(translate_expr(mut tr, mut ts, base, e)?) }
+    let extend_vars: Vec<u32> = []
+    let extend_exprs: Vec<CExpr> = []
+    for item in q.projection {
+        for e in item.expr {
+            extend_exprs.push(translate_expr(mut tr, mut ts, base, e)?)
+            extend_vars.push(var_index(mut tr, item.name))
+        }
+    }
+    let sort: Vec<SortKey> = []
+    for k in q.order { sort.push(SortKey { expr: translate_expr(mut tr, mut ts, base, k.expr)?, descending: k.descending }) }
+    let aggs = std.mem.replace(mut tr.aggs, outer_aggs)
+    if q.group.len() > 0 || aggs.len() > 0 || having.len() > 0 {
+        p = push_op(mut tr, .Group { input: p, keys, key_vars, aggs })
+        if having.len() > 0 { p = push_op(mut tr, .Filter { input: p, conds: having }) }
+    }
+    if q.values is .Some(data) {
+        let v = translate_values(mut tr, mut ts, base, data)
+        p = join_ops(mut tr, p, v)
+    }
+    let at: u64 = 0
+    for e in move extend_exprs {
+        p = push_op(mut tr, .Extend { input: p, var: extend_vars[at], expr: e })
+        at += 1
+    }
+    if sort.len() > 0 { p = push_op(mut tr, .Order { input: p, keys: sort }) }
+    if q.form == .Select {
+        let vars: Vec<u32> = []
+        if q.star {
+            let seen = names()
+            projected_vars(q, mut seen)
+            for name in seen.keys_view() { vars.push(var_index(mut tr, name)) }
+        } else {
+            for item in q.projection { vars.push(var_index(mut tr, item.name)) }
+        }
+        p = push_op(mut tr, .Project { input: p, vars })
+        if q.distinct { p = push_op(mut tr, .Distinct(p)) }
+    }
+    if q.offset > 0 || q.limit.is_some() { p = push_op(mut tr, .Slice { input: p, offset: q.offset, limit: q.limit }) }
+    if sub { tr.scopes.truncate(tr.scopes.len() - 1) }
+    p
+}
+
+priv fn translate_values(mut tr: Translator, mut ts: Terms, base: rdf.Dictionary, data: Data) -> u32 {
+    let vars: Vec<u32> = []
+    for name in data.vars { vars.push(var_index(mut tr, name)) }
+    let cells: Vec<u32> = []
+    for row in data.rows {
+        for cell in row {
+            match cell {
+                .Some(t) => cells.push(intern_term(mut ts, base, t).raw),
+                .None => cells.push(0),
+            }
+        }
+    }
+    push_op(mut tr, .Values { vars, rows: data.rows.len(), cells })
+}
+
+/// Translates the elements of one `{ ... }` to a single operator.
+priv fn translate_group(mut tr: Translator, mut ts: Terms, base: rdf.Dictionary, group: [Pattern]) -> u32 fails { QueryError } {
+    let filters: Vec<CExpr> = []
+    let g = group_parts(mut tr, mut ts, base, group, mut filters)?
+    if filters.len() > 0 { g = push_op(mut tr, .Filter { input: g, conds: filters }) }
+    g
+}
+
+/// Translates a group, leaving its `FILTER`s in `filters` for the caller to place: around
+/// the group, or as the condition of an `OPTIONAL`.
+priv fn group_parts(mut tr: Translator, mut ts: Terms, base: rdf.Dictionary, group: [Pattern], mut filters: Vec<CExpr>) -> u32 fails { QueryError } {
+    let g = push_op(mut tr, .Unit)
+    // Triple patterns waiting to become one basic graph pattern.
+    let pending: Vec<Triple> = []
+    for el in group {
+        if el is .Filter(e) {
+            // A filter applies to the whole group and does not end a basic graph pattern.
+            filters.push(translate_expr(mut tr, mut ts, base, e)?)
+        } else if el is .Triples(triples) {
+            for t in triples {
+                let s = slot_of(mut tr, mut ts, base, t.s)
+                let o = slot_of(mut tr, mut ts, base, t.o)
+                g = add_path(mut tr, mut ts, base, s, t.p, o, mut pending, g)
+            }
+        } else {
+            g = flush(mut tr, mut pending, g)
+            match el {
+                .Optional(inner) => {
+                    let conds: Vec<CExpr> = []
+                    let right = group_parts(mut tr, mut ts, base, inner, mut conds)?
+                    g = push_op(mut tr, .LeftJoin { left: g, right, filter: conds })
+                }
+                .Minus(inner) => {
+                    let right = translate_group(mut tr, mut ts, base, inner)?
+                    g = push_op(mut tr, .Minus(g, right))
+                }
+                .Union(parts) => {
+                    let u = translate_group(mut tr, mut ts, base, parts[0])?
+                    for i in 1..parts.len() {
+                        let next = translate_group(mut tr, mut ts, base, parts[i])?
+                        u = push_op(mut tr, .Union(u, next))
+                    }
+                    g = join_ops(mut tr, g, u)
+                }
+                .Group(inner) => {
+                    let right = translate_group(mut tr, mut ts, base, inner)?
+                    g = join_ops(mut tr, g, right)
+                }
+                .Graph { name, pattern } => {
+                    let slot = slot_of(mut tr, mut ts, base, name)
+                    let input = translate_group(mut tr, mut ts, base, pattern)?
+                    let scoped = push_op(mut tr, .Graph { name: slot, input })
+                    g = join_ops(mut tr, g, scoped)
+                }
+                .Service { silent, .. } => {
+                    // A silent service that cannot be reached contributes the unit table.
+                    if !silent { fail unsupported("SERVICE is not supported") }
+                }
+                .Bind { expr, name } => {
+                    let e = translate_expr(mut tr, mut ts, base, expr)?
+                    g = push_op(mut tr, .Extend { input: g, var: var_index(mut tr, name), expr: e })
+                }
+                .Values(data) => {
+                    let v = translate_values(mut tr, mut ts, base, data)
+                    g = join_ops(mut tr, g, v)
+                }
+                .SubSelect(qs) => {
+                    let sub = translate_query(mut tr, mut ts, base, qs[0], true)?
+                    g = join_ops(mut tr, g, sub)
+                }
+                .Filter(_) => {}
+                .Triples(_) => {}
+            }
+        }
+    }
+    flush(mut tr, mut pending, g)
+}
+
+/// Joins the pending triple patterns to `g` as one basic graph pattern.
+priv fn flush(mut tr: Translator, mut pending: Vec<Triple>, g: u32) -> u32 {
+    if pending.len() == 0 { return g }
+    let bgp = push_op(mut tr, .Bgp(std.mem.replace(mut pending, [])))
+    join_ops(mut tr, g, bgp)
+}
+
+/// Adds `s path o` to the group: a plain link joins the pending triples, a sequence or an
+/// inverse is rewritten to simpler paths, and anything else becomes a path operator.
+priv fn add_path(mut tr: Translator, mut ts: Terms, base: rdf.Dictionary, s: Slot, path: Path, o: Slot, mut pending: Vec<Triple>, g: u32) -> u32 {
+    match path {
+        .Var(name) => {
+            pending.push(Triple { s, p: .Var(var_index(mut tr, name)), o })
+            g
+        }
+        .Link(link) => {
+            pending.push(Triple { s, p: .Const(intern_iri(mut ts, base, link)), o })
+            g
+        }
+        .Inverse(inner) => add_path(mut tr, mut ts, base, o, inner[0], s, mut pending, g),
+        .Sequence(parts) => {
+            let out = g
+            let start = s
+            for i in 0..parts.len() {
+                let end = if i + 1 == parts.len() { o } else { Slot.Var(fresh_var(mut tr)) }
+                out = add_path(mut tr, mut ts, base, start, parts[i], end, mut pending, out)
+                start = end
+            }
+            out
+        }
+        _ => {
+            let joined = flush(mut tr, mut pending, g)
+            let compiled = compile_path(mut ts, base, path)
+            let op = push_op(mut tr, .Path { s, path: compiled, o })
+            join_ops(mut tr, joined, op)
+        }
+    }
+}
+
+priv fn compile_paths(mut ts: Terms, base: rdf.Dictionary, parts: [Path]) -> Vec<CPath> {
+    let out: Vec<CPath> = []
+    for part in parts { out.push(compile_path(mut ts, base, part)) }
+    out
+}
+
+priv fn compile_path(mut ts: Terms, base: rdf.Dictionary, path: Path) -> CPath {
+    match path {
+        // A variable is not a path; the parser only makes one at the top of a verb.
+        .Var(_) => .Alternative([]),
+        .Link(link) => .Link(intern_iri(mut ts, base, link)),
+        .Inverse(inner) => .Inverse(compile_paths(mut ts, base, inner)),
+        .Sequence(parts) => .Sequence(compile_paths(mut ts, base, parts)),
+        .Alternative(parts) => .Alternative(compile_paths(mut ts, base, parts)),
+        .ZeroOrMore(inner) => .ZeroOrMore(compile_paths(mut ts, base, inner)),
+        .OneOrMore(inner) => .OneOrMore(compile_paths(mut ts, base, inner)),
+        .ZeroOrOne(inner) => .ZeroOrOne(compile_paths(mut ts, base, inner)),
+        .Negated { forward, backward } => {
+            let f: Vec<rdf.TermId> = []
+            for link in forward { f.push(intern_iri(mut ts, base, link)) }
+            let b: Vec<rdf.TermId> = []
+            for link in backward { b.push(intern_iri(mut ts, base, link)) }
+            .Negated { forward: f, backward: b }
+        }
+    }
+}
+
+priv fn translate_exprs(mut tr: Translator, mut ts: Terms, base: rdf.Dictionary, es: [Expr]) -> Vec<CExpr> fails { QueryError } {
+    let out: Vec<CExpr> = []
+    for e in es { out.push(translate_expr(mut tr, mut ts, base, e)?) }
+    out
+}
+
+priv fn translate_expr(mut tr: Translator, mut ts: Terms, base: rdf.Dictionary, e: Expr) -> CExpr fails { QueryError } {
+    match e {
+        .Var(name) => .Var(var_index(mut tr, name)),
+        .Term(t) => .Const(intern_term(mut ts, base, t)),
+        .Call { f, args } => .Call { f, args: translate_exprs(mut tr, mut ts, base, args)? },
+        .Function { iri, args } => .Function { iri: iri.clone(), args: translate_exprs(mut tr, mut ts, base, args)? },
+        .Exists { pattern, negated } => .Exists { op: translate_group(mut tr, mut ts, base, pattern)?, negated },
+        .Aggregate { kind, distinct, arg, separator } => {
+            // The group computes the aggregate into a variable; the expression reads it.
+            let translated = translate_exprs(mut tr, mut ts, base, arg)?
+            let v = fresh_var(mut tr)
+            tr.aggs.push(AggSpec { kind, distinct, arg: translated, separator: separator.clone(), var: v })
+            .Var(v)
+        }
+    }
+}

@@ -1,0 +1,313 @@
+/// The operators that combine and reshape whole tables: joins, `MINUS`, `DISTINCT`,
+/// `ORDER BY`, and grouping with its aggregates.
+namespace sparql
+
+priv const NO_ROW: u64 = 18_446_744_073_709_551_615
+
+/// The right side of a join, hashed on the columns both sides always bind.
+priv struct Probe {
+    /// Columns bound in every row of both tables: equal values are required, and hashed on.
+    keys: Vec<u64>
+    /// Columns bound in some row of both tables: compared when a pair of rows binds both.
+    checks: Vec<u64>
+    heads: Map<Vec<u32>, u64>
+    /// For each right row, the next right row with the same key, or `NO_ROW`.
+    chain: Vec<u64>
+}
+
+/// Per column: 0 when no row binds it, 1 when some do, 2 when all do.
+priv fn column_use(t: Table) -> Vec<u8> {
+    let bound: Vec<u64> = Vec.filled(t.width, 0)
+    for i in 0..t.cells.len() {
+        if t.cells[i] != 0 { bound[i % t.width] += 1 }
+    }
+    let out: Vec<u8> = []
+    for c in 0..t.width {
+        out.push(if bound[c] == 0 { 0 } else if bound[c] == t.rows { 2 } else { 1 })
+    }
+    out
+}
+
+priv fn key_of_row(row: [u32], keys: [u64]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for k in keys { out.push(row[k]) }
+    out
+}
+
+priv fn build_probe(left: Table, right: Table) -> Probe {
+    let lu = column_use(left)
+    let ru = column_use(right)
+    let p = Probe { keys: [], checks: [], heads: Map.new(), chain: Vec.filled(right.rows, NO_ROW) }
+    for c in 0..left.width {
+        if lu[c] == 2 && ru[c] == 2 {
+            p.keys.push(c)
+        } else if lu[c] > 0 && ru[c] > 0 {
+            p.checks.push(c)
+        }
+    }
+    // Backwards, so that each chain runs in row order.
+    for back in 0..right.rows {
+        let i = right.rows - 1 - back
+        let key = key_of_row(row_of(right, i), p.keys)
+        if p.heads.lookup(key) is .Some(head) { p.chain[i] = head }
+        p.heads.insert(key, i)
+    }
+    p
+}
+
+/// True when two rows agree wherever both bind a checked column.
+priv fn agree(p: Probe, l: [u32], r: [u32]) -> bool {
+    for c in p.checks {
+        if l[c] != 0 && r[c] != 0 && l[c] != r[c] { return false }
+    }
+    true
+}
+
+priv fn push_merged(mut t: Table, l: [u32], r: [u32]) {
+    for i in 0..l.len() { t.cells.push(if l[i] != 0 { l[i] } else { r[i] }) }
+    t.rows += 1
+}
+
+priv fn join(left: Table, right: Table) -> Table {
+    let out = empty_table(left.width)
+    let p = build_probe(left, right)
+    for i in 0..left.rows {
+        let l = row_of(left, i)
+        let j = p.heads.lookup(key_of_row(l, p.keys)) ?? NO_ROW
+        while j != NO_ROW {
+            let r = row_of(right, j)
+            if agree(p, l, r) { push_merged(mut out, l, r) }
+            j = p.chain[j]
+        }
+    }
+    out
+}
+
+/// `OPTIONAL`: each left row joined with the right rows that agree with it and pass the
+/// condition, or kept alone when there are none.
+priv fn left_join(plan: Plan, mut run: Run, st: rdf.store.Store, left: Table, right: Table, filter: [CExpr]) -> Table {
+    let out = empty_table(left.width)
+    let p = build_probe(left, right)
+    for i in 0..left.rows {
+        let l = row_of(left, i)
+        let kept: u64 = 0
+        let j = p.heads.lookup(key_of_row(l, p.keys)) ?? NO_ROW
+        while j != NO_ROW {
+            let r = row_of(right, j)
+            if agree(p, l, r) {
+                push_merged(mut out, l, r)
+                run.tick += 1
+                if passes(plan, mut run, st, filter, row_of(out, out.rows - 1)) {
+                    kept += 1
+                } else {
+                    out.rows -= 1
+                    out.cells.truncate(out.rows * out.width)
+                }
+            }
+            j = p.chain[j]
+        }
+        if kept == 0 { push_row(mut out, l) }
+    }
+    out
+}
+
+/// `MINUS`: drops each left row that agrees with a right row sharing at least one variable.
+priv fn minus(left: Table, right: Table) -> Table {
+    let out = empty_table(left.width)
+    let p = build_probe(left, right)
+    for i in 0..left.rows {
+        let l = row_of(left, i)
+        let dropped = false
+        let j = p.heads.lookup(key_of_row(l, p.keys)) ?? NO_ROW
+        while j != NO_ROW && !dropped {
+            let r = row_of(right, j)
+            if agree(p, l, r) {
+                let shared = p.keys.len() > 0
+                for c in p.checks {
+                    if l[c] != 0 && r[c] != 0 { shared = true }
+                }
+                dropped = shared
+            }
+            j = p.chain[j]
+        }
+        if !dropped { push_row(mut out, l) }
+    }
+    out
+}
+
+priv fn distinct(t: Table) -> Table {
+    let out = empty_table(t.width)
+    let seen: Set<Vec<u32>> = Set.new()
+    for i in 0..t.rows {
+        let row = row_of(t, i)
+        let key: Vec<u32> = []
+        for v in row { key.push(v) }
+        if seen.insert(key) { push_row(mut out, row) }
+    }
+    out
+}
+
+/// `ORDER BY`: a stable sort on the key values, an error counting as unbound.
+priv fn sort_rows(plan: Plan, mut run: Run, st: rdf.store.Store, t: Table, keys: [SortKey]) -> Table {
+    let n = keys.len()
+    let values: Vec<u32> = []
+    for i in 0..t.rows {
+        run.tick += 1
+        for k in keys {
+            let id = match eval_expr(plan, mut run, st, k.expr, row_of(t, i)) {
+                .Some(v) => to_id(mut run, st, v).raw,
+                .None => 0,
+            }
+            values.push(id)
+        }
+    }
+    let rows: Vec<u64> = []
+    for i in 0..t.rows { rows.push(i) }
+    rows.sort_by { a, b =>
+        let result: Ordering = .Equal
+        for k in 0..n {
+            if result is .Equal {
+                let o = order_ids(run, st, values[a * n + k], values[b * n + k])
+                result = if keys[k].descending { o.reverse() } else { o }
+            }
+        }
+        result
+    }
+    let out = empty_table(t.width)
+    for i in rows { push_row(mut out, row_of(t, i)) }
+    out
+}
+
+/// Groups the rows by the key expressions and computes each aggregate per group. With no
+/// keys there is exactly one group, even over no rows.
+priv fn group_rows(plan: Plan, mut run: Run, st: rdf.store.Store, t: Table, keys: [CExpr], key_vars: [u32], aggs: [AggSpec]) -> Table {
+    let index: Map<Vec<u32>, u64> = Map.new()
+    let group_keys: Vec<Vec<u32>> = []
+    let members: Vec<Vec<u64>> = []
+    if keys.len() == 0 {
+        index.insert([], 0)
+        group_keys.push([])
+        members.push([])
+    }
+    for i in 0..t.rows {
+        run.tick += 1
+        let key: Vec<u32> = []
+        for k in keys {
+            let id = match eval_expr(plan, mut run, st, k, row_of(t, i)) {
+                .Some(v) => to_id(mut run, st, v).raw,
+                .None => 0,
+            }
+            key.push(id)
+        }
+        let at = match index.lookup(key) {
+            .Some(found) => found,
+            .None => {
+                index.insert(key.clone(), members.len())
+                group_keys.push(key)
+                members.push([])
+                members.len() - 1
+            }
+        }
+        members[at].push(i)
+    }
+    let out = empty_table(t.width)
+    for g in 0..members.len() {
+        let start = out.cells.len()
+        for _ in 0..t.width { out.cells.push(0) }
+        out.rows += 1
+        for k in 0..key_vars.len() {
+            if key_vars[k] != NO_VAR { out.cells[start + key_vars[k].to_u64()] = group_keys[g][k] }
+        }
+        for a in aggs {
+            let value = aggregate(plan, mut run, st, t, members[g], a)
+            if value is .Some(v) { out.cells[start + a.var.to_u64()] = to_id(mut run, st, v).raw }
+        }
+    }
+    out
+}
+
+/// One aggregate over the rows of one group. `.None` is an error, which leaves it unbound.
+priv fn aggregate(plan: Plan, mut run: Run, st: rdf.store.Store, t: Table, rows: [u64], a: AggSpec) -> Option<Value> {
+    if a.arg.len() == 0 {
+        // `COUNT(*)`: the rows themselves.
+        if !a.distinct { return .Some(whole(rows.len().to_i64())) }
+        let seen: Set<Vec<u32>> = Set.new()
+        for i in rows {
+            let key: Vec<u32> = []
+            for v in row_of(t, i) { key.push(v) }
+            let _ = seen.insert(key)
+        }
+        return .Some(whole(seen.len().to_i64()))
+    }
+    // The values as term ids, 0 for an error.
+    let ids: Vec<u32> = []
+    let seen: Set<u32> = Set.new()
+    let errors = false
+    for i in rows {
+        run.tick += 1
+        match eval_expr(plan, mut run, st, a.arg[0], row_of(t, i)) {
+            .Some(v) => {
+                let id = to_id(mut run, st, v).raw
+                if !a.distinct || seen.insert(id) { ids.push(id) }
+            }
+            .None => {
+                errors = true
+            }
+        }
+    }
+    match a.kind {
+        .Count => .Some(whole(ids.len().to_i64())),
+        .Sample => {
+            if ids.len() == 0 { return .None }
+            .Some(.Term(rdf.TermId { raw: ids[0] }))
+        }
+        .Min => extreme(run, st, ids, .Less),
+        .Max => extreme(run, st, ids, .Greater),
+        .Sum => {
+            if errors { return .None }
+            let total = sum(run, st, ids)?
+            .Some(.Number(total))
+        }
+        .Avg => {
+            if errors { return .None }
+            let total = sum(run, st, ids)?
+            if ids.len() == 0 { return .Some(.Number(total)) }
+            let mean = total.combine(.Div, Number.from_i64(ids.len().to_i64()))?
+            .Some(.Number(mean))
+        }
+        .GroupConcat => {
+            if errors { return .None }
+            let out: str = ""
+            for i in 0..ids.len() {
+                let v: Value = .Term(rdf.TermId { raw: ids[i] })
+                if i > 0 { out.push(a.separator) }
+                if kind_of(run, st, v) == .Iri {
+                    out.push(iri_text(run, st, v))
+                } else {
+                    let lit = literal_of(run, st, v)?
+                    out.push(lit.lexical)
+                }
+            }
+            .Some(plain(out))
+        }
+    }
+}
+
+priv fn sum(run: Run, st: rdf.store.Store, ids: [u32]) -> Option<Number> {
+    let total = Number.from_i64(0)
+    for id in ids {
+        let n = as_number(run, st, .Term(rdf.TermId { raw: id }))?
+        total = total.combine(.Add, n)?
+    }
+    .Some(total)
+}
+
+/// The least or greatest value in the order `ORDER BY` uses.
+priv fn extreme(run: Run, st: rdf.store.Store, ids: [u32], want: Ordering) -> Option<Value> {
+    if ids.len() == 0 { return .None }
+    let best = ids[0]
+    for id in ids {
+        if order_ids(run, st, id, best) == want { best = id }
+    }
+    .Some(.Term(rdf.TermId { raw: best }))
+}

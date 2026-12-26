@@ -1,0 +1,112 @@
+/// The algebra a query is translated to before it runs, and the tables its operators pass on.
+namespace sparql
+
+/// Why a query could not run.
+@derive(Eq, Show)
+pub struct QueryError {
+    pub msg: str
+}
+
+/// Stands for "no variable" where a variable index is expected.
+priv const NO_VAR: u32 = 4_294_967_295
+
+/// One position of a triple pattern: a variable by index, or a term.
+@derive(Copy, Eq, Show)
+priv enum Slot {
+    Var(u32)
+    Const(rdf.TermId)
+}
+
+@derive(Copy, Eq, Show)
+priv struct Triple {
+    s: Slot
+    p: Slot
+    o: Slot
+}
+
+/// A property path with its IRIs interned. The single-child variants hold one element.
+priv enum CPath {
+    Link(rdf.TermId)
+    Inverse(Vec<CPath>)
+    Sequence(Vec<CPath>)
+    Alternative(Vec<CPath>)
+    ZeroOrMore(Vec<CPath>)
+    OneOrMore(Vec<CPath>)
+    ZeroOrOne(Vec<CPath>)
+    Negated { forward: Vec<rdf.TermId>, backward: Vec<rdf.TermId> }
+}
+
+/// An expression with variables as indices and constants as ids.
+priv enum CExpr {
+    Var(u32)
+    Const(rdf.TermId)
+    Call { f: Func, args: Vec<CExpr> }
+    Function { iri: str, args: Vec<CExpr> }
+    /// `op` is the pattern, evaluated once per row with that row's bindings in force.
+    Exists { op: u32, negated: bool }
+}
+
+/// One aggregate of a `Group`, with the variable its result is bound to.
+priv struct AggSpec {
+    kind: Agg
+    distinct: bool
+    arg: Vec<CExpr>
+    separator: str
+    var: u32
+}
+
+priv struct SortKey {
+    expr: CExpr
+    descending: bool
+}
+
+/// One operator. Operands are indices into `Plan.ops`.
+priv enum Op {
+    /// The table of one row with nothing bound.
+    Unit
+    Bgp(Vec<Triple>)
+    Path { s: Slot, path: CPath, o: Slot }
+    Join(u32, u32)
+    LeftJoin { left: u32, right: u32, filter: Vec<CExpr> }
+    Filter { input: u32, conds: Vec<CExpr> }
+    Union(u32, u32)
+    Minus(u32, u32)
+    Graph { name: Slot, input: u32 }
+    Extend { input: u32, var: u32, expr: CExpr }
+    /// Inline data: `cells` holds `rows` rows of `vars.len()` ids each, 0 for `UNDEF`.
+    Values { vars: Vec<u32>, rows: u64, cells: Vec<u32> }
+    /// `key_vars[i]` is the variable `keys[i]` is bound to, or `NO_VAR`.
+    Group { input: u32, keys: Vec<CExpr>, key_vars: Vec<u32>, aggs: Vec<AggSpec> }
+    Project { input: u32, vars: Vec<u32> }
+    Distinct(u32)
+    Order { input: u32, keys: Vec<SortKey> }
+    Slice { input: u32, offset: u64, limit: Option<u64> }
+}
+
+/// A translated query.
+priv struct Plan {
+    ops: Vec<Op>
+    /// The name of each variable. Two variables can share a name when a subquery hides one.
+    vars: Vec<str>
+    root: u32 = 0
+}
+
+/// A bag of solutions: `rows` rows of `width` cells, one cell per variable of the plan. A cell
+/// holds a term id, or 0 when the variable is unbound.
+priv struct Table {
+    width: u64
+    rows: u64
+    cells: Vec<u32>
+}
+
+priv fn empty_table(width: u64) -> Table { Table { width, rows: 0, cells: [] } }
+
+priv fn unit_table(width: u64) -> Table { Table { width, rows: 1, cells: Vec.filled(width, 0) } }
+
+/// The cells of row `i`.
+priv fn row_of(t: Table, i: u64) -> [u32] { t.cells.view_of()[i * t.width..(i + 1) * t.width] }
+
+priv fn push_row(mut t: Table, row: [u32]) {
+    for v in row { t.cells.push(v) }
+    t.rows += 1
+}

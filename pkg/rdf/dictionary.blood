@@ -117,6 +117,34 @@ pub fn Dictionary.find_iri(d: Dictionary, value: str) -> Option<TermId> {
     d.find_key(key)
 }
 
+/// The id of this literal if the dictionary holds it. Adds nothing. `lang` is empty for a
+/// literal with no language tag, and then `datatype` decides.
+pub fn Dictionary.find_literal(d: Dictionary, lexical: str, datatype: str, lang: str) -> Option<TermId> {
+    let key: str = ""
+    if lang.len() > 0 {
+        key.push("@")
+        key.push(std.text.ascii_lower_str(lang))
+        key.push(" ")
+    } else if datatype == rdf.vocab.XSD_STRING {
+        key.push("S")
+    } else {
+        key.push("^")
+        key.push(datatype)
+        key.push(" ")
+    }
+    key.push(lexical)
+    d.find_key(key)
+}
+
+/// The id of this term if the dictionary holds it. Adds nothing.
+pub fn Dictionary.find(d: Dictionary, t: Term) -> Option<TermId> {
+    match t {
+        .Iri(value) => d.find_iri(value),
+        .Blank(label) => d.find_blank(label),
+        .Literal { lexical, datatype, lang } => d.find_literal(lexical, datatype, lang),
+    }
+}
+
 /// What kind of term `id` names.
 pub fn Dictionary.kind(d: Dictionary, id: TermId) -> Kind {
     match d.key(id).byte(0) {

@@ -1,0 +1,218 @@
+/// The string, hash and regular expression functions.
+namespace sparql
+
+/// True when `b` can be the second argument of a string function whose first is `a`: it has
+/// no language tag, or the same one.
+priv fn compatible(a: StrArg, b: StrArg) -> bool { b.lang.len() == 0 || a.lang == b.lang }
+
+priv fn string_function(run: Run, st: rdf.store.Store, f: Func, a: Vec<Value>) -> Option<Value> {
+    if f == .Concat {
+        let out: str = ""
+        let lang: str = ""
+        for i in 0..a.len() {
+            let s = string_of(run, st, a[i])?
+            out.push(s.text)
+            // The result keeps a language tag only when every argument has that same tag.
+            if i == 0 {
+                lang = s.lang
+            } else if lang != s.lang {
+                lang = ""
+            }
+        }
+        return .Some(.Text { text: out, lang })
+    }
+    let s = string_of(run, st, a[0])?
+    match f {
+        .StrLen => .Some(whole(std.text.char_count(s.text).to_i64())),
+        .UCase => .Some(.Text { text: std.text.upper(s.text), lang: s.lang }),
+        .LCase => .Some(.Text { text: std.text.lower(s.text), lang: s.lang }),
+        .EncodeForUri => .Some(plain(encode_for_uri(s.text))),
+        .Md5 => hashed(s, std.enc.hex_str(std.crypto.md5(s.text))),
+        .Sha1 => hashed(s, std.enc.hex_str(std.crypto.sha1(s.text))),
+        .Sha256 => hashed(s, std.enc.hex_str(std.crypto.sha256(s.text))),
+        .Sha384 => hashed(s, std.enc.hex_str(std.crypto.sha384(s.text))),
+        .Sha512 => hashed(s, std.enc.hex_str(std.crypto.sha512(s.text))),
+        .Substr => {
+            let start = as_number(run, st, a[1])?
+            let length: Option<Number> = if a.len() > 2 { .Some(as_number(run, st, a[2])?) } else { .None }
+            .Some(.Text { text: substring(s.text, start, length), lang: s.lang })
+        }
+        .Contains => {
+            let t = string_of(run, st, a[1])?
+            if !compatible(s, t) { return .None }
+            flag(s.text.contains(t.text))
+        }
+        .StrStarts => {
+            let t = string_of(run, st, a[1])?
+            if !compatible(s, t) { return .None }
+            flag(s.text.starts_with(t.text))
+        }
+        .StrEnds => {
+            let t = string_of(run, st, a[1])?
+            if !compatible(s, t) { return .None }
+            flag(s.text.ends_with(t.text))
+        }
+        .StrBefore => {
+            let t = string_of(run, st, a[1])?
+            if !compatible(s, t) { return .None }
+            match find_in(s.text, t.text) {
+                .Some(at) => .Some(.Text { text: s.text[0..at].clone(), lang: s.lang.clone() }),
+                .None => .Some(plain("")),
+            }
+        }
+        .StrAfter => {
+            let t = string_of(run, st, a[1])?
+            if !compatible(s, t) { return .None }
+            match find_in(s.text, t.text) {
+                .Some(at) => .Some(.Text { text: s.text[at + t.text.len()..].clone(), lang: s.lang.clone() }),
+                .None => .Some(plain("")),
+            }
+        }
+        _ => .None,
+    }
+}
+
+/// A hash is defined for a plain string only.
+priv fn hashed(s: StrArg, move hex: str) -> Option<Value> {
+    if s.lang.len() > 0 { return .None }
+    .Some(plain(hex))
+}
+
+priv fn find_in(text: str, needle: str) -> Option<u64> {
+    try {
+        .Some(text.find(needle)?)
+    } catch {
+        NotFound { .. } => .None,
+    }
+}
+
+/// `SUBSTR` as XPath defines it: characters are numbered from 1, both numbers are rounded,
+/// and a character is kept when its position is at least `start` and less than `start + length`.
+priv fn substring(text: str, start: Number, length: Option<Number>) -> str {
+    let from = (start.to_f64() + 0.5).floor()
+    let until = match length {
+        .Some(n) => from + (n.to_f64() + 0.5).floor(),
+        .None => std.f64.INFINITY,
+    }
+    let out: str = ""
+    let position: f64 = 1.0
+    let at: u64 = 0
+    while at < text.len() {
+        let d = std.text.decode_char(text, at)
+        if position >= from && position < until { out.push(text[at..at + d.len]) }
+        at += d.len
+        position += 1.0
+    }
+    out
+}
+
+/// Percent-encodes every byte but the unreserved ones: letters, digits, `-`, `_`, `.` and `~`.
+priv fn encode_for_uri(text: str) -> str {
+    let hex: str = "0123456789ABCDEF"
+    let out: str = ""
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~' {
+            out.push(text[i..i + 1])
+        } else {
+            let hi = (c >> 4).to_u64()
+            let lo = (c & 15).to_u64()
+            out.push("%")
+            out.push(hex[hi..hi + 1])
+            out.push(hex[lo..lo + 1])
+        }
+    }
+    out
+}
+
+/// How many compiled patterns a query keeps before it starts over.
+priv const MATCHER_CACHE: u64 = 256
+
+/// Makes sure `run.matchers` holds the compiled form of a pattern with XPath flags, and
+/// returns its cache key. `.None` when the pattern or a flag is not supported.
+priv fn matcher_key(mut run: Run, pattern: str, flags: str) -> Option<str> {
+    let key = "$flags/$pattern"
+    if run.matchers.contains_str(key) { return .Some(key) }
+    let source: str = ""
+    let literal = false
+    let inline: str = ""
+    for i in 0..flags.len() {
+        let c = flags.byte(i)
+        if c == 'q' {
+            literal = true
+        } else if c == 'i' || c == 's' || c == 'm' || c == 'x' {
+            inline.push(flags[i..i + 1])
+        } else {
+            return .None
+        }
+    }
+    if inline.len() > 0 {
+        source.push("(?")
+        source.push(inline)
+        source.push(")")
+    }
+    if literal {
+        // The `q` flag: every character of the pattern stands for itself.
+        let i: u64 = 0
+        while i < pattern.len() {
+            let d = std.text.decode_char(pattern, i)
+            let c = pattern.byte(i)
+            if c < 128 && !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == ' ') { source.push("\\") }
+            source.push(pattern[i..i + d.len])
+            i += d.len
+        }
+    } else {
+        source.push(pattern)
+    }
+    let compiled = try {
+        Option.Some(regex.Matcher.compile(source, regex.CompileOptions {})?)
+    } catch {
+        regex.Refused { .. } => Option<regex.Matcher>.None,
+    }
+    let m = compiled?
+    if run.matchers.len() >= MATCHER_CACHE { run.matchers = matcher_map() }
+    run.matchers.insert(key.clone(), m)
+    .Some(key)
+}
+
+priv fn matcher_map() -> std.SecureMap<str, regex.Matcher> {
+    std.SecureMap.with_key(std.crypto.SipKey.from_bytes(b"blood-sparql-re!"))
+}
+
+/// `REGEX(text, pattern [, flags])`.
+priv fn regex_test(mut run: Run, st: rdf.store.Store, a: Vec<Value>) -> Option<Value> {
+    let text = string_of(run, st, a[0])?
+    let pattern = string_of(run, st, a[1])?
+    let flags: str = if a.len() > 2 { string_of(run, st, a[2])?.text } else { "" }
+    let key = matcher_key(mut run, pattern.text, flags)?
+    let m = run.matchers.get_view_str(key)?
+    flag(regex.is_match(m, text.text))
+}
+
+/// `REPLACE(text, pattern, replacement [, flags])`: every match is replaced, and `$N` in the
+/// replacement stands for the Nth group.
+priv fn regex_replace(mut run: Run, st: rdf.store.Store, a: Vec<Value>) -> Option<Value> {
+    let text = string_of(run, st, a[0])?
+    let pattern = string_of(run, st, a[1])?
+    let replacement = string_of(run, st, a[2])?
+    let flags: str = if a.len() > 3 { string_of(run, st, a[3])?.text } else { "" }
+    let key = matcher_key(mut run, pattern.text, flags)?
+    let m = run.matchers.get_view_str(key)?
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    for caps in m.captures_all(text.text) {
+        let .Some(span) = caps.get(0) else { continue }
+        // A pattern that matches the empty string would never finish replacing.
+        if span.hi == span.lo { return .None }
+        out.push_str(text.text[at..span.lo])
+        regex.expand_template_into(replacement.text, text.text, caps, mut out)
+        at = span.hi
+    }
+    out.push_str(text.text[at..])
+    let replaced = try {
+        Option.Some(out.to_str()?)
+    } catch {
+        std.Malformed { .. } => Option<str>.None,
+    }
+    .Some(.Text { text: replaced?, lang: text.lang })
+}

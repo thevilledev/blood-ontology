@@ -1,0 +1,615 @@
+/// Expression evaluation: values, the operators and their type rules. An error in an
+/// expression is `.None`, which a `FILTER` treats as false and a `BIND` as unbound.
+namespace sparql
+
+priv const XSD_STRING: str = "http://www.w3.org/2001/XMLSchema#string"
+priv const XSD_DATE_TIME: str = "http://www.w3.org/2001/XMLSchema#dateTime"
+priv const XSD_DATE: str = "http://www.w3.org/2001/XMLSchema#date"
+priv const XSD_DURATION: str = "http://www.w3.org/2001/XMLSchema#dayTimeDuration"
+priv const RDF_LANG_STRING: str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#langString"
+
+/// What an expression evaluates to. A term of the store or the query stays an id; a value the
+/// expression computes is held as itself and only becomes a term if something binds it.
+priv enum Value {
+    Term(rdf.TermId)
+    Bool(bool)
+    Number(Number)
+    /// A plain string, or a language-tagged one when `lang` is not empty.
+    Text { text: str, lang: str }
+    /// A literal of any other datatype.
+    Typed { lexical: str, datatype: str }
+    Iri(str)
+}
+
+/// The parts of a literal, whichever way a value holds it.
+priv struct Lit {
+    lexical: str
+    datatype: str
+    lang: str
+}
+
+/// A string argument: its characters and its language tag, which may be empty.
+priv struct StrArg {
+    text: str
+    lang: str
+}
+
+priv fn plain(move text: str) -> Value { .Text { text, lang: "" } }
+
+priv fn whole(n: i64) -> Value { .Number(Number.from_i64(n)) }
+
+priv fn kind_of(run: Run, st: rdf.store.Store, v: Value) -> rdf.Kind {
+    match v {
+        .Term(id) => term_kind(run.terms, st.dict, id),
+        .Iri(_) => .Iri,
+        _ => .Literal,
+    }
+}
+
+/// The literal a value is; `.None` for an IRI or a blank node.
+priv fn literal_of(run: Run, st: rdf.store.Store, v: Value) -> Option<Lit> {
+    match v {
+        .Term(id) => {
+            if term_kind(run.terms, st.dict, id) != .Literal { return .None }
+            .Some(Lit {
+                lexical: term_value(run.terms, st.dict, id).to_owned(),
+                datatype: term_datatype(run.terms, st.dict, id).to_owned(),
+                lang: term_lang(run.terms, st.dict, id).to_owned(),
+            })
+        }
+        .Bool(b) => .Some(Lit { lexical: if b { "true" } else { "false" }, datatype: XSD_BOOLEAN, lang: "" }),
+        .Number(n) => .Some(Lit { lexical: n.lexical(), datatype: n.datatype(), lang: "" }),
+        .Text { text, lang } => .Some(Lit { lexical: text.clone(), datatype: if lang.len() > 0 { RDF_LANG_STRING } else { XSD_STRING }, lang: lang.clone() }),
+        .Typed { lexical, datatype } => .Some(Lit { lexical: lexical.clone(), datatype: datatype.clone(), lang: "" }),
+        .Iri(_) => .None,
+    }
+}
+
+/// The term id of a value, interning it in the query's own terms when it is new.
+priv fn to_id(mut run: Run, st: rdf.store.Store, v: Value) -> rdf.TermId {
+    match v {
+        .Term(id) => id,
+        .Bool(b) => intern_literal(mut run.terms, st.dict, if b { "true" } else { "false" }, XSD_BOOLEAN, ""),
+        .Number(n) => intern_literal(mut run.terms, st.dict, n.lexical(), n.datatype(), ""),
+        .Text { text, lang } => intern_literal(mut run.terms, st.dict, text, if lang.len() > 0 { RDF_LANG_STRING } else { XSD_STRING }, lang),
+        .Typed { lexical, datatype } => intern_literal(mut run.terms, st.dict, lexical, datatype, ""),
+        .Iri(value) => intern_iri(mut run.terms, st.dict, value),
+    }
+}
+
+/// The number a value is; `.None` when it is not a numeric literal with a valid lexical form.
+priv fn as_number(run: Run, st: rdf.store.Store, v: Value) -> Option<Number> {
+    match v {
+        .Number(n) => .Some(n),
+        .Term(id) => {
+            if term_kind(run.terms, st.dict, id) != .Literal { return .None }
+            let kind = number_kind(term_datatype(run.terms, st.dict, id))?
+            parse_number(term_value(run.terms, st.dict, id), kind)
+        }
+        .Typed { lexical, datatype } => {
+            let kind = number_kind(datatype)?
+            parse_number(lexical, kind)
+        }
+        _ => .None,
+    }
+}
+
+/// The string a value is: a plain or language-tagged literal. `.None` for anything else.
+priv fn string_of(run: Run, st: rdf.store.Store, v: Value) -> Option<StrArg> {
+    match v {
+        .Text { text, lang } => .Some(StrArg { text: text.clone(), lang: lang.clone() }),
+        .Term(id) => {
+            if term_kind(run.terms, st.dict, id) != .Literal { return .None }
+            let datatype: view str = term_datatype(run.terms, st.dict, id)
+            if datatype != XSD_STRING && datatype != RDF_LANG_STRING { return .None }
+            .Some(StrArg { text: term_value(run.terms, st.dict, id).to_owned(), lang: term_lang(run.terms, st.dict, id).to_owned() })
+        }
+        .Typed { lexical, datatype } => {
+            if datatype != XSD_STRING { return .None }
+            .Some(StrArg { text: lexical.clone(), lang: "" })
+        }
+        _ => .None,
+    }
+}
+
+priv fn parse_bool(lexical: str) -> Option<bool> {
+    let text = lexical.trim()
+    if text == "true" || text == "1" { return .Some(true) }
+    if text == "false" || text == "0" { return .Some(false) }
+    .None
+}
+
+/// The effective boolean value: what a `FILTER` or a logical operator makes of a value.
+priv fn ebv(run: Run, st: rdf.store.Store, v: Value) -> Option<bool> {
+    if v is .Bool(b) { return .Some(b) }
+    if v is .Number(n) { return .Some(!n.is_falsy()) }
+    let lit = literal_of(run, st, v)?
+    if lit.datatype == XSD_BOOLEAN { return .Some(parse_bool(lit.lexical) ?? false) }
+    if lit.datatype == XSD_STRING || lit.datatype == RDF_LANG_STRING { return .Some(lit.lexical.len() > 0) }
+    if number_kind(lit.datatype) is .Some(kind) {
+        return match parse_number(lit.lexical, kind) {
+            .Some(n) => .Some(!n.is_falsy()),
+            .None => .Some(false),
+        }
+    }
+    .None
+}
+
+/// The value spaces the comparison operators know.
+@derive(Copy, Eq)
+priv enum Category {
+    Number
+    String
+    Lang
+    Boolean
+    DateTime
+    Date
+    Other
+}
+
+priv fn category(lit: Lit) -> Category {
+    if lit.lang.len() > 0 { return .Lang }
+    if lit.datatype == XSD_STRING { return .String }
+    if lit.datatype == XSD_BOOLEAN { return .Boolean }
+    if lit.datatype == XSD_DATE_TIME { return .DateTime }
+    if lit.datatype == XSD_DATE { return .Date }
+    if number_kind(lit.datatype).is_some() { return .Number }
+    .Other
+}
+
+/// The time a literal names, for the two datatypes that name one.
+priv fn time_of(lit: Lit) -> Option<DateTime> {
+    if lit.datatype == XSD_DATE_TIME { return parse_date_time(lit.lexical) }
+    if lit.datatype == XSD_DATE { return parse_date(lit.lexical) }
+    .None
+}
+
+/// `a = b`. `.None` when the two are literals whose values cannot be compared.
+priv fn value_equal(run: Run, st: rdf.store.Store, a: Value, b: Value) -> Option<bool> {
+    if a is .Term(x) && b is .Term(y) && x == y { return .Some(true) }
+    let ka = kind_of(run, st, a)
+    let kb = kind_of(run, st, b)
+    if ka != .Literal || kb != .Literal {
+        if ka != kb { return .Some(false) }
+        // Two IRIs, one of them computed. Blank nodes are never computed, so ids decided them.
+        if ka == .Iri { return .Some(iri_text(run, st, a) == iri_text(run, st, b)) }
+        return .Some(false)
+    }
+    if as_number(run, st, a) is .Some(x) && as_number(run, st, b) is .Some(y) {
+        return .Some(x.compare(y) is .Some(.Equal))
+    }
+    let la = literal_of(run, st, a)?
+    let lb = literal_of(run, st, b)?
+    let ca = category(la)
+    if ca == category(lb) {
+        if ca == .String { return .Some(la.lexical == lb.lexical) }
+        if ca == .Lang { return .Some(la.lexical == lb.lexical && la.lang == lb.lang) }
+        if ca == .Boolean && parse_bool(la.lexical) is .Some(x) && parse_bool(lb.lexical) is .Some(y) { return .Some(x == y) }
+        if (ca == .DateTime || ca == .Date) && time_of(la) is .Some(x) && time_of(lb) is .Some(y) {
+            return match x.compare(y) {
+                .Some(o) => .Some(o is .Equal),
+                .None => .None,
+            }
+        }
+    }
+    // Nothing known about the values: equal terms are equal, different terms are undecided.
+    if la.lexical == lb.lexical && la.datatype == lb.datatype && la.lang == lb.lang { return .Some(true) }
+    .None
+}
+
+priv fn iri_text(run: Run, st: rdf.store.Store, v: Value) -> str {
+    match v {
+        .Term(id) => term_value(run.terms, st.dict, id).to_owned(),
+        .Iri(value) => value.clone(),
+        _ => "",
+    }
+}
+
+/// How `a` orders against `b` for `<` and its siblings: numbers, plain strings, booleans and
+/// times each among themselves. `.None` for any other pair.
+priv fn value_order(run: Run, st: rdf.store.Store, a: Value, b: Value) -> Option<Ordering> {
+    if as_number(run, st, a) is .Some(x) && as_number(run, st, b) is .Some(y) { return x.compare(y) }
+    let la = literal_of(run, st, a)?
+    let lb = literal_of(run, st, b)?
+    let ca = category(la)
+    if ca != category(lb) { return .None }
+    if ca == .String { return .Some(std.text.cmp(la.lexical, lb.lexical)) }
+    if ca == .Boolean {
+        let x = parse_bool(la.lexical)?
+        let y = parse_bool(lb.lexical)?
+        if x == y { return .Some(.Equal) }
+        return .Some(if y { .Less } else { .Greater })
+    }
+    if ca == .DateTime || ca == .Date {
+        let x = time_of(la)?
+        let y = time_of(lb)?
+        return x.compare(y)
+    }
+    .None
+}
+
+/// True when two values are the same RDF term.
+priv fn same_term(run: Run, st: rdf.store.Store, a: Value, b: Value) -> bool {
+    if a is .Term(x) && b is .Term(y) { return x == y }
+    let ka = kind_of(run, st, a)
+    if ka != kind_of(run, st, b) { return false }
+    if ka == .Iri { return iri_text(run, st, a) == iri_text(run, st, b) }
+    if literal_of(run, st, a) is .Some(la) && literal_of(run, st, b) is .Some(lb) {
+        return la.lexical == lb.lexical && la.datatype == lb.datatype && la.lang == lb.lang
+    }
+    false
+}
+
+/// The total order `ORDER BY`, `MIN` and `MAX` use over term ids, 0 being unbound: unbound,
+/// then blank nodes, then IRIs, then literals, comparable literals by value.
+priv fn order_ids(run: Run, st: rdf.store.Store, a: u32, b: u32) -> Ordering {
+    if a == b { return .Equal }
+    if a == 0 { return .Less }
+    if b == 0 { return .Greater }
+    let x = rdf.TermId { raw: a }
+    let y = rdf.TermId { raw: b }
+    let ka = term_kind(run.terms, st.dict, x)
+    let kb = term_kind(run.terms, st.dict, y)
+    if ka != kb { return kind_rank(ka).cmp(kind_rank(kb)) }
+    if ka != .Literal { return std.text.cmp(term_value(run.terms, st.dict, x), term_value(run.terms, st.dict, y)) }
+    if value_order(run, st, .Term(x), .Term(y)) is .Some(o) && !(o is .Equal) { return o }
+    let by_text = std.text.cmp(term_value(run.terms, st.dict, x), term_value(run.terms, st.dict, y))
+    if !(by_text is .Equal) { return by_text }
+    let by_type = std.text.cmp(term_datatype(run.terms, st.dict, x), term_datatype(run.terms, st.dict, y))
+    if !(by_type is .Equal) { return by_type }
+    std.text.cmp(term_lang(run.terms, st.dict, x), term_lang(run.terms, st.dict, y))
+}
+
+priv fn kind_rank(k: rdf.Kind) -> u8 {
+    match k {
+        .DefaultGraph => 0,
+        .Blank => 1,
+        .Iri => 2,
+        .Literal => 3,
+    }
+}
+
+/// The value of variable `i`: from the row, or from the row an enclosing `EXISTS` runs for.
+priv fn var_value(run: Run, row: [u32], i: u32) -> u32 {
+    let v = row[i.to_u64()]
+    if v == 0 && run.outer.len() > 0 { run.outer[i.to_u64()] } else { v }
+}
+
+/// Evaluates an expression for one row.
+priv fn eval_expr(plan: Plan, mut run: Run, st: rdf.store.Store, e: CExpr, row: [u32]) -> Option<Value> {
+    match e {
+        .Var(i) => {
+            let id = var_value(run, row, i)
+            if id == 0 { .None } else { .Some(.Term(rdf.TermId { raw: id })) }
+        }
+        .Const(id) => .Some(.Term(id)),
+        .Call { f, args } => call(plan, mut run, st, f, args, row),
+        .Function { iri, args } => {
+            if args.len() != 1 { return .None }
+            let v = eval_expr(plan, mut run, st, args[0], row)?
+            cast(run, st, iri, v)
+        }
+        .Exists { op, negated } => {
+            let found = exists(plan, mut run, st, op, row)
+            .Some(.Bool(found != negated))
+        }
+    }
+}
+
+/// The effective boolean value of an expression for one row.
+priv fn test_expr(plan: Plan, mut run: Run, st: rdf.store.Store, e: CExpr, row: [u32]) -> Option<bool> {
+    let v = eval_expr(plan, mut run, st, e, row)?
+    ebv(run, st, v)
+}
+
+priv fn is_true(b: Option<bool>) -> bool { b ?? false }
+
+priv fn is_false(b: Option<bool>) -> bool { !(b ?? true) }
+
+priv fn flag(b: bool) -> Option<Value> { .Some(.Bool(b)) }
+
+/// Operators that do not evaluate every argument first, then everything else.
+priv fn call(plan: Plan, mut run: Run, st: rdf.store.Store, f: Func, args: [CExpr], row: [u32]) -> Option<Value> {
+    if f == .Or || f == .And {
+        let a = test_expr(plan, mut run, st, args[0], row)
+        let b = test_expr(plan, mut run, st, args[1], row)
+        if f == .Or {
+            if is_true(a) || is_true(b) { return flag(true) }
+            if is_false(a) && is_false(b) { return flag(false) }
+            return .None
+        }
+        if is_false(a) || is_false(b) { return flag(false) }
+        if is_true(a) && is_true(b) { return flag(true) }
+        return .None
+    }
+    if f == .Bound {
+        if args[0] is .Var(i) { return flag(var_value(run, row, i) != 0) }
+        return .None
+    }
+    if f == .Coalesce {
+        for a in args {
+            if eval_expr(plan, mut run, st, a, row) is .Some(v) { return .Some(v) }
+        }
+        return .None
+    }
+    if f == .If {
+        let cond = test_expr(plan, mut run, st, args[0], row)?
+        return eval_expr(plan, mut run, st, if cond { args[1] } else { args[2] }, row)
+    }
+    if f == .In || f == .NotIn {
+        let left = eval_expr(plan, mut run, st, args[0], row)?
+        let undecided = false
+        for i in 1..args.len() {
+            let same: Option<bool> = .None
+            if eval_expr(plan, mut run, st, args[i], row) is .Some(right) { same = value_equal(run, st, left, right) }
+            if is_true(same) { return flag(f == .In) }
+            if same.is_none() { undecided = true }
+        }
+        if undecided { return .None }
+        return flag(f == .NotIn)
+    }
+    let vals: Vec<Value> = []
+    for a in args { vals.push(eval_expr(plan, mut run, st, a, row)?) }
+    apply(mut run, st, f, vals)
+}
+
+/// Applies an operator or function to evaluated arguments.
+priv fn apply(mut run: Run, st: rdf.store.Store, f: Func, a: Vec<Value>) -> Option<Value> {
+    match f {
+        .Not => {
+            let b = ebv(run, st, a[0])?
+            flag(!b)
+        }
+        .Eq => {
+            let same = value_equal(run, st, a[0], a[1])?
+            flag(same)
+        }
+        .Ne => {
+            let same = value_equal(run, st, a[0], a[1])?
+            flag(!same)
+        }
+        .Lt => {
+            let o = value_order(run, st, a[0], a[1])?
+            flag(o is .Less)
+        }
+        .Gt => {
+            let o = value_order(run, st, a[0], a[1])?
+            flag(o is .Greater)
+        }
+        .Le => {
+            let o = value_order(run, st, a[0], a[1])?
+            flag(!(o is .Greater))
+        }
+        .Ge => {
+            let o = value_order(run, st, a[0], a[1])?
+            flag(!(o is .Less))
+        }
+        .Add => arithmetic(run, st, a, .Add),
+        .Sub => arithmetic(run, st, a, .Sub),
+        .Mul => arithmetic(run, st, a, .Mul),
+        .Div => arithmetic(run, st, a, .Div),
+        .Neg => {
+            let n = as_number(run, st, a[0])?
+            .Some(.Number(n.negated()))
+        }
+        .Pos => {
+            let n = as_number(run, st, a[0])?
+            .Some(.Number(n))
+        }
+        .Abs => rounding(run, st, a, .Abs),
+        .Ceil => rounding(run, st, a, .Ceil),
+        .Floor => rounding(run, st, a, .Floor),
+        .Round => rounding(run, st, a, .Round),
+        .SameTerm => flag(same_term(run, st, a[0], a[1])),
+        .IsIri => flag(kind_of(run, st, a[0]) == .Iri),
+        .IsBlank => flag(kind_of(run, st, a[0]) == .Blank),
+        .IsLiteral => flag(kind_of(run, st, a[0]) == .Literal),
+        .IsNumeric => flag(as_number(run, st, a[0]).is_some()),
+        .Str => {
+            if kind_of(run, st, a[0]) == .Iri { return .Some(plain(iri_text(run, st, a[0]))) }
+            let lit = literal_of(run, st, a[0])?
+            .Some(plain(lit.lexical))
+        }
+        .Lang => {
+            let lit = literal_of(run, st, a[0])?
+            .Some(plain(lit.lang))
+        }
+        .Datatype => {
+            let lit = literal_of(run, st, a[0])?
+            .Some(.Iri(lit.datatype))
+        }
+        .Iri => {
+            if kind_of(run, st, a[0]) == .Iri { return .Some(a[0].clone()) }
+            let s = string_of(run, st, a[0])?
+            if s.lang.len() > 0 { return .None }
+            .Some(.Iri(iri.resolve(run.base, s.text)))
+        }
+        .BNode => {
+            if a.len() == 0 { return .Some(.Term(fresh_blank(mut run.terms, st.dict))) }
+            let s = string_of(run, st, a[0])?
+            if s.lang.len() > 0 { return .None }
+            // The same string names the same node within one row and a new one in the next.
+            if run.labels_tick != run.tick {
+                run.labels = Map.new()
+                run.labels_tick = run.tick
+            }
+            if run.labels.lookup_str(s.text) is .Some(id) { return .Some(.Term(id)) }
+            let id = fresh_blank(mut run.terms, st.dict)
+            run.labels.insert(s.text, id)
+            .Some(.Term(id))
+        }
+        .Rand => .Some(.Number(.Double((next_random(mut run) >> 11).to_f64() / 9007199254740992.0))),
+        .Now => .Some(.Typed { lexical: run.now.clone(), datatype: XSD_DATE_TIME }),
+        .Uuid => {
+            let out: str = "urn:uuid:"
+            push_uuid(mut run, mut out)
+            .Some(.Iri(out))
+        }
+        .StrUuid => {
+            let out: str = ""
+            push_uuid(mut run, mut out)
+            .Some(plain(out))
+        }
+        .LangMatches => {
+            let tag = string_of(run, st, a[0])?
+            let range = string_of(run, st, a[1])?
+            flag(lang_matches(tag.text, range.text))
+        }
+        .StrLang => {
+            let s = string_of(run, st, a[0])?
+            let tag = string_of(run, st, a[1])?
+            if s.lang.len() > 0 || tag.lang.len() > 0 || tag.text.len() == 0 { return .None }
+            .Some(.Text { text: s.text, lang: std.text.ascii_lower_str(tag.text) })
+        }
+        .StrDt => {
+            let s = string_of(run, st, a[0])?
+            if s.lang.len() > 0 || kind_of(run, st, a[1]) != .Iri { return .None }
+            let datatype = iri_text(run, st, a[1])
+            if datatype == XSD_STRING { return .Some(plain(s.text)) }
+            .Some(.Typed { lexical: s.text, datatype })
+        }
+        .Regex => regex_test(mut run, st, a),
+        .Replace => regex_replace(mut run, st, a),
+        .Year => time_part(run, st, a, 0),
+        .Month => time_part(run, st, a, 1),
+        .Day => time_part(run, st, a, 2),
+        .Hours => time_part(run, st, a, 3),
+        .Minutes => time_part(run, st, a, 4),
+        .Seconds => time_part(run, st, a, 5),
+        .Timezone => {
+            let dt = date_time_of(run, st, a[0])?
+            let lexical = dt.zone_duration()?
+            .Some(.Typed { lexical, datatype: XSD_DURATION })
+        }
+        .Tz => {
+            let dt = date_time_of(run, st, a[0])?
+            .Some(plain(dt.zone_text()))
+        }
+        _ => string_function(run, st, f, a),
+    }
+}
+
+priv fn arithmetic(run: Run, st: rdf.store.Store, a: Vec<Value>, op: Arith) -> Option<Value> {
+    let x = as_number(run, st, a[0])?
+    let y = as_number(run, st, a[1])?
+    let r = x.combine(op, y)?
+    .Some(.Number(r))
+}
+
+priv fn rounding(run: Run, st: rdf.store.Store, a: Vec<Value>, how: Rounding) -> Option<Value> {
+    let n = as_number(run, st, a[0])?
+    let r = n.rounded(how)?
+    .Some(.Number(r))
+}
+
+priv fn date_time_of(run: Run, st: rdf.store.Store, v: Value) -> Option<DateTime> {
+    let lit = literal_of(run, st, v)?
+    if lit.datatype != XSD_DATE_TIME { return .None }
+    parse_date_time(lit.lexical)
+}
+
+/// One field of a date-time: 0 year, 1 month, 2 day, 3 hours, 4 minutes, 5 seconds.
+priv fn time_part(run: Run, st: rdf.store.Store, a: Vec<Value>, part: u8) -> Option<Value> {
+    let dt = date_time_of(run, st, a[0])?
+    match part {
+        0 => .Some(whole(dt.year)),
+        1 => .Some(whole(dt.month.to_i64())),
+        2 => .Some(whole(dt.day.to_i64())),
+        3 => .Some(whole(dt.hour.to_i64())),
+        4 => .Some(whole(dt.minute.to_i64())),
+        _ => {
+            let total = dt.second.to_i64() * 1_000_000_000 + dt.nanos.to_i64()
+            let seconds = try {
+                Option.Some(decimal.Decimal.from_i64_scale(total, 9)?)
+            } catch {
+                decimal.InvalidScale { .. } => Option<decimal.Decimal>.None,
+            }
+            let d = seconds?
+            .Some(.Number(.Decimal(d.normalize())))
+        }
+    }
+}
+
+/// `langMatches`: `*` takes any tag, otherwise the range must be the tag or a prefix of it
+/// that ends at a hyphen. Case does not count.
+priv fn lang_matches(tag: str, range: str) -> bool {
+    if range == "*" { return tag.len() > 0 }
+    let t = std.text.ascii_lower_str(tag)
+    let r = std.text.ascii_lower_str(range)
+    if t == r { return true }
+    t.len() > r.len() && t.starts_with(r) && t.byte(r.len()) == '-'
+}
+
+@overflow(wrap)
+priv fn next_random(mut run: Run) -> u64 {
+    let x = run.rng
+    x ^= x >> 12
+    x ^= x << 25
+    x ^= x >> 27
+    run.rng = x
+    x * 0x2545F4914F6CDD1D
+}
+
+/// Appends a version 4 UUID made from the query's own random stream.
+priv fn push_uuid(mut run: Run, mut out: str) {
+    let hi = (next_random(mut run) & 0xFFFFFFFFFFFF0FFF) | 0x4000
+    let lo = (next_random(mut run) & 0x3FFFFFFFFFFFFFFF) | 0x8000000000000000
+    let hex: str = ""
+    push_hex16(mut hex, hi)
+    push_hex16(mut hex, lo)
+    out.push(hex[0..8])
+    out.push("-")
+    out.push(hex[8..12])
+    out.push("-")
+    out.push(hex[12..16])
+    out.push("-")
+    out.push(hex[16..20])
+    out.push("-")
+    out.push(hex[20..32])
+}
+
+priv fn push_hex16(mut out: str, v: u64) {
+    let digits: str = "0123456789abcdef"
+    for i in 0..16u64 {
+        let nibble = (v >> ((15 - i) * 4)) & 15
+        out.push(digits[nibble..nibble + 1])
+    }
+}
+
+/// The XSD constructor functions: `xsd:integer(?x)` and the rest.
+priv fn cast(run: Run, st: rdf.store.Store, name: str, v: Value) -> Option<Value> {
+    if !name.starts_with(XSD) { return .None }
+    let to: view str = name[XSD.len()..]
+    if to == "string" {
+        if kind_of(run, st, v) == .Iri { return .Some(plain(iri_text(run, st, v))) }
+        let lit = literal_of(run, st, v)?
+        return .Some(plain(lit.lexical))
+    }
+    let lit = literal_of(run, st, v)?
+    let from = category(lit)
+    if to == "boolean" {
+        if as_number(run, st, v) is .Some(n) { return flag(!n.is_falsy()) }
+        if from != .Boolean && from != .String { return .None }
+        let b = parse_bool(lit.lexical)?
+        return flag(b)
+    }
+    if to == "dateTime" || to == "date" {
+        if from != .String && lit.datatype != name { return .None }
+        let valid = if to == "date" { parse_date(lit.lexical) } else { parse_date_time(lit.lexical) }
+        if valid.is_none() { return .None }
+        return .Some(.Typed { lexical: lit.lexical, datatype: name.clone() })
+    }
+    let kind = number_kind(name)?
+    if as_number(run, st, v) is .Some(n) {
+        let r = n.cast(kind)?
+        return .Some(.Number(r))
+    }
+    if from == .Boolean {
+        let b = parse_bool(lit.lexical)?
+        let r = Number.from_i64(if b { 1 } else { 0 }).cast(kind)?
+        return .Some(.Number(r))
+    }
+    if from != .String { return .None }
+    let r = parse_number(lit.lexical, kind)?
+    .Some(.Number(r))
+}
