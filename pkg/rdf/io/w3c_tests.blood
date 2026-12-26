@@ -1,63 +1,115 @@
-/// Runs the W3C syntax suites in `third_party/rdf-tests`. Until the Turtle parser exists the
-/// manifests are scanned line by line for each test's type and action file.
+/// Runs the W3C suites in `third_party/rdf-tests`. Each manifest is itself Turtle, read with
+/// the parser under test.
 namespace rdf.io
 
 priv const SUITES: str = "third_party/rdf-tests/rdf/rdf11"
+priv const SUITES_IRI: str = "https://w3c.github.io/rdf-tests/rdf/rdf11/"
+priv const MF: str = "http://www.w3.org/2001/sw/DataAccess/tests/test-manifest#"
+priv const RDFT: str = "http://www.w3.org/ns/rdftest#"
+
+@derive(Copy, Eq)
+priv enum Format {
+    NTriples
+    NQuads
+    Turtle
+    TriG
+}
 
 priv struct Case {
     name: str
-    positive: bool
-    file: str
+    /// The test class without its namespace, such as `TestTurtleEval`.
+    kind: str
+    /// File names inside the suite directory; `result` is empty for a syntax test.
+    action: str
+    result: str
 }
 
-/// The text between the first `open` and the next `close` in `line`, or "" when either is missing.
-priv fn between(line: str, open: str, close: str) -> str {
-    let from = (line.find(open) ?? line.len()) + open.len()
-    if from > line.len() { return "" }
-    let to = line.find_from(close, from) ?? line.len()
-    if to >= line.len() { return "" }
-    let part: view str = line[from..to]
-    part.to_owned()
+priv fn parse_as(format: Format, text: str, base: str, mut ds: rdf.Dataset) fails { SyntaxError } {
+    match format {
+        .NTriples => parse_ntriples(text, mut ds)?,
+        .NQuads => parse_nquads(text, mut ds)?,
+        .Turtle => {
+            let _ = parse_turtle(text, base, mut ds)?
+        }
+        .TriG => {
+            let _ = parse_trig(text, base, mut ds)?
+        }
+    }
 }
 
-priv fn manifest_cases(manifest: str) -> Vec<Case> {
-    let cases: Vec<Case> = []
-    let lines = manifest.lines()
-    for i in 0..lines.len() {
-        if lines[i].starts_with("<#") && lines[i].contains(" rdft:Test") {
-            let file: str = ""
-            let j = i
-            while j < lines.len() && file.len() == 0 {
-                if lines[j].contains("mf:action") { file = between(lines[j], "<", ">") }
-                j += 1
+/// The object of the first `subject predicate ?o` statement, as a file name inside the suite.
+priv fn file_of(ds: rdf.Dataset, subject: rdf.TermId, predicate: Option<rdf.TermId>, suite_iri: str) -> str {
+    let .Some(p) = predicate else { return "" }
+    for q in ds.quads() {
+        if q.s == subject && q.p == p {
+            let value: view str = ds.dict.value(q.o)
+            if value.starts_with(suite_iri) {
+                let name: view str = value[suite_iri.len()..]
+                return name.to_owned()
             }
+        }
+    }
+    ""
+}
+
+priv fn load_cases(suite: str) -> Vec<Case> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, SyntaxError } {
+    let suite_iri = "$SUITES_IRI$suite/"
+    let manifest = std.sys.Fs.read_text(std.path.join(std.path.join(SUITES, suite), "manifest.ttl"))?
+    let ds = rdf.Dataset.new()
+    let _ = parse_turtle(manifest, "${suite_iri}manifest.ttl", mut ds)?
+    let action = ds.dict.find_iri("${MF}action")
+    let result = ds.dict.find_iri("${MF}result")
+    let cases: Vec<Case> = []
+    let .Some(rdf_type) = ds.dict.find_iri(rdf.vocab.RDF_TYPE) else { return cases }
+    for q in ds.quads() {
+        let class: view str = ds.dict.value(q.o)
+        if q.p == rdf_type && class.starts_with("${RDFT}Test") {
+            let subject: view str = ds.dict.value(q.s)
+            let hash = subject.find("#") ?? 0
+            let name: view str = subject[hash + 1..]
+            let kind: view str = class[RDFT.len()..]
             cases.push(Case {
-                name: between(lines[i], "<#", ">"),
-                positive: lines[i].contains("PositiveSyntax"),
-                file,
+                name: name.to_owned(),
+                kind: kind.to_owned(),
+                action: file_of(ds, q.s, action, suite_iri),
+                result: file_of(ds, q.s, result, suite_iri),
             })
         }
     }
     cases
 }
 
-/// Runs every case in `dir` and returns the names of those with the wrong outcome.
-priv fn check_suite(dir: str, quads: bool, want_cases: u64) needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError, std.Malformed } {
-    let manifest = std.sys.Fs.read_text(std.path.join(dir, "manifest.ttl"))?
-    let cases = manifest_cases(manifest)
+/// Reads and parses one file of a suite. A file that is not UTF-8 counts as a syntax error.
+priv fn parse_file(suite: str, file: str, format: Format, mut ds: rdf.Dataset) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(std.path.join(std.path.join(SUITES, suite), file))?
+    try {
+        let text = std.text.from_utf8(bytes)?
+        parse_as(format, text, "$SUITES_IRI$suite/$file", mut ds)?
+        true
+    } catch {
+        SyntaxError { .. } => false,
+        std.Malformed { .. } => false,
+    }
+}
+
+/// True when the case has the outcome its kind asks for.
+priv fn case_passes(suite: str, t: Case, format: Format, result_format: Format) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let got = rdf.Dataset.new()
+    let parsed = parse_file(suite, t.action, format, mut got)?
+    if t.kind.ends_with("PositiveSyntax") { return parsed }
+    if t.kind.ends_with("NegativeSyntax") || t.kind.ends_with("NegativeEval") { return !parsed }
+    if !parsed { return false }
+    let want = rdf.Dataset.new()
+    if !parse_file(suite, t.result, result_format, mut want)? { return false }
+    rdf.isomorphic(got, want)
+}
+
+/// Runs every case of a suite and checks that none has the wrong outcome.
+priv fn check_suite(suite: str, format: Format, result_format: Format, want_cases: u64) needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError, std.Malformed, SyntaxError } {
+    let cases = load_cases(suite)?
     let wrong: Vec<str> = []
     for t in cases {
-        let bytes = std.sys.Fs.read(std.path.join(dir, t.file))?
-        let parsed = try {
-            let text = std.text.from_utf8(bytes)?
-            let ds = rdf.Dataset.new()
-            if quads { parse_nquads(text, mut ds)? } else { parse_ntriples(text, mut ds)? }
-            true
-        } catch {
-            SyntaxError { .. } => false,
-            std.Malformed { .. } => false,
-        }
-        if parsed != t.positive { wrong.push(t.name.clone()) }
+        if !case_passes(suite, t, format, result_format)? { wrong.push(t.name.clone()) }
     }
     let wrong_names = std.text.join(wrong, " ")
     assert wrong_names == ""
@@ -67,13 +119,27 @@ priv fn check_suite(dir: str, quads: bool, want_cases: u64) needs { std.sys.Fs, 
 @tag("w3c")
 test "W3C N-Triples syntax suite" {
     provide { std.sys.Host } {
-        check_suite(std.path.join(SUITES, "rdf-n-triples"), false, 70)?
+        check_suite("rdf-n-triples", .NTriples, .NTriples, 70)?
     }
 }
 
 @tag("w3c")
 test "W3C N-Quads syntax suite" {
     provide { std.sys.Host } {
-        check_suite(std.path.join(SUITES, "rdf-n-quads"), true, 87)?
+        check_suite("rdf-n-quads", .NQuads, .NQuads, 87)?
+    }
+}
+
+@tag("w3c")
+test "W3C Turtle syntax and evaluation suite" {
+    provide { std.sys.Host } {
+        check_suite("rdf-turtle", .Turtle, .NTriples, 313)?
+    }
+}
+
+@tag("w3c")
+test "W3C TriG syntax and evaluation suite" {
+    provide { std.sys.Host } {
+        check_suite("rdf-trig", .TriG, .NQuads, 357)?
     }
 }

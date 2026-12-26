@@ -142,3 +142,11 @@ test "arbitrary text parses or fails cleanly" (seed: u64, mut random: std.Tape) 
     assert again.len() == ds.len()
     assert parsed || ds.len() <= count
 }
+
+test "two documents with the same blank label give two nodes" {
+    let ds = rdf.Dataset.new()
+    parse_ntriples("_:a <http://e/p> \"one\" .", mut ds)?
+    parse_ntriples("_:a <http://e/p> \"two\" .", mut ds)?
+    assert ds.len() == 2
+    assert ds.quads()[0].s != ds.quads()[1].s
+}

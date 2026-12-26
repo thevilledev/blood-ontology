@@ -208,3 +208,32 @@ priv fn space_at(key: str) -> u64 {
     }
     key.len()
 }
+
+/// The id of the blank node with this label if the dictionary holds it. Adds nothing.
+pub fn Dictionary.find_blank(d: Dictionary, label: str) -> Option<TermId> {
+    let key: str = "B"
+    key.push(label)
+    d.find_key(key)
+}
+
+/// The blank node labels of one document. A label means the same node throughout a document
+/// and a different node in every other, so each parse gets its own scope.
+///
+/// A label keeps its text when the dictionary has no blank node of that name yet, which is
+/// the usual case and keeps output readable. Otherwise the node gets a generated label.
+pub struct BlankScope {
+    priv labels: std.SecureMap<str, TermId>
+}
+
+/// A scope that has seen no labels.
+pub fn BlankScope.new() -> BlankScope {
+    BlankScope { labels: std.SecureMap.with_key(std.crypto.SipKey.from_bytes(b"blood-rdf-blank!")) }
+}
+
+/// The node this document means by `label`.
+pub fn BlankScope.node(mut scope: BlankScope, mut d: Dictionary, label: str) -> TermId {
+    if scope.labels.get_cloned_str(label) is .Some(id) { return id }
+    let id = if d.find_blank(label).is_some() { d.fresh_blank() } else { d.blank(label) }
+    scope.labels.insert(label.clone(), id)
+    id
+}

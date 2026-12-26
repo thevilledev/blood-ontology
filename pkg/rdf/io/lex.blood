@@ -101,15 +101,15 @@ priv fn hex_value(c: u8) -> u32 {
     16
 }
 
-/// Reads a `"..."` string on one line, decoding its escapes.
-priv fn read_quoted(text: str, mut at: u64, mut out: str) fails { SyntaxError } {
+/// Reads a string on one line that opens and closes with `quote`, decoding its escapes.
+priv fn read_quoted(text: str, mut at: u64, mut out: str, quote: u8) fails { SyntaxError } {
     let n = text.len()
     let open = at
     at += 1
     let run = at
     while at < n {
         let c = text.byte(at)
-        if c == '"' {
+        if c == quote {
             push_run(mut out, text, run, at)
             at += 1
             return
@@ -126,6 +126,33 @@ priv fn read_quoted(text: str, mut at: u64, mut out: str) fails { SyntaxError } 
         }
     }
     fail error_at(text, open, "string is missing its closing quote")
+}
+
+/// Reads a long string that opens and closes with three `quote`s. It may hold line breaks
+/// and one or two quotes in a row.
+priv fn read_long_quoted(text: str, mut at: u64, mut out: str, quote: u8) fails { SyntaxError } {
+    let n = text.len()
+    let open = at
+    at += 3
+    let run = at
+    while at < n {
+        let c = text.byte(at)
+        if c == quote && at + 2 < n && text.byte(at + 1) == quote && text.byte(at + 2) == quote {
+            push_run(mut out, text, run, at)
+            at += 3
+            return
+        }
+        if c == '\\' {
+            push_run(mut out, text, run, at)
+            at += 1
+            if at >= n { fail error_at(text, at - 1, "escape is cut short") }
+            read_string_escape(text, mut at, mut out)?
+            run = at
+        } else {
+            at += 1
+        }
+    }
+    fail error_at(text, open, "long string is missing its closing quotes")
 }
 
 /// Decodes one escape in a string with `at` on the byte after the backslash.

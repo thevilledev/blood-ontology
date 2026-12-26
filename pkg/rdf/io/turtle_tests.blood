@@ -1,0 +1,259 @@
+namespace rdf.io
+
+priv const BASE: str = "http://example.org/doc"
+
+priv fn turtle(text: str) -> rdf.Dataset fails { SyntaxError } {
+    let ds = rdf.Dataset.new()
+    let _ = parse_turtle(text, BASE, mut ds)?
+    ds
+}
+
+priv fn trig(text: str) -> rdf.Dataset fails { SyntaxError } {
+    let ds = rdf.Dataset.new()
+    let _ = parse_trig(text, BASE, mut ds)?
+    ds
+}
+
+priv fn nquads(text: str) -> rdf.Dataset fails { SyntaxError } {
+    let ds = rdf.Dataset.new()
+    parse_nquads(text, mut ds)?
+    ds
+}
+
+/// The error parsing `text` as TriG gives, or one at 0:0 when it parses.
+priv fn trig_error(text: str) -> SyntaxError {
+    let ds = rdf.Dataset.new()
+    try {
+        let _ = parse_trig(text, BASE, mut ds)?
+        SyntaxError { line: 0, col: 0, msg: "parsed" }
+    } catch {
+        e => e
+    }
+}
+
+/// True when the Turtle text means exactly these N-Quads.
+priv fn means(turtle_text: str, nquads_text: str) -> bool fails { SyntaxError } {
+    rdf.isomorphic(turtle(turtle_text)?, nquads(nquads_text)?)
+}
+
+test "prefixes, a, semicolons and commas" {
+    assert means(
+        "@prefix e: <http://e/> .\nPREFIX f: <http://f/>\ne:s a e:C ; e:p e:o1 , f:o2 ; .",
+        "<http://e/s> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://e/C> .\n<http://e/s> <http://e/p> <http://e/o1> .\n<http://e/s> <http://e/p> <http://f/o2> .",
+    )?
+}
+
+test "relative IRIs resolve against the base, and @base changes it" {
+    assert means(
+        "<s> <p> <#o> .\n@base <http://other.example/dir/> .\n<s> <p> <../o> .\nBASE <sub/>\n<s> <p> <> .",
+        "<http://example.org/s> <http://example.org/p> <http://example.org/doc#o> .\n<http://other.example/dir/s> <http://other.example/dir/p> <http://other.example/o> .\n<http://other.example/dir/sub/s> <http://other.example/dir/sub/p> <http://other.example/dir/sub/> .",
+    )?
+}
+
+test "a relative IRI with no base is an error" {
+    let ds = rdf.Dataset.new()
+    let refused = try {
+        let _ = parse_turtle("<s> <http://e/p> <http://e/o> .", "", mut ds)?
+        false
+    } catch {
+        SyntaxError { line, col, .. } => line == 1 && col == 1,
+    }
+    assert refused
+}
+
+test "numbers and booleans take their XSD datatypes" {
+    assert means(
+        "@prefix e: <http://e/> .\ne:s e:p 1 , -2 , +3.5 , .5 , 1e3 , -1.5E-2 , 1.e0 , true , false .",
+        "<http://e/s> <http://e/p> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<http://e/s> <http://e/p> \"-2\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<http://e/s> <http://e/p> \"+3.5\"^^<http://www.w3.org/2001/XMLSchema#decimal> .\n<http://e/s> <http://e/p> \".5\"^^<http://www.w3.org/2001/XMLSchema#decimal> .\n<http://e/s> <http://e/p> \"1e3\"^^<http://www.w3.org/2001/XMLSchema#double> .\n<http://e/s> <http://e/p> \"-1.5E-2\"^^<http://www.w3.org/2001/XMLSchema#double> .\n<http://e/s> <http://e/p> \"1.e0\"^^<http://www.w3.org/2001/XMLSchema#double> .\n<http://e/s> <http://e/p> \"true\"^^<http://www.w3.org/2001/XMLSchema#boolean> .\n<http://e/s> <http://e/p> \"false\"^^<http://www.w3.org/2001/XMLSchema#boolean> .",
+    )?
+}
+
+test "an integer may end the statement with no space before the dot" {
+    assert means(
+        "<http://e/s> <http://e/p> 1.\n<http://e/s> <http://e/q> 2 .",
+        "<http://e/s> <http://e/p> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<http://e/s> <http://e/q> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .",
+    )?
+}
+
+test "every string form, with tags and datatypes" {
+    assert means(
+        "@prefix e: <http://e/> .\ne:s e:p 'single' , \"double\" , '''long\n'one' ''two''' , \"\"\"long \"q\" \\t\"\"\" , \"tagged\"@en-GB , 'typed'^^e:dt , \"typed\"^^<http://e/dt2> .",
+        "<http://e/s> <http://e/p> \"single\" .\n<http://e/s> <http://e/p> \"double\" .\n<http://e/s> <http://e/p> \"long\\n'one' ''two\" .\n<http://e/s> <http://e/p> \"long \\\"q\\\" \\t\" .\n<http://e/s> <http://e/p> \"tagged\"@en-gb .\n<http://e/s> <http://e/p> \"typed\"^^<http://e/dt> .\n<http://e/s> <http://e/p> \"typed\"^^<http://e/dt2> .",
+    )?
+}
+
+test "blank node property lists and anonymous nodes" {
+    assert means(
+        "@prefix e: <http://e/> .\ne:s e:p [ e:q \"x\" ; e:r [ ] ] .\n[ e:q \"y\" ] .\n[] e:q \"z\" .\n_:n e:q _:n .",
+        "<http://e/s> <http://e/p> _:a .\n_:a <http://e/q> \"x\" .\n_:a <http://e/r> _:b .\n_:c <http://e/q> \"y\" .\n_:d <http://e/q> \"z\" .\n_:e <http://e/q> _:e .",
+    )?
+}
+
+test "collections become rdf:first and rdf:rest chains" {
+    assert means(
+        "@prefix e: <http://e/> .\ne:s e:p ( 1 e:x ( ) ) .\n( \"head\" ) e:q () .",
+        "<http://e/s> <http://e/p> _:l1 .\n_:l1 <http://www.w3.org/1999/02/22-rdf-syntax-ns#first> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n_:l1 <http://www.w3.org/1999/02/22-rdf-syntax-ns#rest> _:l2 .\n_:l2 <http://www.w3.org/1999/02/22-rdf-syntax-ns#first> <http://e/x> .\n_:l2 <http://www.w3.org/1999/02/22-rdf-syntax-ns#rest> _:l3 .\n_:l3 <http://www.w3.org/1999/02/22-rdf-syntax-ns#first> <http://www.w3.org/1999/02/22-rdf-syntax-ns#nil> .\n_:l3 <http://www.w3.org/1999/02/22-rdf-syntax-ns#rest> <http://www.w3.org/1999/02/22-rdf-syntax-ns#nil> .\n_:h <http://www.w3.org/1999/02/22-rdf-syntax-ns#first> \"head\" .\n_:h <http://www.w3.org/1999/02/22-rdf-syntax-ns#rest> <http://www.w3.org/1999/02/22-rdf-syntax-ns#nil> .\n_:h <http://e/q> <http://www.w3.org/1999/02/22-rdf-syntax-ns#nil> .",
+    )?
+}
+
+test "local names keep dots inside, drop escapes and keep percent signs" {
+    assert means(
+        "@prefix e: <http://e/> .\n@prefix : <http://d/> .\ne:a.b e:p\\-q e:%41\\%b:c .\n:s : :o.",
+        "<http://e/a.b> <http://e/p-q> <http://e/%41%b:c> .\n<http://d/s> <http://d/> <http://d/o> .",
+    )?
+}
+
+test "a prefix may be redeclared and the later one applies from there" {
+    assert means(
+        "@prefix e: <http://one/> .\ne:s e:p e:o .\n@prefix e: <http://two/> .\ne:s e:p e:o .",
+        "<http://one/s> <http://one/p> <http://one/o> .\n<http://two/s> <http://two/p> <http://two/o> .",
+    )?
+}
+
+test "the parser returns the prefixes it saw" {
+    let ds = rdf.Dataset.new()
+    let prefixes = parse_turtle("@prefix e: <http://e/> .\nPREFIX : <rel/>\n@prefix e: <http://e2/> .", BASE, mut ds)?
+    assert prefixes.len() == 2
+    assert prefixes.names()[0] == "e" && prefixes.names()[1] == ""
+    assert prefixes.get("e") == .Some("http://e2/")
+    assert prefixes.get("") == .Some("http://example.org/rel/")
+    assert prefixes.get("missing").is_none()
+}
+
+test "TriG puts statements in graphs" {
+    let got = trig("@prefix e: <http://e/> .\ne:s e:p e:o .\ne:g { e:s e:p 1 . e:s e:p 2 }\nGRAPH e:h { [] e:p e:o . }\n{ e:d e:p e:o }\n_:bg { e:s e:p e:o }\n[] { e:s e:p \"anon\" }")?
+    let want = nquads("<http://e/s> <http://e/p> <http://e/o> .\n<http://e/s> <http://e/p> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> <http://e/g> .\n<http://e/s> <http://e/p> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> <http://e/g> .\n_:x <http://e/p> <http://e/o> <http://e/h> .\n<http://e/d> <http://e/p> <http://e/o> .\n<http://e/s> <http://e/p> <http://e/o> _:g1 .\n<http://e/s> <http://e/p> \"anon\" _:g2 .")?
+    assert rdf.isomorphic(got, want)
+}
+
+test "Turtle refuses graph blocks" {
+    let ds = rdf.Dataset.new()
+    let refused = try {
+        let _ = parse_turtle("<http://e/g> { <http://e/s> <http://e/p> <http://e/o> }", BASE, mut ds)?
+        false
+    } catch {
+        SyntaxError { .. } => true,
+    }
+    assert refused
+}
+
+test "errors name the place" {
+    let e = trig_error("@prefix e: <http://e/> .\ne:s e:p x:o .")
+    assert e.line == 2 && e.col == 9 && e.msg == "prefix is not declared"
+    let f = trig_error("<http://e/s> <http://e/p> \"open")
+    assert f.line == 1 && f.col == 27
+    let g = trig_error("<http://e/s> <http://e/p> <http://e/o>")
+    assert g.line == 1 && g.col == 39 && g.msg == "expected . to end the statement"
+}
+
+test "what Turtle and TriG refuse" {
+    let bad: Vec<str> = [
+        "@prefix e <http://e/> .",
+        "@Prefix e: <http://e/> .",
+        "@prefix e: <http://e/>",
+        "PREFIX e: <http://e/> .",
+        "<http://e/s> <http://e/p> .",
+        "<http://e/s> <http://e/p> <http://e/o> ; ; , <http://e/o> .",
+        "<http://e/s> a .",
+        "<http://e/s> \"p\" <http://e/o> .",
+        "\"s\" <http://e/p> <http://e/o> .",
+        "<http://e/s> <http://e/p> [ <http://e/q> ] .",
+        "<http://e/s> <http://e/p> ( <http://e/o> .",
+        "<http://e/s> <http://e/p> 'a\nb' .",
+        "<http://e/s> <http://e/p> \"x\"^^ .",
+        "<http://e/s> <http://e/p> 1e .",
+        "<http://e/s> <http://e/p> + .",
+        "<http://e/s> <http://e/p> true:x .",
+        "<http://e/g> { <http://e/g2> { } }",
+        "<http://e/g> { @prefix e: <http://e/> . }",
+        "<http://e/g> { <http://e/s> <http://e/p> <http://e/o> ",
+        "[ <http://e/p> <http://e/o> ] { }",
+        "GRAPH { }",
+        "nonsense",
+    ]
+    for text in bad {
+        let e = trig_error(text)
+        assert e.line == 1
+    }
+}
+
+test "nesting is limited instead of exhausting the stack" {
+    let deep: str = "<http://e/s> <http://e/p> "
+    for _ in 0..500 { deep.push("[ <http://e/p> ") }
+    assert trig_error(deep).msg == "nested too deeply"
+    let lists: str = "<http://e/s> <http://e/p> "
+    for _ in 0..500 { lists.push("( ") }
+    assert trig_error(lists).msg == "nested too deeply"
+    let fine: str = "<http://e/s> <http://e/p> "
+    for _ in 0..100 { fine.push("[ <http://e/p> ") }
+    fine.push("1")
+    for _ in 0..100 { fine.push(" ]") }
+    fine.push(" .")
+    assert trig(fine)?.len() == 101
+}
+
+test "Turtle output groups by subject and predicate and shortens what it can" {
+    let ds = rdf.Dataset.new()
+    let prefixes = parse_turtle("@prefix e: <http://e/> .\n@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .\ne:s e:p 1 .\ne:t e:p \"x\"@en .\ne:s a e:C ; e:p 2.5 , \"01\"^^xsd:integer , \"q\\\"\"^^e:dt ; e:other <http://far/x#y> , true , 1e0 , _:b .", BASE, mut ds)?
+    let written = write_turtle(ds, prefixes)
+    assert written == "@prefix e: <http://e/> .\n@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .\n\ne:s a e:C ;\n    e:p 1, 2.5, 01, \"q\\\"\"^^e:dt ;\n    e:other <http://far/x#y>, true, 1e0, _:b .\n\ne:t e:p \"x\"@en .\n"
+}
+
+test "TriG output writes the default graph and then each named graph" {
+    let ds = rdf.Dataset.new()
+    let prefixes = parse_trig("@prefix e: <http://e/> .\ne:g { e:s e:p e:o ; e:q e:o }\ne:s e:p e:o .\n_:h { e:s e:p e:o }", BASE, mut ds)?
+    let written = write_trig(ds, prefixes)
+    assert written == "@prefix e: <http://e/> .\n\ne:s e:p e:o .\n\ne:g {\n    e:s e:p e:o ;\n        e:q e:o .\n}\n\n_:h {\n    e:s e:p e:o .\n}\n"
+}
+
+test "an IRI that cannot be a local name is written in full" {
+    let ds = rdf.Dataset.new()
+    let prefixes = parse_turtle("@prefix e: <http://e/> .\n<http://e/a/b> <http://e/-x> <http://e/é> , <http://e/> .", BASE, mut ds)?
+    assert write_turtle(ds, prefixes) == "@prefix e: <http://e/> .\n\n<http://e/a/b> <http://e/-x> <http://e/é>, e: .\n"
+}
+
+test "a parsed dataset writes back to the same dataset" (seed: u64, mut random: std.Tape) {
+    let terms: Vec<str> = ["e:a", "e:b", "<http://far/x#y>", "_:n1", "_:n2", "1", "-2.5", "3e4", "true", "\"s\"", "\"t\"@en", "\"1\"^^e:dt", "\"01.0\"^^<http://www.w3.org/2001/XMLSchema#decimal>", "\"x\\ny\""]
+    let text: str = "@prefix e: <http://e/> .\n"
+    let statements = random.pick(8) + 1
+    for _ in 0..statements {
+        // Subjects come from the first five terms and predicates from the first two.
+        let s = terms[random.pick(5)]
+        let p = terms[random.pick(2)]
+        let o = terms[random.pick(terms.len())]
+        if random.pick(3) == 0 {
+            let g = terms[random.pick(2)]
+            text.push("$g { $s $p $o }\n")
+        } else {
+            text.push("$s $p $o .\n")
+        }
+    }
+    let ds = rdf.Dataset.new()
+    let prefixes = parse_trig(text, BASE, mut ds)?
+    let again = rdf.Dataset.new()
+    let _ = parse_trig(write_trig(ds, prefixes), BASE, mut again)?
+    assert rdf.isomorphic(ds, again)
+    // With no prefixes every IRI is written in full, so no base is needed to read it back.
+    let bare = rdf.Dataset.new()
+    let _ = parse_trig(write_trig(ds, Prefixes.new()), "", mut bare)?
+    assert rdf.isomorphic(ds, bare)
+}
+
+test "arbitrary Turtle-like text parses or fails cleanly" (seed: u64, mut random: std.Tape) {
+    let pieces: Vec<str> = ["<", ">", "\"", "'", "'''", "\"\"\"", "\\", "_:", ".", ";", ",", "@", "^^", "#", "[", "]", "(", ")", "{", "}", "a", "e:", ":", "x", "1", "-", "+", "e", "%", "\\u00E9", "é", "\n", " ", "@prefix", "PREFIX", "GRAPH", "true", "<http://e/>", "en"]
+    let text: str = "@prefix e: <http://e/> . "
+    let count = random.pick(40)
+    for _ in 0..count { text.push(pieces[random.pick(pieces.len())]) }
+    let ds = rdf.Dataset.new()
+    let failed = try {
+        let _ = parse_trig(text, BASE, mut ds)?
+        false
+    } catch {
+        SyntaxError { .. } => true,
+    }
+    // Whatever was read, before a failure or not, is still a well-formed dataset.
+    let again = rdf.Dataset.new()
+    parse_nquads(write_nquads(ds), mut again)?
+    assert rdf.isomorphic(ds, again)
+    assert failed || ds.len() <= count * 4
+}

@@ -11,7 +11,7 @@ An RDF, SPARQL and OWL RL pipeline and knowledge graph engine, written from firs
 |---|---|
 | M0 Workspace, toolchain pin, W3C suites | done |
 | M1 RDF model, N-Triples, N-Quads, isomorphism | done |
-| M2 Turtle, TriG | planned |
+| M2 Turtle, TriG | done |
 | M3 Triple store | planned |
 | M4 SPARQL 1.1 Query | planned |
 | M5 SPARQL 1.1 Update | planned |
@@ -30,6 +30,8 @@ Run them with `blood test --tag w3c`.
 |---|---|---|
 | RDF 1.1 N-Triples syntax | 70 | 70 |
 | RDF 1.1 N-Quads syntax | 87 | 87 |
+| RDF 1.1 Turtle syntax and evaluation | 313 | 313 |
+| RDF 1.1 TriG syntax and evaluation | 357 | 357 |
 
 ## Build and test
 

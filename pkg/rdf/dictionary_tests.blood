@@ -106,3 +106,24 @@ test "a dataset is a set of quads" {
     assert ds.remove(Quad.triple(s, p, o)) && !ds.remove(Quad.triple(s, p, o))
     assert ds.len() == 1
 }
+
+test "a blank scope keeps a label within a document and separates documents" {
+    let d = Dictionary.new()
+    let first = BlankScope.new()
+    let a = first.node(mut d, "x")
+    assert first.node(mut d, "x") == a
+    assert d.value(a) == "x"
+    let second = BlankScope.new()
+    let b = second.node(mut d, "x")
+    assert b != a && d.is_blank(b)
+    assert second.node(mut d, "x") == b
+    assert second.node(mut d, "y") != b
+}
+
+test "a document label never lands on a generated node" {
+    let d = Dictionary.new()
+    let generated = d.fresh_blank()
+    let scope = BlankScope.new()
+    let labelled = scope.node(mut d, d.value(generated).to_owned())
+    assert labelled != generated
+}

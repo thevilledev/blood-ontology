@@ -1,14 +1,15 @@
 /// N-Triples and N-Quads (RDF 1.1): one statement a line, absolute IRIs, no prefixes.
 namespace rdf.io
 
-/// Parses N-Triples, adding each triple to the default graph of `ds`. On a failure `ds`
-/// keeps the statements read before it.
+/// Parses N-Triples, adding each triple to the default graph of `ds`. Blank node labels are
+/// local to this call. On a failure `ds` keeps the statements read before it.
 pub fn parse_ntriples(text: str, mut ds: rdf.Dataset) fails { SyntaxError } {
     parse_lines(text, mut ds, false)?
 }
 
 /// Parses N-Quads, adding each statement to `ds`. A statement with no graph label goes to the
-/// default graph. On a failure `ds` keeps the statements read before it.
+/// default graph. Blank node labels are local to this call. On a failure `ds` keeps the
+/// statements read before it.
 pub fn parse_nquads(text: str, mut ds: rdf.Dataset) fails { SyntaxError } {
     parse_lines(text, mut ds, true)?
 }
@@ -16,6 +17,7 @@ pub fn parse_nquads(text: str, mut ds: rdf.Dataset) fails { SyntaxError } {
 priv fn parse_lines(text: str, mut ds: rdf.Dataset, graph_ok: bool) fails { SyntaxError } {
     let n = text.len()
     let at: u64 = 0
+    let scope = rdf.BlankScope.new()
     while at < n {
         skip_blanks(text, mut at)
         if at >= n { break }
@@ -26,24 +28,24 @@ priv fn parse_lines(text: str, mut ds: rdf.Dataset, graph_ok: bool) fails { Synt
             if c == '#' {
                 skip_line(text, mut at)
             } else {
-                read_statement(text, mut at, mut ds, graph_ok)?
+                read_statement(text, mut at, mut ds, mut scope, graph_ok)?
             }
         }
     }
 }
 
 /// Reads one statement and whatever follows it on its line.
-priv fn read_statement(text: str, mut at: u64, mut ds: rdf.Dataset, graph_ok: bool) fails { SyntaxError } {
+priv fn read_statement(text: str, mut at: u64, mut ds: rdf.Dataset, mut scope: rdf.BlankScope, graph_ok: bool) fails { SyntaxError } {
     let n = text.len()
-    let s = read_term(text, mut at, mut ds, true, false, "subject")?
+    let s = read_term(text, mut at, mut ds, mut scope, true, false, "subject")?
     skip_blanks(text, mut at)
-    let p = read_term(text, mut at, mut ds, false, false, "predicate")?
+    let p = read_term(text, mut at, mut ds, mut scope, false, false, "predicate")?
     skip_blanks(text, mut at)
-    let o = read_term(text, mut at, mut ds, true, true, "object")?
+    let o = read_term(text, mut at, mut ds, mut scope, true, true, "object")?
     skip_blanks(text, mut at)
     let g = rdf.DEFAULT_GRAPH
     if graph_ok && at < n && (text.byte(at) == '<' || text.byte(at) == '_') {
-        g = read_term(text, mut at, mut ds, true, false, "graph label")?
+        g = read_term(text, mut at, mut ds, mut scope, true, false, "graph label")?
         skip_blanks(text, mut at)
     }
     if at >= n || text.byte(at) != '.' { fail error_at(text, at, "expected . to end the statement") }
@@ -61,14 +63,14 @@ priv fn read_statement(text: str, mut at: u64, mut ds: rdf.Dataset, graph_ok: bo
 }
 
 /// Reads one term. An IRI is always allowed; `blank_ok` and `literal_ok` allow the other two.
-priv fn read_term(text: str, mut at: u64, mut ds: rdf.Dataset, blank_ok: bool, literal_ok: bool, what: str) -> rdf.TermId fails { SyntaxError } {
+priv fn read_term(text: str, mut at: u64, mut ds: rdf.Dataset, mut scope: rdf.BlankScope, blank_ok: bool, literal_ok: bool, what: str) -> rdf.TermId fails { SyntaxError } {
     if at >= text.len() { fail error_at(text, at, "statement is cut short: expected a $what") }
     let c = text.byte(at)
     if c == '<' { return read_absolute_iri(text, mut at, mut ds)? }
     if c == '_' && blank_ok {
         let label: str = ""
         read_blank_label(text, mut at, mut label)?
-        return ds.dict.blank(label)
+        return scope.node(mut ds.dict, label)
     }
     if c == '"' && literal_ok { return read_literal(text, mut at, mut ds)? }
     fail error_at(text, at, "expected a $what")
@@ -85,7 +87,7 @@ priv fn read_absolute_iri(text: str, mut at: u64, mut ds: rdf.Dataset) -> rdf.Te
 priv fn read_literal(text: str, mut at: u64, mut ds: rdf.Dataset) -> rdf.TermId fails { SyntaxError } {
     let n = text.len()
     let lexical: str = ""
-    read_quoted(text, mut at, mut lexical)?
+    read_quoted(text, mut at, mut lexical, '"')?
     if at < n && text.byte(at) == '@' {
         let lang: str = ""
         read_langtag(text, mut at, mut lang)?
