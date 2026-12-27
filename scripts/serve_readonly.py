@@ -1,12 +1,14 @@
 """Supervise one read-only bonto store on Linux. Requires the matching binary."""
 
 import argparse
+import errno
 import math
 import os
 from pathlib import Path
 import resource
 import selectors
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -42,6 +44,22 @@ def monitor(worker, seconds):
             sys.stderr.flush()
 
 
+def wait_for_port_release(port):
+    """Allow a killed worker's listener to close before the replacement binds."""
+    deadline = time.monotonic() + 2
+    while True:
+        with socket.socket() as probe:
+            # Match bonto's loopback listener, including TIME_WAIT handling.
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                probe.bind(("127.0.0.1", port))
+                return
+            except OSError as error:
+                if error.errno != errno.EADDRINUSE or time.monotonic() >= deadline:
+                    raise
+        time.sleep(0.05)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bonto", type=Path, default=Path("./bonto"))
@@ -75,6 +93,7 @@ def main():
                 if worker.poll() is None:
                     worker.kill()
                     worker.wait()
+        wait_for_port_release(args.port)
 
 
 if __name__ == "__main__":
