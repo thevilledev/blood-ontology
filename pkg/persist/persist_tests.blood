@@ -282,11 +282,20 @@ test "any run of changes, saves and reopens reads back as the graph in memory" {
 priv const BEFORE: str = "<http://e/a> <http://e/p> 1 , 2 , 3 . <http://e/g> { <http://e/a> <http://e/p> 4 }"
 priv const CHANGE: str = "<http://e/b> <http://e/q> \"new\" , \"newer\" . <http://e/h> { <http://e/b> <http://e/q> 5 }"
 
+@derive(Copy)
+priv enum FlushCase { Small, Before, After }
+
+priv fn large_iri(repeats: u64) -> str {
+    let iri: str = "http://e/"
+    for _ in 0..repeats { iri.push("0123456789abcdef") }
+    iri
+}
+
 /// On a disk that fails its `cut`-th write, saves a graph and then a change to it, loses
 /// power, and says what a new process reads. "setup": the disk failed before the change was
 /// being saved, which says nothing. Otherwise whether the save reported success, and which
 /// graph is there: "old", "new", or something else, which would be a bug.
-priv fn cut_short(cut: u64, flush: bool) -> str needs { std.sim.Disk } fails { rdf.io.SyntaxError } {
+priv fn cut_short(cut: u64, flush: FlushCase) -> str needs { std.sim.Disk } fails { rdf.io.SyntaxError } {
     let dir = "/s/kg"
     let old: str = ""
     let new: str = ""
@@ -297,11 +306,9 @@ priv fn cut_short(cut: u64, flush: bool) -> str needs { std.sim.Disk } fails { r
             Failure { .. } => return "setup",
         }
         add(mut o, BEFORE)?
-        if flush {
+        if flush is .Before {
             // Force the next save to rotate the WAL before appending the edit.
-            let iri: str = "http://e/"
-            for _ in 0..4096 { iri.push("0123456789abcdef") }
-            o.prefixes.set("large", iri)
+            o.prefixes.set("large", large_iri(4096))
         }
         let first = try o.disk.save(o.st, o.prefixes)
         if first is .Err(_) { return "setup" }
@@ -310,6 +317,9 @@ priv fn cut_short(cut: u64, flush: bool) -> str needs { std.sim.Disk } fails { r
         let _ = o.st.clear_graph(o.st.dict.iri("http://e/g"))
         add(mut o, CHANGE)?
         let _ = o.st.create_graph(o.st.dict.iri("http://e/empty"))
+        if flush is .After {
+            o.prefixes.set("large", large_iri(8192))
+        }
         new = lines(o.st)
         outcome = try {
             let _ = o.disk.save(o.st, o.prefixes)?
@@ -326,6 +336,10 @@ priv fn cut_short(cut: u64, flush: bool) -> str needs { std.sim.Disk } fails { r
         }
         let found = lines(after.st)
         let catalog = after.st.empty_graphs()
+        if flush is .After {
+            if found == new { assert after.prefixes.get("large") == .Some(large_iri(8192)) }
+            if found == old { assert after.prefixes.get("large").is_none() }
+        }
         if found == new && catalog.len() == 1 && after.st.dict.find_iri("http://e/empty") == .Some(catalog[0]) {
             return "$outcome, new"
         }
@@ -336,11 +350,12 @@ priv fn cut_short(cut: u64, flush: bool) -> str needs { std.sim.Disk } fails { r
 }
 
 test "a save cut short by a failing disk and a power loss leaves the old graph or the new one" {
-    check_cuts(false)?
-    check_cuts(true)?
+    check_cuts(.Small)?
+    check_cuts(.Before)?
+    check_cuts(.After)?
 }
 
-priv fn check_cuts(flush: bool) fails { rdf.io.SyntaxError } {
+priv fn check_cuts(flush: FlushCase) fails { rdf.io.SyntaxError } {
     let setups: u64 = 0
     let olds: u64 = 0
     let news: u64 = 0
@@ -366,8 +381,8 @@ priv fn check_cuts(flush: bool) fails { rdf.io.SyntaxError } {
     // The run reaches from failures before the save, through failures inside it, to disks
     // that fail only after it is done.
     assert setups > 0 && olds > 0 && news > 0
-    // In this simulation a save that reports a failure has never reached the disk.
-    assert unsure == 0
+    // A flush error after the batch committed must recover the new graph.
+    if flush is .After { assert unsure > 0 } else { assert unsure == 0 }
 }
 
 /// Like `cut_short` without the power loss: when the save fails, the disk is mended and the
