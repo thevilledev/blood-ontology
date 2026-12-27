@@ -82,7 +82,7 @@ The `Accept` header chooses, with `q` values honoured. A graph is sent to the se
   intermediate rows, not only the answer. The [work limit](limits.md#the-http-endpoint) also bounds
   scans and joins. See `--max-work`, `--max-inferred` and `--max-bytes` in
   [serve options](cli.md#serve). A limit refusal returns 500 before sending results.
-- **One request at a time.** There is no authentication and no TLS, which is why the server
+- **Local clients only.** There is no authentication and no TLS, which is why the server
   binds to this machine only. Put a reverse proxy in front of it before exposing it.
 
 ## In Blood code
@@ -99,12 +99,35 @@ send requests. The listener accepts up to 32 connections, with a 10 second read
 progress timeout and a 15 second idle timeout.
 
 Check readiness with GET / and expect 200. Watch stderr for paired `bonto.begin` and
-`bonto.end` records around evaluation. They include status, outcome, milliseconds
+`bonto.end` records around evaluation. In serial mode these include status, outcome, milliseconds
 waiting for the graph lock, elapsed milliseconds and the writer's last acknowledged
 generation (0 without a writer). These records omit request bodies, graph names and
 query text. Transport rejections before evaluation can occur without these records.
 Drain clients before stopping the process. After an interrupted write follow
 [store recovery](store.md#what-to-avoid).
+
+### Concurrent reads
+
+Run `bonto serve --store DIR --workers 4` to admit up to four requests at once.
+Add `--allow-update` for one writer. The default of one worker uses the serial
+handler. The runtime may impose a lower ceiling than 32 workers.
+
+Each `/sparql` query pins one committed snapshot. A query admitted during a
+write can finish on the previous generation. The writer publishes the next
+generation after a successful save and before replying. A storage failure
+suspends new queries until restart. Graph Store operations and GET / share
+the writer lock. A busy lock, full pool or request older than one second
+at worker entry yields 503. The age check runs before evaluation. The HTTP
+worker transport also caps each serialized reply at 16 MiB, including headers.
+
+Allow memory for the writer, a full graph copy at startup and after each
+change, older generations still pinned by active queries and each worker's
+intermediate results. Use serial mode for tight memory budgets. Worker logs
+pair begin and end records by request ID and include the generation on
+SPARQL reads, status, request age at entry and elapsed milliseconds.
+
+Run `python3 -B scripts/readers.py --seconds 1800` from the repository root
+on Linux for the eight-reader, one-writer consistency and restart test.
 
 ### Supervised read-only store on Linux
 

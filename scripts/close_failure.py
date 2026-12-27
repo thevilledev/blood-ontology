@@ -34,14 +34,14 @@ priv fn lost_ack(move db: kv.KvDb) needs { std.sys.Fs } fails { kv.Error } {
     return binary
 
 
-def check(root, faulty, method, path, body, kind):
+def check(root, faulty, workers, method, path, body, kind):
     binary = Path("bonto").resolve()
-    store = root / method
-    log = root / f"{method}.log"
+    store = root / f"{method}-{workers}"
+    log = root / f"{method}-{workers}.log"
     seed = root / "seed.nt"
     seed.write_text('<urn:a> <urn:p> "old" .\n')
     subprocess.run([binary, "load", "--store", store, seed], check=True)
-    args = ["serve", "--store", store, "--allow-update"]
+    args = ["serve", "--store", store, "--allow-update", "--workers", str(workers)]
     query = "SELECT ?v WHERE { <urn:a> <urn:p> ?v } ORDER BY ?v"
     with server([faulty, *args], log) as (_, port):
         status, message = request(port, method, path, body, kind)
@@ -67,7 +67,8 @@ if __name__ == "__main__":
         root = Path(directory)
         faulty = build_faulty(root)
         triples = '<urn:a> <urn:p> "a", "b" .'
-        check(root, faulty, "PUT", "/data?default", triples, "text/turtle")
-        check(root, faulty, "POST", "/update", "CLEAR DEFAULT ; INSERT DATA { " + triples + " }",
-              "application/sparql-update")
+        for workers in (1, 2):
+            check(root, faulty, workers, "PUT", "/data?default", triples, "text/turtle")
+            check(root, faulty, workers, "POST", "/update", "CLEAR DEFAULT ; INSERT DATA { " + triples + " }",
+                  "application/sparql-update")
     print("Post-commit close failure recovery passed for both write routes")

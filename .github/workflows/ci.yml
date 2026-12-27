@@ -67,4 +67,5 @@ jobs:
           ./bonto run demo/pipeline.toml
           python3 ../../scripts/smoke.py --supervisor scripts/serve_readonly.py
           python3 ../../scripts/recovery.py
+          python3 -B ../../scripts/readers.py
           python3 -B ../../scripts/capacity.py --runs 2 10000

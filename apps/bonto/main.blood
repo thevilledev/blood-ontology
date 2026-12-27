@@ -129,6 +129,8 @@ pub enum Cmd {
         input: Input,
         @cli.Command(last_wins: true, default: "3030", value_name: "PORT", help: "The port to listen on, on 127.0.0.1")
         port: u16,
+        @cli.Command(last_wins: true, default: "1", value_name: "N", help: "HTTP workers (1 serial, 2 or more for concurrent SPARQL reads)")
+        workers: u64,
         @cli.Command(long: "allow-update", help: "Accept SPARQL updates and graph writes (default: read-only)")
         allow_update: bool,
         @cli.Command(help: "Run the OWL 2 RL rules, and again after each change")
@@ -163,7 +165,7 @@ pub enum Cmd {
 /// What a command line leads to: an exit status, an HTTP server to run, or tools to offer.
 pub enum Next {
     Exit(u8)
-    Serve { server: endpoint.Server, port: u16, max_body: u64 }
+    Serve { server: endpoint.Server, port: u16, workers: u64, max_body: u64 }
     Tools { kg: pipeline.Kg, limits: kgmcp.Limits }
 }
 
@@ -310,7 +312,7 @@ priv fn server_of(input: Input, allow_update: bool, reason: bool, max_rows: u64,
 priv fn run_command(c: Cli, now: str) -> Next needs { std.sys.Fs, std.sys.Stdio } fails { pipeline.Failure } {
     let kg = pipeline.Kg.new()
     match c.cmd {
-        .Serve { input, port, allow_update, reason, max_rows, max_body, max_bytes, max_work, max_inferred } => return .Serve { server: server_of(input, allow_update, reason, max_rows, max_work, max_bytes, max_inferred)?, port, max_body },
+        .Serve { input, port, workers, allow_update, reason, max_rows, max_body, max_bytes, max_work, max_inferred } => return .Serve { server: server_of(input, allow_update, reason, max_rows, max_work, max_bytes, max_inferred)?, port, workers, max_body },
         .Mcp { input, reason, max_rows, max_bytes, max_work, max_inferred } => {
             let _ = open_into(input, "", false, max_inferred, mut kg)?
             // Reasons are kept, so that an inference can be explained.
@@ -442,28 +444,41 @@ pub fn step(words: Vec<str>, now: str) -> Next needs { std.sys.Fs, std.sys.Stdio
 }
 
 /// Serves until the process is stopped. Binds 127.0.0.1 only.
-priv fn serve(move server: endpoint.Server, port: u16, max_body: u64) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
+priv fn serve(move server: endpoint.Server, port: u16, workers: u64, max_body: u64) -> u8 needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
     server.settings.port = port
     let mode = if server.settings.allow_update { "updates allowed" } else { "read-only" }
     let rules = if server.settings.reason { ", OWL 2 RL rules on" } else { "" }
     std.sys.Stdio.eprintln("bonto: serving ${server.kg.st.len()} statements at http://127.0.0.1:$port/sparql ($mode$rules)")
-    provide { endpoint.Sparql(move server) } {
-        try {
-            http.serve_with(port, http.ServeOptions { max_conns: 32, config: http.Config { max_body, read_progress_ms: 10000, idle_ms: 15000 } }, { _ => .Continue })?
-            0
-        } catch {
-            std.sys.IoError { kind, .. } => {
-                std.sys.Stdio.eprintln("bonto: cannot serve on port $port: $kind")
-                1
+    let options = http.ServeOptions { max_conns: 32, config: http.Config { max_body, read_progress_ms: 10000, idle_ms: 15000 } }
+    if workers == 0 || workers > 32 {
+        std.sys.Stdio.eprintln("bonto: expected 1 to 32 workers")
+        return 1
+    }
+    try {
+        if workers == 1 {
+            provide { endpoint.Sparql(move server) } {
+                http.serve_with(port, options, { _ => .Continue })?
             }
-            http.RouteConflict.Duplicate { .. } => {
-                std.sys.Stdio.eprintln("bonto: two routes of the endpoint are the same")
-                1
-            }
-            _ => {
-                std.sys.Stdio.eprintln("bonto: the routes of the endpoint clash")
-                1
-            }
+        } else {
+            endpoint.serve_workers(move server, port, options, workers)?
+        }
+        0
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("bonto: cannot serve on port $port: $kind")
+            1
+        }
+        http.WorkerLimitExceeded { limit, .. } => {
+            std.sys.Stdio.eprintln("bonto: runtime allows at most $limit workers")
+            1
+        }
+        http.RouteConflict.Duplicate { .. } => {
+            std.sys.Stdio.eprintln("bonto: two routes of the endpoint are the same")
+            1
+        }
+        _ => {
+            std.sys.Stdio.eprintln("bonto: the routes of the endpoint clash")
+            1
         }
     }
 }
@@ -496,7 +511,7 @@ pub fn main() -> u8 {
         std.sys.Process.ignore_sigpipe()
         match step(std.os.args(), std.time.format_rfc3339(std.sys.Clock.wall())) {
             .Exit(code) => code,
-            .Serve { server, port, max_body } => serve(move server, port, max_body),
+            .Serve { server, port, workers, max_body } => provide { std.tasks.Tasks = std.tasks.PoolTasks } { serve(move server, port, workers, max_body) },
             .Tools { kg, limits } => converse(kg, move limits),
         }
     }
