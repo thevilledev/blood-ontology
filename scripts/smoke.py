@@ -74,12 +74,16 @@ def check_http(binary, store, log, supervisor):
         assert request(port, "POST", "/update", insert, update)[0] == 204
     with server(command, log) as (_, port):
         assert request(port, "POST", "/sparql", ask, Accept="text/csv") == (200, b"true\n")
-    guarded = [sys.executable, supervisor, "--bonto", binary, "--store", store, "--seconds", "0.1"]
+    # The path query can exhaust its logical work budget in 97 ms on CI.
+    # Give the watchdog a clear margin to interrupt it first.
+    guarded = [sys.executable, supervisor, "--bonto", binary, "--store", store, "--seconds", "0.02"]
     with server(guarded, log) as (process, port):
         try:
             request(port, "POST", "/sparql", "ASK { ?s <urn:p>+ ?o }")
         except (ConnectionResetError, http.client.RemoteDisconnected):
             pass
+        else:
+            raise AssertionError("slow query completed before watchdog interruption")
         ready(process, port)
         assert request(port, "POST", "/sparql", ask, Accept="text/csv") == (200, b"true\n")
     events = log.read_text()
@@ -116,6 +120,11 @@ def main():
         source.write_text("".join(f"<urn:{i}> <urn:p> <urn:{i+1}> .\n" for i in range(4000)))
         store = root / "store"
         subprocess.run([binary, "load", "--store", store, source], check=True, timeout=60)
+        bulk = root / "bulk"
+        subprocess.run([binary, "bulk", "--store", bulk, source], check=True, timeout=60)
+        result = subprocess.check_output([binary, "lookup", "--store", bulk, "--subject", "urn:3999"],
+                                         timeout=10)
+        assert result.strip() == b"<urn:3999> <urn:p> <urn:4000> .", result
         log = root / "events"
         try:
             check_http(binary, store, log, args.supervisor)
