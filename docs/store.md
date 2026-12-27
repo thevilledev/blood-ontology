@@ -149,6 +149,11 @@ entire store before beginning their edit.
 Each durable save reopens the database and replays its active write-ahead
 log. At 64 KiB of buffered records the engine flushes before appending the
 next batch. This reduces repeated replay work for small edits at the cost
-of more frequent flushes and compactions. A single atomic batch may exceed
-the threshold. New terms still extend the dictionary even if a later edit
+of more frequent flushes and compactions. An atomic batch can exceed
+the threshold. Saves flush batches of 128 KiB or more immediately after
+commit so the next open avoids replaying a large load. This adds work to
+the load itself. If that flush fails, reopen and verify the committed data
+before retrying.
+
+New terms still extend the dictionary even if a later edit
 removes every statement using them.

@@ -12,6 +12,8 @@
 /// graph. A term stays on disk after its last statement is removed.
 namespace persist
 
+priv const SAVE_BUFFER_BYTES: u64 = 65536
+
 /// Why a store could not be opened or saved.
 @derive(Eq, Show)
 pub struct Failure {
@@ -387,7 +389,7 @@ priv fn write_changes(mut s: Synced, st: rdf.store.Store, prefixes: rdf.io.Prefi
     // smaller runs to limit repeated decoding and worker heap growth.
     // Keep values in compactable tables. Separate blob files would retain
     // one open descriptor per flush of large dictionary entries.
-    let config = kv.Config { memtable_bytes: 65536, blob_threshold: 0 }
+    let config = kv.Config { memtable_bytes: SAVE_BUFFER_BYTES, blob_threshold: 0 }
     let db = try { kv.KvDb.open_with(s.dir, config)? } catch {
         e => fail failure(s.dir, "open", e),
     }
@@ -404,6 +406,14 @@ priv fn write_changes(mut s: Synced, st: rdf.store.Store, prefixes: rdf.io.Prefi
         fail Failure { conflict: true, msg: "${s.dir}: the store was changed by another process since it was opened; nothing was saved" }
     }
     let wrote = try db.write_batch(batch)
+    // The engine checks its buffer before appending. Pay the cost of an
+    // oversized batch here so the next open need not replay the whole load.
+    if wrote is .Ok(_) && batch.byte_len() >= 2 * SAVE_BUFFER_BYTES {
+        if (try db.flush()) is .Err(e) {
+            db.close_quiet()
+            fail failure(s.dir, "flush after committing to", e)
+        }
+    }
     let closed = try db.close()
     if wrote is .Err(e) { fail failure(s.dir, "write to", e) }
     if closed is .Err(e) { fail failure(s.dir, "close", e) }
