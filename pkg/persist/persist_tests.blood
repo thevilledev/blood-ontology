@@ -286,7 +286,7 @@ priv const CHANGE: str = "<http://e/b> <http://e/q> \"new\" , \"newer\" . <http:
 /// power, and says what a new process reads. "setup": the disk failed before the change was
 /// being saved, which says nothing. Otherwise whether the save reported success, and which
 /// graph is there: "old", "new", or something else, which would be a bug.
-priv fn cut_short(cut: u64) -> str needs { std.sim.Disk } fails { rdf.io.SyntaxError } {
+priv fn cut_short(cut: u64, flush: bool) -> str needs { std.sim.Disk } fails { rdf.io.SyntaxError } {
     let dir = "/s/kg"
     let old: str = ""
     let new: str = ""
@@ -297,6 +297,12 @@ priv fn cut_short(cut: u64) -> str needs { std.sim.Disk } fails { rdf.io.SyntaxE
             Failure { .. } => return "setup",
         }
         add(mut o, BEFORE)?
+        if flush {
+            // Force the next save to rotate the WAL before appending the edit.
+            let iri: str = "http://e/"
+            for _ in 0..4096 { iri.push("0123456789abcdef") }
+            o.prefixes.set("large", iri)
+        }
         let first = try o.disk.save(o.st, o.prefixes)
         if first is .Err(_) { return "setup" }
         old = lines(o.st)
@@ -330,6 +336,11 @@ priv fn cut_short(cut: u64) -> str needs { std.sim.Disk } fails { rdf.io.SyntaxE
 }
 
 test "a save cut short by a failing disk and a power loss leaves the old graph or the new one" {
+    check_cuts(false)?
+    check_cuts(true)?
+}
+
+priv fn check_cuts(flush: bool) fails { rdf.io.SyntaxError } {
     let setups: u64 = 0
     let olds: u64 = 0
     let news: u64 = 0
@@ -338,7 +349,7 @@ test "a save cut short by a failing disk and a power loss leaves the old graph o
     let unexpected: str = ""
     for cut in 1..90 {
         // A new disk each time: the failing write is counted from the disk's first.
-        let result: str = provide { std.sim.SimDisk } { cut_short(cut)? }
+        let result: str = provide { std.sim.SimDisk } { cut_short(cut, flush)? }
         if result == "setup" {
             setups += 1
         } else if result == "failed, old" {
@@ -484,5 +495,24 @@ test "a partially indexed dictionary resumes and agrees with the in-memory store
             let _ = expected.insert(o.st.matching(rdf.store.Pattern { s: o.st.dict.find_iri(name) })[0])
             assert lines(found) == lines(expected)
         }
+    }
+}
+
+test "frequent saves of large literals compact without accumulating blob files" {
+    provide { std.sys.MemFs } {
+        let dir = "/s/literals"
+        let o = opened(dir)?
+        let value: str = ""
+        for _ in 0..6144 { value.push("0123456789abcdef") }
+        for i in 0..10 {
+            o.st.clear()
+            add(mut o, "<urn:s> <urn:p> \"$value$i\" .")?
+            let _ = o.disk.save(o.st, o.prefixes)?
+        }
+        let db = kv.KvDb.open(dir)?
+        let blobs = db.stats().blob_files
+        db.close()?
+        assert blobs == 0
+        assert lines(opened(dir)?.st) == lines(o.st)
     }
 }

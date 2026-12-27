@@ -383,7 +383,12 @@ priv fn write_changes(mut s: Synced, st: rdf.store.Store, prefixes: rdf.io.Prefi
 
     batch.put(meta_key("generation").view_of(), u64_bytes(s.generation + 1).view_of())
     batch.put(meta_key("next").view_of(), u64_bytes(next.to_u64()).view_of())
-    let db = try { kv.KvDb.open(s.dir)? } catch {
+    // Each save reopens the database and replays the active log. Flush
+    // smaller runs to limit repeated decoding and worker heap growth.
+    // Keep values in compactable tables. Separate blob files would retain
+    // one open descriptor per flush of large dictionary entries.
+    let config = kv.Config { memtable_bytes: 65536, blob_threshold: 0 }
+    let db = try { kv.KvDb.open_with(s.dir, config)? } catch {
         e => fail failure(s.dir, "open", e),
     }
     let on_disk = try number_at(mut db, "generation")
