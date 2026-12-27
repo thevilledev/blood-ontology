@@ -21,9 +21,10 @@ pub fn Store.changed_quads(st: Store) -> u64 { st.changes.len() }
 
 /// Keep the changes and release the undo log.
 pub fn Store.commit_edit(mut st: Store) {
-    if !st.changes.is_empty() { st.revision += 1 }
+    if !st.changes.is_empty() || !st.catalog_changes.is_empty() { st.revision += 1 }
     st.mark = .None
     st.changes = Map.new()
+    st.catalog_changes = Map.new()
 }
 
 /// Undo the net changes and discard newly interned terms.
@@ -39,6 +40,14 @@ pub fn Store.rollback_edit(mut st: Store) {
             let _ = st.insert(q)
         }
     }
+    for (g, added) in st.catalog_changes.entries() {
+        if added {
+            let _ = st.empty_names.remove(g)
+        } else {
+            st.empty_names.insert(g, true)
+        }
+    }
+    st.catalog_changes = Map.new()
     st.revision = before
     st.dict.rewind(mark)
 }

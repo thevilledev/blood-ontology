@@ -21,6 +21,11 @@ back to the files it was loaded from; use a [store directory](store.md) to keep 
 | `POST /data?...` | adds the body to one graph |
 | `DELETE /data?...` | deletes one graph |
 
+An empty Turtle PUT creates or empties a named graph. POST with an empty
+Turtle body creates a missing graph and preserves existing statements.
+GET returns 200 for an empty graph. DELETE removes the name and subsequent
+GET returns 404. See [store upgrades](store.md#what-is-inside).
+
 ## Examples
 
 ```sh

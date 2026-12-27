@@ -27,9 +27,9 @@ reasoner's departures from the OWL 2 RL rule tables, see
 - **Nesting is capped at 256.** A query may nest 256 levels deep, counting chained
   operators, and its plan may be 256 operators deep. Longer ones are refused with an error
   rather than risk the stack.
-- **A graph exists exactly while it holds a triple.** `CREATE` of a new graph does nothing,
-  and `DROP`, `CLEAR`, `COPY`, `MOVE` and `ADD` of a graph with no triples succeed without
-  `SILENT`.
+- **Empty named graphs survive store restarts.** SPARQL Update and Graph Store
+  writes can register them. File import and export operate on statements, so a
+  round trip through RDF files loses empty names, including with TriG.
 - **`DESCRIBE` gives the concise bounded description** of each resource: its own statements,
   following blank nodes.
 - **`NOW()` and `RAND()` come from the caller.** A pipeline fixes the time so that a run can

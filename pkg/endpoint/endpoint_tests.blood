@@ -437,3 +437,21 @@ test "HTTP answer limits cover graph reads and queries and leave the next reques
     s.settings.max_bytes = 0
     assert get(mut s, "/sparql", "query=ASK%7B%7D", "").status == 200
 }
+
+test "empty named graphs persist across HTTP writes and restart" {
+    provide { std.sys.MemFs } {
+        let s = stored("/s/kg", false)?
+        let target = "graph=${enc("http://e/g")}"
+        assert settled(mut s, "PUT", "/data", target, "text/turtle", "").status == 201
+        let reopened = stored("/s/kg", false)?
+        assert get(mut reopened, "/data", target, "application/n-triples").status == 200
+        assert on_disk("/s/kg", "GRAPH <http://e/g> {}")? == "n\r\n1\r\n"
+        assert settled(mut reopened, "POST", "/data", target, "text/turtle", "<urn:a> <urn:p> 1 .").status == 204
+        assert on_disk("/s/kg", "GRAPH <http://e/g> { ?s ?p ?o }")? == "n\r\n1\r\n"
+        assert settled(mut reopened, "POST", "/update", "", "application/sparql-update", "CLEAR GRAPH <http://e/g>").status == 204
+        assert on_disk("/s/kg", "GRAPH ?g {}")? == "n\r\n1\r\n"
+        assert settled(mut reopened, "DELETE", "/data", target, "", "").status == 204
+        let final = stored("/s/kg", false)?
+        assert get(mut final, "/data", target, "").status == 404
+    }
+}

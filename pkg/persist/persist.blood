@@ -1,7 +1,8 @@
-/// A store directory holds one `kv` database with four kinds of key:
+/// A store directory holds one `kv` database with five kinds of key:
 ///
 /// - `t` + term number (4 bytes, big-endian) names a term; the value is the term.
 /// - `q` + graph, subject, predicate, object numbers (16 bytes) is one statement; no value.
+/// - `g` + term number registers an empty graph (format 2 only).
 /// - `p` + prefix name gives the prefix's IRI.
 /// - `m` + a word holds the format, the generation and the next free term number.
 ///
@@ -34,6 +35,7 @@ pub struct Synced {
     pub sorted_quads: u64 = 0
     pub inspected_quads: u64 = 0
     /// The statements on disk, sorted.
+    priv empty_names: std.Map<rdf.TermId, bool>
     priv quads: std.BTreeSet<rdf.Quad>
     priv revision: u64 = 0
     /// The number on disk of each term in memory, by its id; 0 for a term not on disk.
@@ -43,6 +45,7 @@ pub struct Synced {
     priv prefixes: Vec<(str, str)>
 }
 
+priv const CATALOG_FORMAT: str = "bonto-store-2"
 priv const FORMAT: str = "bonto-store-1"
 
 priv fn failure(dir: str, what: str, e: kv.Error) -> Failure {
@@ -69,6 +72,13 @@ priv fn meta_key(word: str) -> std.bytes.Bytes {
 priv fn term_key(number: u32) -> std.bytes.Bytes {
     let k = std.bytes.Bytes.new()
     k.push_str("t")
+    k.push_u32_be(number)
+    k
+}
+
+priv fn graph_key(number: u32) -> std.bytes.Bytes {
+    let k = std.bytes.Bytes.new()
+    k.push_str("g")
     k.push_u32_be(number)
     k
 }
@@ -153,7 +163,7 @@ priv fn number_at(mut db: kv.KvDb, word: str) -> Option<u64> needs { std.sys.Fs 
 priv fn read_all(mut db: kv.KvDb, dir: str, mut st: rdf.store.Store, mut prefixes: rdf.io.Prefixes) -> std.Result<Synced, Failure> needs { std.sys.Fs } fails { kv.Error } {
     let damaged: std.Result<Synced, Failure> = .Err(Failure { msg: "$dir: the store is damaged: a record cannot be read" })
     let format = db.get(meta_key("format").view_of())?
-    let s = Synced { dir: dir.clone(), generation: 0, quads: std.BTreeSet.new(), disk_of: [], next: 1, prefixes: [] }
+    let s = Synced { dir: dir.clone(), generation: 0, empty_names: std.Map.new(), quads: std.BTreeSet.new(), disk_of: [], next: 1, prefixes: [] }
     let .Some(found) = format else {
         // A directory with no format record is a new store, unless it holds something else.
         if db.scan(.None, .None)?.len() > 0 { return .Err(Failure { msg: "$dir: not a bonto store" }) }
@@ -162,7 +172,8 @@ priv fn read_all(mut db: kv.KvDb, dir: str, mut st: rdf.store.Store, mut prefixe
         db.write_batch(first)?
         return .Ok(s)
     }
-    if !std.bytes.eq(found, FORMAT) { return .Err(Failure { msg: "$dir: a store of a format this bonto does not read" }) }
+    let catalog = std.bytes.eq(found, CATALOG_FORMAT)
+    if !catalog && !std.bytes.eq(found, FORMAT) { return .Err(Failure { msg: "$dir: a store of a format this bonto does not read" }) }
     s.generation = number_at(mut db, "generation")? ?? 0
     s.next = (number_at(mut db, "next")? ?? 1).to_u32()
 
@@ -193,6 +204,14 @@ priv fn read_all(mut db: kv.KvDb, dir: str, mut st: rdf.store.Store, mut prefixe
         let q = rdf.Quad { s: rdf.TermId { raw: ids[1] }, p: rdf.TermId { raw: ids[2] }, o: rdf.TermId { raw: ids[3] }, g: rdf.TermId { raw: ids[0] } }
         let _ = st.insert(q)
         let _ = s.quads.insert(q)
+    }
+    for e in db.scan_prefix("g")? {
+        if !catalog || e.key.len() != 5 || e.value.len() != 0 { return damaged }
+        let number = std.bytes.load_u32_be(e.key, 1)
+        let .Some(raw) = mem_of.get_cloned(number) else { return damaged }
+        let g = rdf.TermId { raw }
+        if g == rdf.DEFAULT_GRAPH || st.dict.is_literal(g) || !st.create_graph(g) { return damaged }
+        s.empty_names.insert(g, true)
     }
     for e in db.scan_prefix("p")? {
         let .Some(name) = text_of(e.key, 1, e.key.len()) else { return damaged }
@@ -298,6 +317,18 @@ priv fn diff(mut s: Synced, st: rdf.store.Store, incremental: bool) -> Vec<(rdf.
     changes
 }
 
+priv fn catalog_diff(s: Synced, st: rdf.store.Store, incremental: bool) -> Vec<(rdf.TermId, bool)> {
+    if incremental { return st.empty_changes() }
+    let changes: Vec<(rdf.TermId, bool)> = []
+    for g in s.empty_names.keys_view() {
+        if !st.is_empty_graph(g) { changes.push((g, false)) }
+    }
+    for g in st.empty_graphs() {
+        if !s.empty_names.contains(g) { changes.push((g, true)) }
+    }
+    changes
+}
+
 priv fn write_changes(mut s: Synced, st: rdf.store.Store, prefixes: rdf.io.Prefixes, incremental: bool) -> Saved needs { std.sys.Fs } fails { Failure } {
     let changes = diff(mut s, st, incremental)
     let batch = kv.WriteBatch.new()
@@ -318,6 +349,20 @@ priv fn write_changes(mut s: Synced, st: rdf.store.Store, prefixes: rdf.io.Prefi
             out.removed += 1
         }
     }
+    // Upgrade only when empty names first need representation. The format
+    // marker, terms, names and quads change in the same generation.
+    let catalog = catalog_diff(s, st, incremental)
+    if !catalog.is_empty() { batch.put(meta_key("format").view_of(), CATALOG_FORMAT) }
+    for (g, added) in catalog {
+        let number = number_of(s, st, g, mut fresh, mut next, mut batch)?
+        if st.dict.is_literal(g) { fail Failure { msg: "an empty graph cannot have a literal name" } }
+        let key = graph_key(number)
+        if added {
+            batch.put(key.view_of(), "")
+        } else {
+            batch.delete(key.view_of())
+        }
+    }
     out.terms = (next - s.next).to_u64()
 
     // Prefixes are only ever added or given a new IRI.
@@ -332,7 +377,7 @@ priv fn write_changes(mut s: Synced, st: rdf.store.Store, prefixes: rdf.io.Prefi
             batch.put(prefix_key(names[k]).view_of(), iris[k])
         }
     }
-    if out.added == 0 && out.removed == 0 && !prefixes_changed { return out }
+    if out.added == 0 && out.removed == 0 && catalog.is_empty() && !prefixes_changed { return out }
 
     batch.put(meta_key("generation").view_of(), u64_bytes(s.generation + 1).view_of())
     batch.put(meta_key("next").view_of(), u64_bytes(next.to_u64()).view_of())
@@ -363,6 +408,13 @@ priv fn write_changes(mut s: Synced, st: rdf.store.Store, prefixes: rdf.io.Prefi
             let _ = s.quads.insert(q)
         } else {
             let _ = s.quads.remove(q)
+        }
+    }
+    for (g, added) in catalog {
+        if added {
+            s.empty_names.insert(g, true)
+        } else {
+            let _ = s.empty_names.remove(g)
         }
     }
     s.prefixes = declared

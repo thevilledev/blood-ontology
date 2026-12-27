@@ -1,0 +1,36 @@
+namespace rdf.store
+
+/// Nonempty graphs are already indexed by count. Only empty names need a
+/// separate entry. Journal transitions in and out of this set independently.
+priv fn record_empty(mut st: Store, g: rdf.TermId, added: bool) {
+    if !st.editing() {
+        st.revision += 1
+    } else if st.catalog_changes.remove(g).is_none() {
+        st.catalog_changes.insert(g, added)
+    }
+}
+
+/// Register an absent named graph. The default graph always exists.
+pub fn Store.create_graph(mut st: Store, g: rdf.TermId) -> bool {
+    if g == rdf.DEFAULT_GRAPH || st.has_graph(g) { return false }
+    st.empty_names.insert(g, true)
+    record_empty(mut st, g, true)
+    true
+}
+
+/// Remove only an empty graph. Populated graphs must be cleared first.
+pub fn Store.drop_empty(mut st: Store, g: rdf.TermId) -> bool {
+    if st.empty_names.remove(g).is_none() { return false }
+    record_empty(mut st, g, false)
+    true
+}
+
+pub fn Store.is_empty_graph(st: Store, g: rdf.TermId) -> bool { st.empty_names.contains(g) }
+
+pub fn Store.empty_graphs(st: Store) -> Vec<rdf.TermId> { st.empty_names.keys() }
+
+pub fn Store.empty_changes(st: Store) -> Vec<(rdf.TermId, bool)> {
+    let out: Vec<(rdf.TermId, bool)> = []
+    for (g, added) in st.catalog_changes.entries() { out.push((g, added)) }
+    out
+}

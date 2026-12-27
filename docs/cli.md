@@ -150,6 +150,11 @@ on standard input and output. See [mcp.md](mcp.md).
 | `--max-rows N` | refuse a query whose work passes N rows; default 100000, 0 for no limit |
 | `--max-bytes BYTES` | refuse to send an answer longer than this; default 262144, 0 for no limit |
 
+`CREATE GRAPH` registers an empty graph. `CLEAR` and deleting the last
+statement keep its name. `DROP` removes it. Missing named graphs cause
+`CLEAR` and `DROP` to fail, as do missing sources for `ADD`, `COPY` and
+`MOVE`. Use `SILENT` to skip those errors. See [store upgrades](store.md#what-is-inside).
+
 ## Formats
 
 | Name | Syntax | Read | Written |
