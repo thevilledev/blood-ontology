@@ -9,7 +9,7 @@ bonto <COMMAND> [OPTIONS] [FILE]...
 
 ## Where the graph comes from
 
-Every command except `run`, `index` and `lookup` works on one graph, put together from up to three places, in
+Every command except `run`, `bulk`, `index` and `lookup` works on one graph, put together from up to three places, in
 this order:
 
 | Option | Adds |
@@ -111,6 +111,17 @@ a check fails.
 | Option | Meaning |
 |---|---|
 | `--bless` | write expected answers that are missing or different from the actual ones |
+
+### `bulk`
+
+```sh
+bonto bulk --store kg-new statements.nq
+```
+
+Stream one regular file (`.nt` or `.nq`, no symlink) to a new indexed
+directory. Keep the file unchanged during import. For adding to an existing
+store, reasoning or other formats, use `load`. See [bulk import limits and
+recovery](store.md#bulk-import).
 
 ### Indexed SPARQL
 

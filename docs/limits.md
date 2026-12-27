@@ -6,11 +6,12 @@ reasoner's departures from the OWL 2 RL rule tables, see
 
 ## Scale
 
-- **General SPARQL and writes require the graph in memory.** Simple `query --indexed` and [indexed subject
+- **General SPARQL and updates require the graph in memory.** Simple `query --indexed` and [indexed subject
   lookups](store.md#indexed-reads) can read selected quads directly from disk.
+  [Bulk import](store.md#bulk-import) streams one N-Triples or N-Quads file into a new store.
   See [capacity measurements](capacity.md) for load, query, update and recovery costs.
 - **Full comparison for some writes.** Durable HTTP edits without reasoning
-  and CLI updates write net quad changes. Bulk loads, HTTP reasoning and changes
+  and CLI updates write net quad changes. Ordinary `load`, HTTP reasoning and changes
   outside the edit log require a whole-graph comparison. A term stays on disk after its last statement is removed
   ([compacting a store](store.md#what-is-inside)).
 

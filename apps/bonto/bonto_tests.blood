@@ -472,3 +472,27 @@ test "indexed SPARQL agrees with whole-store evaluation and refuses other graph 
         }
     }
 }
+
+test "bulk import preserves blank labels across chunks and publishes only a complete store" {
+    provide { std.sys.MemFs } {
+        let data = "<urn:s> <urn:p> _:a <urn:g> .\n"
+        for _ in 0..1024 { data.push("<urn:s> <urn:p> _:a <urn:g> .\n") }
+        data.push("_:a <urn:q> \"value\" .")
+        pipeline.write_file("/d/input.nq", data)?
+        let bulk: Vec<str> = ["bulk", "--store", "/s/new", "/d/input.nq"]
+        assert ran(bulk).code == 0
+        assert ran(bulk).code == 1
+        let answer = ran(["query", "--store", "/s/new", "-e", "ASK { GRAPH <urn:g> { <urn:s> <urn:p> ?x } ?x <urn:q> 'value' }"])
+        assert answer.out == "true\n"
+        let indexed = ran(["query", "--indexed", "--store", "/s/new", "-e", "ASK { GRAPH <urn:g> { <urn:s> <urn:p> ?x } }"])
+        assert indexed.out == "true\n"
+        assert ran(["query", "--store", "/s/new", "-e", "SELECT (COUNT(*) AS ?n) WHERE { ?s ?p ?o }"]).out == "?n\n2\n"
+        data.push("\nbroken")
+        pipeline.write_file("/d/bad.nq", data)?
+        assert ran(["bulk", "--store", "/s/bad", "/d/bad.nq"]).code == 1
+        assert !persist.exists("/s/bad")
+        pipeline.write_file("/d/one.nt", "<urn:a> <urn:b> <urn:c> .")?
+        assert ran(["bulk", "--store", "/s/one", "/d/one.nt"]).code == 0
+        assert ran(["lookup", "--store", "/s/one", "--subject", "urn:a"]).out == "<urn:a> <urn:b> <urn:c> .\n"
+    }
+}

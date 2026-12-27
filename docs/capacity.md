@@ -48,3 +48,24 @@ by the diff (net changes or both full indexes), plus median and p95 save time in
 including database open, batch sync and close. Each quad represents four 32-bit
 IDs (16 logical bytes). Index, dictionary and allocator overhead are reflected
 in process RSS. The counters measure logical records, not physical memory traffic.
+
+## Fresh bulk import and indexed SPARQL
+
+On Linux, reproduce a one-million-quad run with a 64 MiB process address
+space limit and a fresh destination. Each subject has the same literal.
+
+```sh
+python3 - <<'PY'
+with open("input.nq", "w") as out:
+    for i in range(1_000_000):
+        print(f'<urn:s{i}> <urn:p> "{"a" * 108}" <urn:g> .', file=out)
+PY
+/usr/bin/time -f '%e %M' prlimit --as=67108864 ./bonto bulk --store fresh input.nq
+/usr/bin/time -f '%e %M' prlimit --as=67108864 ./bonto query --indexed --store fresh \
+  -e 'SELECT ?o WHERE { GRAPH <urn:g> { <urn:s999999> <urn:p> ?o } }'
+```
+
+One run imported 137 MiB of input in 20.28 seconds with 27,904 KiB
+peak RSS. The resulting store occupied 68 MiB. The indexed query peaked
+at 6,144 KiB RSS. These measurements cover a single data shape with a
+warm filesystem cache. Distinct literals increase disk space and point reads.
