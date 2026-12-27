@@ -1,0 +1,165 @@
+namespace persist
+
+/// The dictionary is append-only. Each index batch records the first term
+/// still missing, so a crash or an older writer can only leave a short index.
+priv fn iri_key(value: str) -> std.bytes.Bytes {
+    let key = std.bytes.Bytes.new()
+    key.push_str("i")
+    key.push_str(value)
+    key
+}
+
+priv fn checked_term(mut db: kv.KvDb, number: u32) -> rdf.Term needs { std.sys.Fs } fails { kv.Error, Failure } {
+    if db.get(term_key(number).view_of())? is .Some(bytes) && term_of(bytes) is .Some(term) {
+        return term
+    }
+    fail Failure { msg: "missing or damaged term $number" }
+}
+
+priv fn build_index(mut db: kv.KvDb, start: u64, end: u64) needs { std.sys.Fs } fails { kv.Error, Failure } {
+    let cursor = start
+    while cursor < end {
+        let batch = kv.WriteBatch.new()
+        let stop = std.num.min(cursor + 1024, end)
+        let bytes: u64 = 0
+        let first = term_key(cursor.to_u32())
+        let last = term_key(stop.to_u32())
+        let damaged = false
+        let _ = db.scan_each_while(.Some(first.view_of()), .Some(last.view_of()), { key, value =>
+            if key.len() != 5 || std.bytes.load_u32_be(key, 1).to_u64() != cursor {
+                damaged = true
+                return false
+            }
+            let .Some(term) = term_of(value) else {
+                damaged = true
+                return false
+            }
+            if term is .Iri { value: iri } && iri.len() < kv.MAX_KEY_LEN {
+                batch.put(iri_key(iri).view_of(), u64_bytes(cursor).view_of())
+                bytes += iri.len() + 9
+            }
+            cursor += 1
+            bytes < 1048576
+        })?
+        if damaged || (cursor < stop && bytes < 1048576) {
+            fail Failure { msg: "missing or damaged term $cursor" }
+        }
+        batch.put(meta_key("indexed").view_of(), u64_bytes(cursor).view_of())
+        db.write_batch(batch)?
+    }
+}
+
+priv fn resolve_iri(mut db: kv.KvDb, value: str, end: u64) -> Option<u32> needs { std.sys.Fs } fails { kv.Error, Failure } {
+    if value.len() >= kv.MAX_KEY_LEN { fail Failure { msg: "IRI too long for indexed lookup" } }
+    let .Some(bytes) = db.get(iri_key(value).view_of())? else { return .None }
+    if bytes.len() == 8 {
+        let n = std.bytes.load_u64_be(bytes, 0)
+        if n > 0 && n < end && checked_term(mut db, n.to_u32())? is .Iri { value: found } && found == value {
+            return .Some(n.to_u32())
+        }
+    }
+    fail Failure { msg: "damaged IRI index" }
+}
+
+/// A subject and optional predicate in one graph. An absent graph selects the default.
+pub struct Lookup {
+    pub subject: str
+    pub graph: Option<str> = .None
+    pub predicate: Option<str> = .None
+    pub limit: u64 = 1000
+}
+
+priv fn matching(mut db: kv.KvDb, request: Lookup, end: u64) -> rdf.store.Store needs { std.sys.Fs } fails { kv.Error, Failure } {
+    let result = rdf.store.Store.new()
+    let prefix = std.bytes.Bytes.new()
+    prefix.push_str("q")
+    let graph = rdf.DEFAULT_GRAPH
+    if request.graph is .Some(name) {
+        let .Some(g) = resolve_iri(mut db, name, end)? else { return result }
+        prefix.push_u32_be(g)
+        graph = result.dict.iri(name)
+    } else {
+        prefix.push_u32_be(0)
+    }
+    let .Some(s) = resolve_iri(mut db, request.subject, end)? else { return result }
+    prefix.push_u32_be(s)
+    if request.predicate is .Some(name) {
+        let .Some(p) = resolve_iri(mut db, name, end)? else { return result }
+        prefix.push_u32_be(p)
+    }
+
+    // Collect only the matching numeric suffixes before reusing the database
+    // for point reads. The extra row detects overflow before publishing output.
+    let rows: Vec<(u32, u32)> = []
+    let damaged = false
+    let _ = db.scan_prefix_each_while(prefix.view_of(), { key, value =>
+        if key.len() != 17 || value.len() != 0 {
+            damaged = true
+            return false
+        }
+        rows.push((std.bytes.load_u32_be(key, 9), std.bytes.load_u32_be(key, 13)))
+        rows.len() <= request.limit
+    })?
+    if damaged { fail Failure { msg: "damaged quad key" } }
+    if rows.len() > request.limit { fail Failure { msg: "lookup exceeds the statement limit" } }
+    let subject = result.dict.iri(request.subject)
+    for (pred, obj) in rows {
+        let p = result.dict.intern(checked_term(mut db, pred)?)
+        let o = result.dict.intern(checked_term(mut db, obj)?)
+        let _ = result.insert(rdf.Quad { s: subject, p, o, g: graph })
+    }
+    result
+}
+
+priv fn cursor_at(mut db: kv.KvDb, name: str) -> u64 needs { std.sys.Fs } fails { kv.Error, Failure } {
+    let .Some(value) = db.get(meta_key(name).view_of())? else { return 1 }
+    if value.len() != 8 { fail Failure { msg: "damaged $name counter" } }
+    std.bytes.load_u64_be(value, 0)
+}
+
+priv fn indexed(mut db: kv.KvDb, request: Option<Lookup>) -> rdf.store.Store needs { std.sys.Fs } fails { kv.Error, Failure } {
+    let .Some(format) = db.get(meta_key("format").view_of())? else { fail Failure { msg: "not a bonto store" } }
+    if !std.bytes.eq(format, FORMAT) && !std.bytes.eq(format, CATALOG_FORMAT) {
+        fail Failure { msg: "unsupported store format" }
+    }
+    let end = cursor_at(mut db, "next")?
+    let start = cursor_at(mut db, "indexed")?
+    if start < 1 || start > end || end > 0xffff_ffff { fail Failure { msg: "damaged term counters" } }
+    if request is .Some(query) {
+        if start != end { fail Failure { msg: "run bonto index --store DIR to index new terms" } }
+        return matching(mut db, query, end)?
+    }
+    build_index(mut db, start, end)?
+    rdf.store.Store.new()
+}
+
+priv fn access_index(dir: str, request: Option<Lookup>) -> rdf.store.Store needs { std.sys.Fs } fails { Failure } {
+    if !exists(dir) { fail Failure { msg: "$dir: no store here" } }
+    let db = try { kv.KvDb.open(dir)? } catch {
+        e => fail failure(dir, "open", e),
+    }
+    let result = try { indexed(mut db, request)? } catch {
+        Failure { msg, .. } => {
+            db.close_quiet()
+            fail Failure { msg: "$dir: $msg" }
+        },
+        e => {
+            db.close_quiet()
+            fail failure(dir, "access index", e)
+        },
+    }
+    try { db.close()? } catch {
+        e => fail failure(dir, "close", e),
+    }
+    result
+}
+
+/// Extend the optional reverse IRI index through the current dictionary.
+pub fn index_iris(dir: str) needs { std.sys.Fs } fails { Failure } {
+    let _ = access_index(dir, .None)?
+}
+
+/// Read a bounded GSPO range while holding the database lock.
+pub fn lookup(dir: str, request: Lookup) -> rdf.store.Store needs { std.sys.Fs } fails { Failure } {
+    access_index(dir, .Some(request.clone()))?
+}

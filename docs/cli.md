@@ -9,7 +9,7 @@ bonto <COMMAND> [OPTIONS] [FILE]...
 
 ## Where the graph comes from
 
-Every command except `run` works on one graph, put together from up to three places, in
+Every command except `run`, `index` and `lookup` works on one graph, put together from up to three places, in
 this order:
 
 | Option | Adds |
@@ -111,6 +111,23 @@ a check fails.
 | Option | Meaning |
 |---|---|
 | `--bless` | write expected answers that are missing or different from the actual ones |
+
+### `index` and `lookup`
+
+```sh
+bonto index --store kg
+bonto lookup --store kg --subject http://example.org/a
+```
+
+Run `index` on an existing store before the first lookup and after writes
+that introduce terms. Rerunning it resumes at the first unindexed term.
+Both commands take the store lock. Stop the server first.
+
+`lookup` writes matching statements as N-Quads. Supply an absolute IRI for
+`--subject`. Use `--graph IRI` for a named graph (default is the default graph)
+and `--predicate IRI` to narrow the match. No matches produce empty output.
+`--limit N` rejects the whole result if more than N statements match
+(default 1000). See [index limits](store.md#indexed-reads).
 
 ### `load`
 

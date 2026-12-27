@@ -455,3 +455,34 @@ test "private edits persist only the net delta and fall back after untracked wri
         assert a.disk.len() == 0 && opened("/s/edits")?.st.is_empty()
     }
 }
+
+test "a partially indexed dictionary resumes and agrees with the in-memory store" {
+    provide { std.sys.MemFs } {
+        let dir = "/s/kg"
+        let o = opened(dir)?
+        let p = o.st.dict.iri("urn:p")
+        for i in 0..2050 {
+            let s = o.st.dict.iri("urn:s$i")
+            let _ = o.st.insert(rdf.Quad { s, p, o: s, g: rdf.DEFAULT_GRAPH })
+        }
+        let _ = o.disk.save(o.st, o.prefixes)?
+        let db = kv.KvDb.open(dir)?
+        try { build_index(mut db, 1, 1025)? } catch {
+            e => {
+                db.close_quiet()
+                fail e
+            },
+        }
+        db.close()?
+        let incomplete = try lookup(dir, Lookup { subject: "urn:s0" })
+        assert incomplete is .Err(_)
+        index_iris(dir)?
+        for i in [0u64, 1022, 1023, 2049] {
+            let name = "urn:s$i"
+            let found = lookup(dir, Lookup { subject: name.clone() })?
+            let expected = rdf.store.Store.with_dictionary(o.st.dict.clone())
+            let _ = expected.insert(o.st.matching(rdf.store.Pattern { s: o.st.dict.find_iri(name) })[0])
+            assert lines(found) == lines(expected)
+        }
+    }
+}

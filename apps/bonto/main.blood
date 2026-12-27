@@ -64,6 +64,24 @@ pub enum Cmd {
         @cli.Command(short: "o", last_wins: true, value_name: "PATH", help: "Write here instead of standard output")
         output: Option<str>,
     },
+    @cli.Command(help: "Extend a store's reverse IRI index for lookup")
+    Index {
+        @cli.Command(value_name: "DIR", help: "Existing store directory")
+        store: str,
+    },
+    @cli.Command(help: "Read one subject from an indexed store as N-Quads")
+    Lookup {
+        @cli.Command(value_name: "DIR", help: "Indexed store directory")
+        store: str,
+        @cli.Command(value_name: "IRI", help: "Subject IRI")
+        subject: str,
+        @cli.Command(value_name: "IRI", help: "Named graph (default: default graph)")
+        graph: Option<str>,
+        @cli.Command(value_name: "IRI", help: "Restrict to this predicate")
+        predicate: Option<str>,
+        @cli.Command(default: "1000", value_name: "N", help: "Fail if more than N statements match")
+        limit: u64,
+    },
     @cli.Command(help: "Add RDF files or a pipeline's graph to a store directory, making it if needed")
     Load {
         input: Input,
@@ -291,6 +309,21 @@ priv fn run_command(c: Cli, now: str) -> Next needs { std.sys.Fs, std.sys.Stdio 
             return .Tools { kg, limits: kgmcp.Limits { max_rows, max_bytes, max_work, now: now.clone() } }
         }
         .Parse { input } => return .Exit(parse_files(input)?),
+        .Index { store } => {
+            try { persist.index_iris(store)? } catch {
+                persist.Failure { msg, .. } => fail pipeline.Failure { msg },
+            }
+        }
+        .Lookup { store, subject, graph, predicate, limit } => {
+            if !iri.is_writable(subject) || (graph is .Some(g) && !iri.is_writable(g)) || (predicate is .Some(p) && !iri.is_writable(p)) {
+                fail pipeline.Failure { msg: "lookup requires absolute IRIs" }
+            }
+            let request = persist.Lookup { subject: subject.clone(), graph: graph.clone(), predicate: predicate.clone(), limit }
+            let found = try { persist.lookup(store, request)? } catch {
+                persist.Failure { msg, .. } => fail pipeline.Failure { msg },
+            }
+            emit(found.to_nquads(), .None)?
+        }
         .Load { input, graph, reason } => {
             let .Some(_) = input.store else { fail pipeline.Failure { msg: "load needs a store directory: --store DIR" } }
             if graph is .Some(name) {

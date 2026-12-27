@@ -6,9 +6,10 @@ reasoner's departures from the OWL 2 RL rule tables, see
 
 ## Scale
 
-- **The graph is held in memory.** Every command reads its whole graph first.
+- **SPARQL and writes require the graph in memory.** Only [indexed subject
+  lookups](store.md#indexed-reads) can read selected quads directly from disk.
   See [capacity measurements](capacity.md) for load, query, update and recovery costs.
-- **The store directory is persistence, not scale.** Durable HTTP edits without reasoning
+- **Full comparison for some writes.** Durable HTTP edits without reasoning
   and CLI updates write net quad changes. Bulk loads, HTTP reasoning and changes
   outside the edit log require a whole-graph comparison. A term stays on disk after its last statement is removed
   ([compacting a store](store.md#what-is-inside)).

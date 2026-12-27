@@ -9,8 +9,8 @@ bonto update --store kg -e 'INSERT DATA { <http://example.org/a> a <http://examp
 bonto serve --store kg --allow-update                            # every change is saved before the reply
 ```
 
-It is a durable copy of the graph, not a query engine. A command reads the whole store into
-memory, works there, and writes back what changed. The graph has to fit in memory.
+SPARQL, updates and loads work on the whole graph in memory. For direct
+reads of one subject, use [indexed reads](#indexed-reads).
 
 ## Who writes
 
@@ -18,11 +18,27 @@ memory, works there, and writes back what changed. The graph has to fit in memor
 |---|---|
 | `load` | yes; the only command that makes a store, and only in a missing or empty directory |
 | `update` | yes |
+| `index` | adds reverse IRI keys and a progress counter |
 | `serve --allow-update` | yes, after each change and before the reply |
 | everything else, and `serve` without `--allow-update` | no |
 
 Files named next to `--store` on a command that only reads are read on top of the stored
 graph and not kept.
+
+## Indexed reads
+
+`bonto index` scans dictionary ranges, committing up to 1024 terms at a time.
+Each batch saves reverse IRI keys and the next term number together. The
+dictionary only appends terms. After a crash or a write that extends it,
+`bonto lookup` refuses an incomplete index until you rerun `index`. Deleting
+quads requires no rebuild. Existing binaries can ignore these extra keys.
+
+`lookup` resolves the graph, subject and optional predicate to disk IDs and
+reads the matching prefix of the graph-subject-predicate-object index.
+The longest indexed IRI is 65534 UTF-8 bytes. Longer IRIs are skipped during
+indexing and rejected as lookup filters. Blank node subjects require SPARQL.
+The row cap bounds statement count. Large literals, database log replay
+and compaction can still require considerable memory.
 
 ## What you can rely on
 
