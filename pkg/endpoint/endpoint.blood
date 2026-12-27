@@ -409,7 +409,19 @@ pub fn answer(mut s: Server, a: Ask) -> Reply {
         return dispatch(mut s, a)
     }
 
-    // The HTTP lock spans answer and settle. Keep the old graph until both succeed.
+    // The HTTP lock spans answer and settle. Ordinary writes only change the
+    // quad store. Reasoning also replaces the report, so retain the full Kg there.
+    if !s.settings.reason {
+        if !s.kg.st.begin_edit() { return refuse(503, "a store edit is already pending") }
+        let result = dispatch(mut s, a)
+        s.staged_quads = s.kg.st.changed_quads()
+        if result.status >= 400 || !s.dirty {
+            s.kg.st.rollback_edit()
+            s.dirty = false
+        }
+        return result
+    }
+
     s.staged_quads = s.kg.st.len()
     let before = s.kg.clone()
     let reply = dispatch(mut s, a)
@@ -453,9 +465,12 @@ pub fn settle(mut s: Server, move reply: Reply) -> Reply needs { std.sys.Fs } {
     let saved = try disk.save(s.kg.st, s.kg.prefixes)
     s.disk = .Some(disk)
     match saved {
-        .Ok(_) => reply,
+        .Ok(_) => {
+            if previous.is_none() { s.kg.st.commit_edit() }
+            reply
+        }
         .Err(e) => {
-            if previous is .Some(before) { s.kg = before }
+            if previous is .Some(before) { s.kg = before } else { s.kg.st.rollback_edit() }
             s.unavailable = true
             if e.conflict { return refuse(409, "restart to reload the store: ${e.msg}") }
             refuse(503, "save outcome unknown; restart and verify the store before retrying: ${e.msg}")

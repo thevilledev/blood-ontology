@@ -1,7 +1,8 @@
 # Sizing a local store
 
 Start with a representative copy of your graph. Plan for the live graph, a second
-copy during durable or reasoning writes, query intermediates, and the closure.
+copy during reasoning writes, query intermediates, and the closure. Durable HTTP
+writes without reasoning stage the net changed quads for rollback.
 Run the probe on an idle Linux host with Python 3 and GNU time installed.
 
 ```sh

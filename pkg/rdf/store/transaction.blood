@@ -1,0 +1,46 @@
+namespace rdf.store
+
+/// Writes update all indexes under the caller's exclusive lock. Each successful
+/// mutation toggles membership, so a second change to the same quad cancels it.
+priv fn track(mut st: Store, q: rdf.Quad, added: bool) {
+    if st.mark.is_none() { return }
+    if st.changes.remove(q).is_none() { st.changes.insert(q, added) }
+}
+
+/// Start a private edit. A nested begin leaves the existing transaction alone.
+pub fn Store.begin_edit(mut st: Store) -> bool {
+    if st.mark.is_some() { return false }
+    st.mark = .Some(st.dict.mark())
+    true
+}
+
+pub fn Store.changed_quads(st: Store) -> u64 { st.changes.len() }
+
+/// Keep the changes and release the undo log.
+pub fn Store.commit_edit(mut st: Store) {
+    st.mark = .None
+    st.changes = Map.new()
+}
+
+/// Undo the net changes and discard newly interned terms.
+pub fn Store.rollback_edit(mut st: Store) {
+    let .Some(mark) = st.mark else { return }
+    let changes = std.mem.replace<Map<rdf.Quad, bool>>(mut st.changes, Map.new())
+    st.mark = .None
+    for (q, added) in changes.entries() {
+        if added {
+            let _ = st.remove(q)
+        } else {
+            let _ = st.insert(q)
+        }
+    }
+    st.dict.rewind(mark)
+}
+
+/// An independent view of the last committed state. Copies the indexes on
+/// explicit request only. A writer can keep working after the snapshot returns.
+pub fn Store.snapshot(st: Store) -> Store {
+    let copy = st.clone()
+    copy.rollback_edit()
+    copy
+}
