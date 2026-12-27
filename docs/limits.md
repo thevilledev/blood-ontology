@@ -70,5 +70,6 @@ Recovery closes every
 connection and reloads the dataset. Size the deadline and memory cap for the workload.
 Direct HTTP requires a trusted local machine. It defaults to serial execution.
 With [multiple workers](http.md#concurrent-reads), SPARQL readers share a committed
-snapshot. Publishing each change copies the graph. Graph Store requests and writes
+snapshot. Small journaled edits can reuse an idle snapshot. Publishing while a
+reader holds the snapshot still copies the graph. Graph Store requests and writes
 still use a single writer. MCP processes one request at a time.

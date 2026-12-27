@@ -455,3 +455,36 @@ test "empty named graphs persist across HTTP writes and restart" {
         assert get(mut final, "/data", target, "").status == 404
     }
 }
+
+test "an idle reader snapshot follows the journal while pinned readers retain the old generation" {
+    provide { std.sys.MemFs } {
+        let s = stored("/s/readers", false)?
+        let slot = snapshot(s)
+        defer std.sync.Shared.release(move slot)
+        for update in [
+            "CREATE GRAPH <urn:g>",
+            "INSERT DATA { GRAPH <urn:g> { _:a <urn:p> 'salut'@fr } }",
+            "CLEAR GRAPH <urn:g>",
+            "INSERT DATA { <urn:a> <urn:p> 3 } ; DELETE DATA { <urn:a> <urn:p> 3 }",
+            "DROP GRAPH <urn:g> ; INSERT DATA { <urn:a> <urn:q> 'ok' }",
+        ] {
+            let made = send(mut s, "POST", "/update", "", "application/sparql-update", update)
+            let .Some(delta) = delta_of(s) else {
+                assert false
+                return
+            }
+            let before = std.sync.Shared.with(slot, { p => p.generation })
+            let pin = std.sync.Shared.share(slot)
+            let reply = settle(mut s, move made)
+            let busy = reuse(mut slot, s, delta)
+            let still = std.sync.Shared.with(pin, { p => p.generation })
+            std.sync.Shared.release(move pin)
+            assert reply.status == 204 && !busy && still == before
+            assert reuse(mut slot, s, delta)
+            assert std.sync.Shared.with(slot, { p =>
+                p.generation == generation_of(s) && p.server.kg.st.to_nquads() == s.kg.st.to_nquads() &&
+                    p.server.kg.st.empty_graphs() == s.kg.st.empty_graphs() && p.server.kg.st.dict.len() == s.kg.st.dict.len()
+            })
+        }
+    }
+}
