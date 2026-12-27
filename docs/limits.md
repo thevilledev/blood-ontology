@@ -45,7 +45,7 @@ reasoner's departures from the OWL 2 RL rule tables, see
 
 ## The HTTP endpoint
 
-- **One request at a time.** HTTP and MCP enforce row and work limits. The work
+- **Per-request budgets.** HTTP and MCP enforce row and work limits. The work
   budget counts operator rows, scan probes and matches, join candidates, path steps,
   sort and grouping inputs, template evaluations and update operations and changes.
   An update shares the budget across operations. The counters measure logical work.
@@ -67,4 +67,7 @@ again from the stated triples), and query access for more than one process at a 
 For a wall-clock deadline and address-space cap on a read-only Linux store, use the
 [supervisor](http.md#supervised-read-only-store-on-linux). Recovery closes every
 connection and reloads the dataset. Size the deadline and memory cap for the workload.
-The direct server remains serialized and requires a trusted local machine.
+Direct HTTP requires a trusted local machine. It defaults to serial execution.
+With [multiple workers](http.md#concurrent-reads), SPARQL readers share a committed
+snapshot. Publishing each change copies the graph. Graph Store requests and writes
+still use a single writer. MCP processes one request at a time.

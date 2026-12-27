@@ -171,6 +171,7 @@ Serves the graph over HTTP on `127.0.0.1`. See [http.md](http.md).
 | Option | Meaning |
 |---|---|
 | `--port PORT` | the port to listen on; default 3030 |
+| `--workers N` | default 1 (serial). Use 2–32 for [concurrent SPARQL reads](http.md#concurrent-reads), subject to the runtime worker limit |
 | `--allow-update` | accept SPARQL updates and graph writes; without it the server is read-only |
 | `--reason` | run the OWL 2 RL rules, and again after each change |
 | `--max-work N` | SPARQL evaluation units per request, default 10000000, 0 for unlimited |

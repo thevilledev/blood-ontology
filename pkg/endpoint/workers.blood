@@ -1,0 +1,111 @@
+namespace endpoint
+
+priv layer Routes: http.Exchange {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add_with_plan(.Get, "/", 0, .Worker {})?
+        b.add_with_plan(.Get, "/sparql", 1, .Worker {})?
+        b.add_with_plan(.Post, "/sparql", 2, .Worker {})?
+        b.add_with_plan(.Post, "/update", 3, .Worker {})?
+        b.add_with_plan(.Get, "/data", 4, .Worker {})?
+        b.add_with_plan(.Put, "/data", 5, .Worker {})?
+        b.add_with_plan(.Post, "/data", 6, .Worker {})?
+        b.add_with_plan(.Delete, "/data", 7, .Worker {})?
+    }
+
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if http.unmatched_response(req) is .Some(early) { return .Reply(early) }
+        .Reply(http.Response.status(503))
+    }
+}
+
+// The writer owns the durable handle. Readers pin one immutable, settled
+// generation for evaluation, keeping older generations alive only while in use.
+priv struct Published {
+    server: Server
+    generation: u64
+}
+
+priv fn snapshot(s: Server) -> std.sync.Shared<Published> {
+    let generation = match s.disk {
+        .Some(disk) => disk.revision(),
+        .None => 0,
+    }
+    let server = Server { kg: s.kg.clone(), settings: s.settings.clone(), unavailable: s.unavailable }
+    std.sync.Shared.new<Published>(Published { server, generation })
+}
+
+priv layer Readers(writer: std.sync.Shared<std.sync.Mutex<Server>>, current: std.sync.Shared<std.sync.Mutex<std.sync.Shared<Published>>>, port: u16): http.WorkerHandler needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let timer = std.time.Timer.start()
+        let queue_ms = std.u64.saturating_sub(std.sys.Clock.now(), meta.start_ns) / 1000000
+        if queue_ms > 1000 { return .Reply(response_of(refuse(503, "request waited too long"))) }
+        let ask = try { ask_of(req, std.time.format_rfc3339(std.sys.Clock.wall()))? } catch {
+            std.Malformed { .. } => return .Reply(http.Response.text(400, "the request is not UTF-8 text\n")),
+        }
+        let host = req.header("host") ?? ""
+        if host != "127.0.0.1:$port" && host != "localhost:$port" {
+            return .Reply(response_of(refuse(403, "expected a local Host header")))
+        }
+        if ask.path == "/sparql" {
+            let view = std.sync.Shared.with_mutex(current, { mut slot => std.sync.Shared.share(slot) })
+            defer std.sync.Shared.release(move view)
+            let reply = std.sync.Shared.with(view, { published =>
+                std.sys.Stdio.eprintln("bonto.begin read id=${meta.request_id} generation=${published.generation}")
+                if published.server.unavailable { return refuse(503, "restart the server and verify the store before retrying") }
+                bounded(published.server, query_request(published.server, ask))
+            })
+            std.sys.Stdio.eprintln("bonto.end id=${meta.request_id} status=${reply.status} queue_ms=$queue_ms elapsed_ms=${timer.elapsed_ms()}")
+            return .Reply(response_of(move reply))
+        }
+        let write = ask.path == "/update" || (ask.path == "/data" && ask.method != "GET")
+        if write && (req.header("origin").is_some() || req.header("sec-fetch-site").is_some()) {
+            return .Reply(response_of(refuse(403, "browser writes are disabled")))
+        }
+        let result = std.sync.Shared.try_with_mutex(writer, { mut s =>
+            let kind = if write { "write" } else { "read" }
+            std.sys.Stdio.eprintln("bonto.begin $kind id=${meta.request_id}")
+            let made = answer(mut s, ask)
+            let changed = s.dirty
+            let reply = settle(mut s, move made)
+            if changed {
+                let next = snapshot(s)
+                let old = std.sync.Shared.with_mutex(current, { mut slot =>
+                    std.mem.replace(mut slot, move next)
+                })
+                std.sync.Shared.release(move old)
+            }
+            std.sys.Stdio.eprintln("bonto.end id=${meta.request_id} status=${reply.status} queue_ms=$queue_ms elapsed_ms=${timer.elapsed_ms()}")
+            reply
+        })
+        .Reply(response_of(result ?? refuse(503, "writer busy")))
+    }
+}
+
+pub fn serve_workers(move server: Server, port: u16, options: http.ServeOptions, workers: u64) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.tasks.Tasks } fails { http.WorkerLimitExceeded, std.sys.IoError, http.RouteConflict } {
+    let pool = http.WorkerPool.new(http.WorkerConfig { workers, offload: http.OffloadOptions { max_in_flight: workers } })?
+    defer pool.release()
+    let current = std.sync.Shared.new_mutex<std.sync.Shared<Published>>(snapshot(server))
+    defer std.sync.Shared.release_mutex_with<std.sync.Shared<Published>>(move current, |move value: std.sync.Shared<Published>| {
+        std.sync.Shared.release(move value)
+    })
+    let writer = shared(move server)
+    defer std.sync.Shared.release_mutex(move writer)
+    let listener = http.listen_on(options.addr, port)?
+    defer std.sys.Net.close_quiet(move listener)
+    let bound_port = std.sys.Net.local_port(listener)?
+    if port == 0 { std.sys.Stdio.eprintln("bonto: listening on http://127.0.0.1:$bound_port/sparql") }
+    provide { Readers(writer, current, bound_port), Routes, http.Ticker.None, http.WorkerLane.FromPool(pool), http.PipeLane.None, http.SseHub.None } {
+        scope {
+            let task = fork { pool.run() }
+            try { http.serve_exchange_on(listener, options)? } catch {
+                e => {
+                    pool.close()
+                    std.tasks.Task.join_ok<()>(move task)
+                    fail e
+                },
+            }
+            pool.close()
+            std.tasks.Task.join_ok<()>(move task)
+        }
+    }
+}
