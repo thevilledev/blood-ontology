@@ -420,3 +420,28 @@ test "serve and mcp start from a store, and only a server that allows updates wr
         assert r.code == 0 && r.out.trim().split("\n")[1].contains(":tom a :Animal   [cax-sco]")
     }
 }
+
+test "indexed lookup selects one graph and refuses stale or oversized results" {
+    provide { std.sys.MemFs } {
+        let request: Vec<str> = ["lookup", "--store", "/s/kg", "--subject", "urn:s"]
+        let build: Vec<str> = ["index", "--store", "/s/kg"]
+        assert ran(build).code == 1
+        pipeline.write_file("/d/data.trig", "<urn:s> <urn:p> <urn:o> . <urn:g> { <urn:s> <urn:p> 1 ; <urn:q> 2 . }")?
+        assert ran(["load", "--store", "/s/kg", "/d/data.trig"]).code == 0
+        assert ran(request).code == 1
+        assert ran(build).code == 0 && ran(build).code == 0
+        assert ran(request).out == "<urn:s> <urn:p> <urn:o> .\n"
+        let named = ran(["lookup", "--store", "/s/kg", "--subject", "urn:s", "--graph", "urn:g", "--predicate", "urn:q"])
+        assert named.code == 0 && named.out.contains("urn:q") && !named.out.contains("urn:p")
+        let overflow = ran(["lookup", "--store", "/s/kg", "--subject", "urn:s", "--graph", "urn:g", "--limit", "1"])
+        assert overflow.code == 1 && overflow.out == ""
+        assert ran(["lookup", "--store", "/s/kg", "--subject", "relative"]).code == 1
+        assert ran(["lookup", "--store", "/s/kg", "--subject", "urn:missing"]).out == ""
+        assert ran(["update", "--store", "/s/kg", "-e", "DELETE DATA { <urn:s> <urn:p> <urn:o> }"]).code == 0
+        assert ran(request).code == 0 && ran(request).out == ""
+        assert ran(["update", "--store", "/s/kg", "-e", "INSERT DATA { <urn:s> <urn:p> <urn:new> }"]).code == 0
+        assert ran(request).code == 1
+        assert ran(build).code == 0
+        assert ran(request).out == "<urn:s> <urn:p> <urn:new> .\n"
+    }
+}

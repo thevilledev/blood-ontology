@@ -146,8 +146,8 @@ Not run: the SPARQL 1.1 `service`, `protocol`, `service-description`, `http-rdf-
 
 ## Limits worth knowing
 
-- **The graph lives in memory.** The store directory keeps a durable copy; it does not make
-  larger graphs possible.
+- **SPARQL and writes require the graph in memory.** [Indexed subject lookups](docs/store.md#indexed-reads)
+  can read selected statements directly from disk.
 - **Nothing is fetched over the network.** `LOAD` reads local files, and `SERVICE` is parsed
   but not evaluated.
 - **The HTTP endpoint is for this machine.** It binds to `127.0.0.1`, has no authentication
