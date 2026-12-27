@@ -145,3 +145,10 @@ Standalone `save` compares the full indexes. An edit following direct changes
 (such as extra input files loaded at startup) also compares the full indexes
 once. Both paths keep the same on-disk format. CLI updates still load the
 entire store before beginning their edit.
+
+Each durable save reopens the database and replays its active write-ahead
+log. At 64 KiB of buffered records the engine flushes before appending the
+next batch. This reduces repeated replay work for small edits at the cost
+of more frequent flushes and compactions. A single atomic batch may exceed
+the threshold. New terms still extend the dictionary even if a later edit
+removes every statement using them.
