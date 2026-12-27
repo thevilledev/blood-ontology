@@ -52,6 +52,8 @@ pub enum Cmd {
     },
     @cli.Command(help: "Answer a SPARQL query")
     Query {
+        @cli.Command(help: "Use one indexed graph/subject range (maximum 1000 candidate statements)")
+        indexed: bool,
         input: Input,
         @cli.Command(short: "e", last_wins: true, value_name: "TEXT", help: "The query itself")
         query: Option<str>,
@@ -357,12 +359,17 @@ priv fn run_command(c: Cli, now: str) -> Next needs { std.sys.Fs, std.sys.Stdio 
                 if strict { return .Exit(1) }
             }
         }
-        .Query { input, query, file, reason, format, output } => {
+        .Query { input, query, file, reason, format, output, indexed } => {
             let (text, name) = request(query, file, "query")?
-            let _ = open(input, mut kg)?
-            if reason && kg.report is .None { kg.reason(pipeline.Reasoning {})? }
             let base = input.base ?? if file is .Some(path) { pipeline.file_iri(path) } else { "" }
-            let answer = kg.query(text, name, base, sparql.Options { now: now.clone(), union_default: true })?
+            let options = sparql.Options { now: now.clone(), union_default: true }
+            let answer = if indexed {
+                indexed_query(input, text, name, base, options, reason)?
+            } else {
+                let _ = open(input, mut kg)?
+                if reason && kg.report is .None { kg.reason(pipeline.Reasoning {})? }
+                kg.query(text, name, base, options)?
+            }
             let how: pipeline.ResultFormat = match format {
                 .Some(f) => pipeline.result_format_named(f) ?? fail pipeline.Failure { msg: "unknown format `$f`: choose tsv, csv, json, xml, nt or ttl" },
                 .None => if answer is .Graph(_) { .Turtle } else { .Tsv },

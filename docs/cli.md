@@ -112,6 +112,20 @@ a check fails.
 |---|---|
 | `--bless` | write expected answers that are missing or different from the actual ones |
 
+### Indexed SPARQL
+
+After running `bonto index`, use a single fixed graph and IRI subject:
+
+```sh
+bonto query --indexed --store kg -e 'SELECT ?o WHERE { GRAPH <urn:g> { <urn:s> <urn:p> ?o } }'
+```
+
+`--indexed` accepts simple SELECT or ASK with one triple inside GRAPH or
+one FROM IRI and a bare triple. The predicate can be an IRI or variable.
+It rejects more than 1000 candidate statements before object filtering
+or LIMIT, stale indexes, other query shapes, extra input sources and reasoning.
+Omit the flag for ordinary evaluation including union-default semantics.
+
 ### `index` and `lookup`
 
 ```sh

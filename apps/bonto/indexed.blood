@@ -1,0 +1,49 @@
+namespace bonto
+
+/// Prove the entire WHERE reads one GSPO range. In particular, a bare triple
+/// would read the union of graphs in bonto, and expressions may contain EXISTS.
+priv fn range_for(q: sparql.Query) -> Option<persist.Lookup> {
+    if q.form != .Select && q.form != .Ask { return .None }
+    if !q.group.is_empty() || !q.having.is_empty() || !q.order.is_empty() || q.values.is_some() { return .None }
+    for item in q.projection {
+        if !item.expr.is_empty() { return .None }
+    }
+    if q.pattern.len() != 1 || !q.named_graphs.is_empty() { return .None }
+    if q.pattern[0] is .Graph { name, pattern } {
+        if !q.default_graphs.is_empty() || pattern.len() != 1 { return .None }
+        let .Term(.Iri { value }) = name else { return .None }
+        return triple_range(pattern[0], value)
+    }
+    if q.default_graphs.len() != 1 { return .None }
+    triple_range(q.pattern[0], q.default_graphs[0])
+}
+
+priv fn triple_range(pattern: sparql.Pattern, graph: str) -> Option<persist.Lookup> {
+    let .Triples(items) = pattern else { return .None }
+    if items.len() != 1 { return .None }
+    let .Term(.Iri { value }) = items[0].s else { return .None }
+    let predicate: Option<str> = match items[0].p {
+        .Link(iri) => .Some(iri.clone()),
+        .Var(_) => .None,
+        _ => return .None,
+    }
+    .Some(persist.Lookup { subject: value.clone(), graph: .Some(graph.clone()), predicate })
+}
+
+priv fn indexed_query(input: Input, text: str, name: str, base: str, options: sparql.Options, reason: bool) -> sparql.Results needs { std.sys.Fs } fails { pipeline.Failure } {
+    if reason || !input.files.is_empty() || input.pipeline.is_some() || input.store.is_none() {
+        fail pipeline.Failure { msg: "--indexed needs --store alone without files, pipeline or reasoning" }
+    }
+    let q = try { sparql.parse_query(text, base)? } catch {
+        rdf.io.SyntaxError { line, col, msg } => fail pipeline.Failure { msg: "$name:$line:$col: $msg" },
+    }
+    let .Some(request) = range_for(q) else {
+        fail pipeline.Failure { msg: "--indexed needs a simple SELECT or ASK with one GRAPH or FROM IRI and one fixed-subject triple" }
+    }
+    let st = try { persist.lookup(input.store ?? "", request)? } catch {
+        persist.Failure { msg, .. } => fail pipeline.Failure { msg },
+    }
+    try { sparql.run_query(st, q, options)? } catch {
+        sparql.QueryError { msg } => fail pipeline.Failure { msg: "$name: $msg" },
+    }
+}

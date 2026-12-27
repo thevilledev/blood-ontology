@@ -146,7 +146,7 @@ Not run: the SPARQL 1.1 `service`, `protocol`, `service-description`, `http-rdf-
 
 ## Limits worth knowing
 
-- **SPARQL and writes require the graph in memory.** [Indexed subject lookups](docs/store.md#indexed-reads)
+- **General SPARQL and writes require the graph in memory.** [Indexed subject lookups](docs/store.md#indexed-reads)
   can read selected statements directly from disk.
 - **Nothing is fetched over the network.** `LOAD` reads local files, and `SERVICE` is parsed
   but not evaluated.

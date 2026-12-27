@@ -9,7 +9,7 @@ bonto update --store kg -e 'INSERT DATA { <http://example.org/a> a <http://examp
 bonto serve --store kg --allow-update                            # every change is saved before the reply
 ```
 
-SPARQL, updates and loads work on the whole graph in memory. For direct
+General SPARQL, updates and loads work on the whole graph in memory. For direct
 reads of one subject, use [indexed reads](#indexed-reads).
 
 ## Who writes
