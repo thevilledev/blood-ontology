@@ -1,8 +1,9 @@
-/// A store directory holds one `kv` database with six kinds of key:
+/// A store directory holds one `kv` database with seven kinds of key:
 ///
 /// - `t` + term number (4 bytes, big-endian) names a term; the value is the term.
 /// - `q` + graph, subject, predicate, object numbers (16 bytes) is one statement; no value.
 /// - `g` + term number registers an empty graph (format 2 only).
+/// - `x` + encoded blank or literal gives its term number during bulk import.
 /// - `i` + IRI gives its term number in the optional lookup index.
 /// - `p` + prefix name gives the prefix's IRI.
 /// - `m` + a word holds the format, the generation and the next free term number.

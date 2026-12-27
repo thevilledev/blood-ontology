@@ -1,0 +1,128 @@
+namespace persist
+
+/// One input document, parsed in independent chunks. Every chunk starts
+/// with a fresh dictionary, so the parser retains the source blank labels.
+/// Reverse keys unify those labels (and all other terms) across chunks.
+priv fn append_chunk(mut db: kv.KvDb, ds: rdf.Dataset, mut next: u32) needs { std.sys.Fs } fails { kv.Error, Failure } {
+    if ds.is_empty() { return }
+    let batch = kv.WriteBatch.new()
+    let numbers: Vec<u32> = Vec.filled(ds.dict.len(), 0u32)
+    for q in ds.quads() {
+        for id in [q.g, q.s, q.p, q.o] {
+            let slot = id.raw.to_u64()
+            if slot == 0 || numbers[slot] != 0 { continue }
+            let .Some(term) = ds.dict.term(id) else { fail Failure { msg: "invalid input term" } }
+            let encoded = term_bytes(term)
+            let key = std.bytes.Bytes.new()
+            if term is .Iri { value } {
+                key = iri_key(value)
+            } else {
+                key.push_str("x")
+                key.push_bytes(encoded.view_of())
+            }
+            if key.view_of().len() > kv.MAX_KEY_LEN { fail Failure { msg: "term too long for bulk import" } }
+            if db.get(key.view_of())? is .Some(bytes) {
+                if bytes.len() != 8 { fail Failure { msg: "damaged import index" } }
+                numbers[slot] = std.bytes.load_u64_be(bytes, 0).to_u32()
+            } else {
+                if next == 0xffff_ffff { fail Failure { msg: "out of term numbers" } }
+                numbers[slot] = next
+                batch.put(key.view_of(), u64_bytes(next.to_u64()).view_of())
+                batch.put(term_key(next).view_of(), encoded.view_of())
+                next += 1
+            }
+        }
+        let key = quad_key(numbers[q.g.raw.to_u64()], numbers[q.s.raw.to_u64()], numbers[q.p.raw.to_u64()], numbers[q.o.raw.to_u64()])
+        batch.put(key.view_of(), "")
+    }
+    db.write_batch(batch)?
+}
+
+priv fn parse_chunk(mut db: kv.KvDb, data: [u8], quads: bool, line: u64, mut next: u32) needs { std.sys.Fs } fails { kv.Error, Failure } {
+    let .Some(text) = text_of(data, 0, data.len()) else { fail Failure { msg: "invalid UTF-8 in batch starting on line $line" } }
+    let ds = rdf.Dataset.new()
+    try {
+        if quads {
+            rdf.io.parse_nquads(text, mut ds)?
+        } else {
+            rdf.io.parse_ntriples(text, mut ds)?
+        }
+    } catch {
+        rdf.io.SyntaxError { line: local, col, msg } => fail Failure { msg: "${line + local - 1}:$col: $msg" },
+    }
+    append_chunk(mut db, ds, mut next)?
+}
+
+priv fn stream_file(mut db: kv.KvDb, fd: std.os.Fd, quads: bool) needs { std.sys.Fs } fails { std.sys.IoError, kv.Error, Failure } {
+    let next: u32 = 1
+    let offset: u64 = 0
+    let line: u64 = 1
+    let start: u64 = 1
+    let pending = std.bytes.Bytes.new()
+    let block = std.bytes.Bytes.with_capacity(65536)
+    if !(std.sys.Fs.stat_fd(fd)?.kind is .File) { fail Failure { msg: "input must be a regular file" } }
+    let size = std.sys.Fs.size(fd)?
+    while offset < size {
+        block.clear()
+        let count = std.sys.Fs.read_at(fd, offset, std.num.min(65536u64, size - offset), mut block)?
+        if count == 0 { fail Failure { msg: "input file was truncated" } }
+        offset += count
+        for byte in block.view_of() {
+            pending.push_byte(byte)
+            if pending.view_of().len() > 1048576 { fail Failure { msg: "input batch exceeds 1 MiB at line $line" } }
+            if byte == '\n' {
+                line += 1
+                if pending.view_of().len() >= 65536 || line - start >= 1024 {
+                    parse_chunk(mut db, pending.view_of(), quads, start, mut next)?
+                    pending.clear()
+                    start = line
+                }
+            }
+        }
+    }
+    if pending.view_of().len() > 0 { parse_chunk(mut db, pending.view_of(), quads, start, mut next)? }
+    if std.sys.Fs.size(fd)? != size { fail Failure { msg: "input size changed during import" } }
+    let final = kv.WriteBatch.new()
+    final.put(meta_key("generation").view_of(), u64_bytes(1).view_of())
+    final.put(meta_key("format").view_of(), FORMAT)
+    final.put(meta_key("next").view_of(), u64_bytes(next.to_u64()).view_of())
+    final.put(meta_key("indexed").view_of(), u64_bytes(next.to_u64()).view_of())
+    db.write_batch(final)?
+    db.flush()?
+}
+
+priv fn stage_file(stage: str, file: str, quads: bool) needs { std.sys.Fs } fails { std.sys.IoError, kv.Error, Failure } {
+    let fd = std.sys.Fs.open(file, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let db = kv.KvDb.open_with(stage, kv.Config { memtable_bytes: 2097152 })?
+    try {
+        let first = db.scan_each_while(.None, .None, { _, _ => false })?
+        if first.rows != 0 { fail Failure { msg: "staging database is not empty" } }
+        db.put(meta_key("format").view_of(), "import-in-progress")?
+        stream_file(mut db, fd, quads)?
+    } catch {
+        e => {
+            db.close_quiet()
+            fail e
+        },
+    }
+    db.close()?
+}
+
+/// Publish a fresh directory only after the final batch and close succeed.
+pub fn bulk_import(dir: str, file: str, quads: bool) needs { std.sys.Fs } fails { Failure } {
+    if dir.is_empty() || dir.ends_with("/") { fail Failure { msg: "supply a new directory name without a trailing slash" } }
+    let stage = "$dir.importing"
+    let parent = try { std.path.parent(dir)? } catch { std.NotFound => "." }
+    try {
+        if std.sys.Fs.exists(dir)? || std.sys.Fs.exists(stage)? { fail Failure { msg: "bulk import requires a new directory and staging path" } }
+        stage_file(stage, file, quads)?
+        if std.sys.Fs.exists(dir)? { fail Failure { msg: "destination appeared during import" } }
+        std.sys.Fs.rename(stage, dir)?
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(if parent == "" { "." } else { parent }))?
+    } catch {
+        std.sys.IoError { kind, .. } => fail Failure { msg: "$dir: bulk import I/O failure: $kind" },
+        Failure { msg, .. } => fail Failure { msg: "$file: $msg" },
+        e => fail failure(dir, "bulk import", e),
+    }
+}

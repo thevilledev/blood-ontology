@@ -66,6 +66,13 @@ pub enum Cmd {
         @cli.Command(short: "o", last_wins: true, value_name: "PATH", help: "Write here instead of standard output")
         output: Option<str>,
     },
+    @cli.Command(help: "Stream one N-Triples or N-Quads file into a new indexed store")
+    Bulk {
+        @cli.Command(value_name: "DIR", help: "New store directory")
+        store: str,
+        @cli.Command(positional: true, value_name: "FILE", help: "One .nt or .nq file")
+        file: str,
+    },
     @cli.Command(help: "Extend a store's reverse IRI index for lookup")
     Index {
         @cli.Command(value_name: "DIR", help: "Existing store directory")
@@ -311,6 +318,16 @@ priv fn run_command(c: Cli, now: str) -> Next needs { std.sys.Fs, std.sys.Stdio 
             return .Tools { kg, limits: kgmcp.Limits { max_rows, max_bytes, max_work, now: now.clone() } }
         }
         .Parse { input } => return .Exit(parse_files(input)?),
+        .Bulk { store, file } => {
+            let quads = match pipeline.format_of(file) {
+                .Some(.NQuads) => true,
+                .Some(.NTriples) => false,
+                _ => fail pipeline.Failure { msg: "bulk requires a .nt or .nq file" },
+            }
+            try { persist.bulk_import(store, file, quads)? } catch {
+                persist.Failure { msg, .. } => fail pipeline.Failure { msg },
+            }
+        }
         .Index { store } => {
             try { persist.index_iris(store)? } catch {
                 persist.Failure { msg, .. } => fail pipeline.Failure { msg },

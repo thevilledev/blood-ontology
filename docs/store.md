@@ -9,14 +9,15 @@ bonto update --store kg -e 'INSERT DATA { <http://example.org/a> a <http://examp
 bonto serve --store kg --allow-update                            # every change is saved before the reply
 ```
 
-General SPARQL, updates and loads work on the whole graph in memory. For direct
+General SPARQL, updates and `load` work on the whole graph in memory. For direct
 reads of one subject, use [indexed reads](#indexed-reads).
 
 ## Who writes
 
 | Command | Writes to the store |
 |---|---|
-| `load` | yes; the only command that makes a store, and only in a missing or empty directory |
+| `load` | yes, can create a store in a missing or empty directory |
+| `bulk` | creates a new indexed store from one N-Triples or N-Quads file |
 | `update` | yes |
 | `index` | adds reverse IRI keys and a progress counter |
 | `serve --allow-update` | yes, after each change and before the reply |
@@ -24,6 +25,22 @@ reads of one subject, use [indexed reads](#indexed-reads).
 
 Files named next to `--store` on a command that only reads are read on top of the stored
 graph and not kept.
+
+## Bulk import
+
+`bonto bulk --store DIR FILE` builds a new store in `DIR.importing` and
+renames it to DIR after flushing and closing the database. Reserve both
+paths exclusively and use a new name without a trailing slash. An interrupted
+import can leave a staging directory. After confirming the importer has
+stopped, discard that directory and retry. If DIR exists after a crash or a
+directory sync error, verify its contents before deciding whether to retry.
+
+Use LF or CRLF lines. Batches end after 1024 lines or at the first newline
+after 64 KiB. The hard batch cap is 1 MiB. Reverse keys (including type and
+length fields) must fit 65535 bytes. The importer retains extra reverse keys
+for blank nodes and literals to deduplicate terms across batches. Duplicate
+quads collapse and blank labels share one scope across the document.
+The store is ready for `query --indexed` immediately.
 
 ## Indexed reads
 

@@ -90,6 +90,7 @@ contradiction left in on purpose ([walkthrough](demo/README.md)):
 | `bonto update FILE... -e UPDATE` | applies a SPARQL update |
 | `bonto explain FILE... -t TRIPLE` | shows the rules and stated triples behind an inferred triple |
 | `bonto run PIPELINE.toml` | runs a pipeline and checks its expected answers |
+| `bonto bulk --store DIR FILE` | streams one .nt or .nq file into a new indexed store |
 | `bonto load --store DIR FILE...` | adds files to a graph kept on disk |
 | `bonto serve FILE...` | serves the graph over HTTP on this machine |
 | `bonto mcp FILE...` | offers the graph to an AI assistant as read-only tools |
@@ -146,7 +147,7 @@ Not run: the SPARQL 1.1 `service`, `protocol`, `service-description`, `http-rdf-
 
 ## Limits worth knowing
 
-- **General SPARQL and writes require the graph in memory.** [Indexed subject lookups](docs/store.md#indexed-reads)
+- **General SPARQL and updates require the graph in memory.** [Indexed subject lookups](docs/store.md#indexed-reads)
   can read selected statements directly from disk.
 - **Nothing is fetched over the network.** `LOAD` reads local files, and `SERVICE` is parsed
   but not evaluated.
