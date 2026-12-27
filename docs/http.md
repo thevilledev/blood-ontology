@@ -120,8 +120,14 @@ the writer lock. A busy lock, full pool or request older than one second
 at worker entry yields 503. The age check runs before evaluation. The HTTP
 worker transport also caps each serialized reply at 16 MiB, including headers.
 
-Allow memory for the writer, a full graph copy at startup and after each
-change, older generations still pinned by active queries and each worker's
+When no query holds the snapshot, the writer can apply a committed journal
+directly to it under the publication lock. This requires at most 1,024 changes
+in each category (quads, empty graph names and new dictionary terms). Pinned
+snapshots, larger edits and writes without a journal (including reasoning)
+require a fresh copy built outside that lock.
+
+Allow memory for the writer, the initial reader copy, a replacement copy,
+older generations still pinned by active queries and each worker's
 intermediate results. Use serial mode for tight memory budgets. Worker logs
 pair begin and end records by request ID and include the generation on
 SPARQL reads, status, request age at entry and elapsed milliseconds.

@@ -25,13 +25,75 @@ priv struct Published {
     generation: u64
 }
 
-priv fn snapshot(s: Server) -> std.sync.Shared<Published> {
-    let generation = match s.disk {
+priv fn generation_of(s: Server) -> u64 {
+    match s.disk {
         .Some(disk) => disk.revision(),
         .None => 0,
     }
-    let server = Server { kg: s.kg.clone(), settings: s.settings.clone(), unavailable: s.unavailable }
-    std.sync.Shared.new<Published>(Published { server, generation })
+}
+
+priv fn snapshot(s: Server) -> std.sync.Shared<Published> {
+    let kg = pipeline.Kg { st: s.kg.st.clone(), prefixes: s.kg.prefixes.clone(), inferred_graph: s.kg.inferred_graph.clone() }
+    let server = Server { kg, settings: s.settings.clone(), unavailable: s.unavailable }
+    std.sync.Shared.new<Published>(Published { server, generation: generation_of(s) })
+}
+
+// Capture only small edits before settle consumes the journal. Large edits
+// and reasoning use a fresh snapshot built outside the publication lock.
+priv const MAX_DELTA: u64 = 1024
+
+priv struct Delta {
+    quads: Vec<(rdf.Quad, bool)>
+    names: Vec<(rdf.TermId, bool)>
+}
+
+priv fn delta_of(s: Server) -> Option<Delta> {
+    if !s.kg.st.editing() || s.kg.st.changed_quads() > MAX_DELTA { return .None }
+    if s.kg.st.changed_names() > MAX_DELTA { return .None }
+    .Some(Delta { quads: s.kg.st.changes(), names: s.kg.st.empty_changes() })
+}
+
+// The reader dictionary starts as a copy of the writer's. Keep the same
+// numeric IDs, including terms interned by edits whose net effect was empty.
+priv fn advance(mut published: Published, s: Server, delta: Delta) {
+    for i in published.server.kg.st.dict.len()..s.kg.st.dict.len() {
+        let id = rdf.TermId { raw: i.to_u32() }
+        if s.kg.st.dict.term(id) is .Some(term) {
+            let _ = published.server.kg.st.dict.intern(term)
+        }
+    }
+    for (q, added) in delta.quads {
+        if added { let _ = published.server.kg.st.insert(q) }
+        else { let _ = published.server.kg.st.remove(q) }
+    }
+    for (g, added) in delta.names {
+        if added { let _ = published.server.kg.st.create_graph(g) }
+        else { let _ = published.server.kg.st.drop_empty(g) }
+    }
+    published.generation = generation_of(s)
+}
+
+priv fn reuse(mut slot: std.sync.Shared<Published>, s: Server, delta: Delta) -> bool {
+    if std.sync.Shared.strong_count(slot) != 1 { return false }
+    let count = std.sync.Shared.with(slot, { p => p.server.kg.st.dict.len() })
+    if s.kg.st.dict.len() > count + MAX_DELTA { return false }
+    // No new pins can be acquired until this lock is released.
+    let empty = Server { kg: pipeline.Kg.new(), settings: s.settings.clone() }
+    let placeholder = std.sync.Shared.new<Published>(Published { server: empty, generation: 0 })
+    let previous = std.mem.replace(mut slot, move placeholder)
+    match std.sync.Shared.try_unwrap(move previous) {
+        .Ok(published) => {
+            advance(mut published, s, delta)
+            let held = std.mem.replace(mut slot, std.sync.Shared.new<Published>(move published))
+            std.sync.Shared.release(move held)
+            true
+        }
+        .Err(pinned) => {
+            let held = std.mem.replace(mut slot, move pinned)
+            std.sync.Shared.release(move held)
+            false
+        }
+    }
 }
 
 priv layer Readers(writer: std.sync.Shared<std.sync.Mutex<Server>>, current: std.sync.Shared<std.sync.Mutex<std.sync.Shared<Published>>>, port: u16): http.WorkerHandler needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
@@ -66,8 +128,13 @@ priv layer Readers(writer: std.sync.Shared<std.sync.Mutex<Server>>, current: std
             std.sys.Stdio.eprintln("bonto.begin $kind id=${meta.request_id}")
             let made = answer(mut s, ask)
             let changed = s.dirty
+            let delta = delta_of(s)
             let reply = settle(mut s, move made)
-            if changed {
+            let reused = false
+            if changed && !s.unavailable && delta is .Some(edit) {
+                reused = std.sync.Shared.with_mutex(current, { mut slot => reuse(mut slot, s, edit) })
+            }
+            if changed && !reused {
                 let next = snapshot(s)
                 let old = std.sync.Shared.with_mutex(current, { mut slot =>
                     std.mem.replace(mut slot, move next)

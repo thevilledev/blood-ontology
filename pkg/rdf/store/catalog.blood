@@ -29,6 +29,8 @@ pub fn Store.is_empty_graph(st: Store, g: rdf.TermId) -> bool { st.empty_names.c
 
 pub fn Store.empty_graphs(st: Store) -> Vec<rdf.TermId> { st.empty_names.keys() }
 
+pub fn Store.changed_names(st: Store) -> u64 { st.catalog_changes.len() }
+
 pub fn Store.empty_changes(st: Store) -> Vec<(rdf.TermId, bool)> {
     let out: Vec<(rdf.TermId, bool)> = []
     for (g, added) in st.catalog_changes.entries() { out.push((g, added)) }
