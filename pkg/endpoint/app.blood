@@ -39,7 +39,11 @@ pub layer Sparql(move server: Server): http.App needs { std.sys.Clock, std.sys.F
             std.sys.Stdio.eprintln(if write { "bonto.begin write" } else { "bonto.begin read" })
             let made = answer(mut s, ask)
             let pending = s.dirty && s.disk.is_some()
+            let saving = std.time.Timer.start()
             let result = settle(mut s, move made)
+            if pending && s.disk is .Some(handle) {
+                std.sys.Stdio.eprintln("bonto.save staged_quads=${s.staged_quads} sorted_quads=${handle.sorted_quads} inspected_quads=${handle.inspected_quads} save_ms=${saving.elapsed_ms()}")
+            }
             let generation = match s.disk {
                 .Some(disk) => disk.revision(),
                 .None => 0,
