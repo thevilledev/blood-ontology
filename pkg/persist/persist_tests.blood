@@ -497,3 +497,22 @@ test "a partially indexed dictionary resumes and agrees with the in-memory store
         }
     }
 }
+
+test "frequent saves of large literals compact without accumulating blob files" {
+    provide { std.sys.MemFs } {
+        let dir = "/s/literals"
+        let o = opened(dir)?
+        let value: str = ""
+        for _ in 0..6144 { value.push("0123456789abcdef") }
+        for i in 0..10 {
+            o.st.clear()
+            add(mut o, "<urn:s> <urn:p> \"$value$i\" .")?
+            let _ = o.disk.save(o.st, o.prefixes)?
+        }
+        let db = kv.KvDb.open(dir)?
+        let blobs = db.stats().blob_files
+        db.close()?
+        assert blobs == 0
+        assert lines(opened(dir)?.st) == lines(o.st)
+    }
+}
