@@ -445,3 +445,30 @@ test "indexed lookup selects one graph and refuses stale or oversized results" {
         assert ran(request).out == "<urn:s> <urn:p> <urn:new> .\n"
     }
 }
+
+test "indexed SPARQL agrees with whole-store evaluation and refuses other graph reads" {
+    provide { std.sys.MemFs } {
+        pipeline.write_file("/d/data.trig", "<urn:s> <urn:p> 0 . <urn:g> { <urn:s> <urn:p> 1 ; <urn:q> 2 . } <urn:h> { <urn:s> <urn:p> 3 . }")?
+        assert ran(["load", "--store", "/s/kg", "/d/data.trig"]).code == 0
+        assert ran(["index", "--store", "/s/kg"]).code == 0
+        for query in [
+            "SELECT ?o WHERE { GRAPH <urn:g> { <urn:s> <urn:p> ?o } }",
+            "ASK FROM <urn:g> { <urn:s> ?p 2 }",
+            "ASK { GRAPH <urn:g> { <urn:s> <urn:p> 3 } }",
+            "SELECT * FROM <urn:h> WHERE { <urn:s> ?p ?o }",
+            "ASK { GRAPH <urn:missing> { <urn:s> ?p ?o } }",
+        ] {
+            let normal = ran(["query", "--store", "/s/kg", "-e", query.clone()])
+            let indexed = ran(["query", "--store", "/s/kg", "--indexed", "-e", query.clone()])
+            assert normal.code == 0 && indexed.code == 0 && normal.out == indexed.out
+        }
+        for query in [
+            "ASK { <urn:s> ?p ?o }",
+            "ASK { GRAPH ?g { <urn:s> ?p ?o } }",
+            "ASK FROM <urn:g> { <urn:s> <urn:p>+ ?o }",
+            "SELECT (EXISTS { ?x ?y ?z } AS ?v) FROM <urn:g> WHERE { <urn:s> ?p ?o }",
+        ] {
+            assert ran(["query", "--indexed", "--store", "/s/kg", "-e", query.clone()]).code == 1
+        }
+    }
+}

@@ -6,7 +6,7 @@ reasoner's departures from the OWL 2 RL rule tables, see
 
 ## Scale
 
-- **SPARQL and writes require the graph in memory.** Only [indexed subject
+- **General SPARQL and writes require the graph in memory.** Simple `query --indexed` and [indexed subject
   lookups](store.md#indexed-reads) can read selected quads directly from disk.
   See [capacity measurements](capacity.md) for load, query, update and recovery costs.
 - **Full comparison for some writes.** Durable HTTP edits without reasoning
