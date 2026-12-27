@@ -93,3 +93,12 @@ costs memory proportional to the store.
 
 Ordinary durable HTTP changes hold the lock through save and use this undo log.
 Reasoning writes also replace the previous report and retain a full rollback copy.
+
+Use `Synced.save_edit(mut st, prefixes)` with the same store passed to open and
+an active edit. Success commits the edit. On failure roll back and reopen before
+retrying. The writer applies net quad changes to its baseline only after batch
+and close succeed. The generation check still protects against stale writers.
+Standalone `save` compares the full indexes. An edit following direct changes
+(such as extra input files loaded at startup) also compares the full indexes
+once. Both paths keep the same on-disk format. CLI updates still load the
+entire store before beginning their edit.

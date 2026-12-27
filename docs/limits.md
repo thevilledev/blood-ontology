@@ -8,8 +8,9 @@ reasoner's departures from the OWL 2 RL rule tables, see
 
 - **The graph is held in memory.** Every command reads its whole graph first.
   See [capacity measurements](capacity.md) for load, query, update and recovery costs.
-- **The store directory is persistence, not scale.** Each save compares the whole graph with
-  what was last written. A term stays on disk after its last statement is removed
+- **The store directory is persistence, not scale.** Durable HTTP edits without reasoning
+  and CLI updates write net quad changes. Bulk loads, HTTP reasoning and changes
+  outside the edit log require a whole-graph comparison. A term stays on disk after its last statement is removed
   ([compacting a store](store.md#what-is-inside)).
 
 ## SPARQL

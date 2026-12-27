@@ -73,7 +73,7 @@ def measure(binary, folder, count, runs):
     assert len(saves) == 2 * runs
     for field in ("staged_quads", "sorted_quads", "inspected_quads"):
         result[field] = max(int(save[field]) for save in saves)
-        assert result[field] == (1 if field == "staged_quads" else count + 1), (field, result)
+        assert result[field] == (0 if field == "sorted_quads" else 1), (field, result)
     result["save"] = timings([int(save["save_ms"]) for save in saves])
     result["final_bytes"] = size(store)
     restored = folder / "restored"

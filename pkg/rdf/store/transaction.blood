@@ -3,7 +3,10 @@ namespace rdf.store
 /// Writes update all indexes under the caller's exclusive lock. Each successful
 /// mutation toggles membership, so a second change to the same quad cancels it.
 priv fn track(mut st: Store, q: rdf.Quad, added: bool) {
-    if st.mark.is_none() { return }
+    if st.mark.is_none() {
+        st.revision += 1
+        return
+    }
     if st.changes.remove(q).is_none() { st.changes.insert(q, added) }
 }
 
@@ -18,6 +21,7 @@ pub fn Store.changed_quads(st: Store) -> u64 { st.changes.len() }
 
 /// Keep the changes and release the undo log.
 pub fn Store.commit_edit(mut st: Store) {
+    if !st.changes.is_empty() { st.revision += 1 }
     st.mark = .None
     st.changes = Map.new()
 }
@@ -27,6 +31,7 @@ pub fn Store.rollback_edit(mut st: Store) {
     let .Some(mark) = st.mark else { return }
     let changes = std.mem.replace<Map<rdf.Quad, bool>>(mut st.changes, Map.new())
     st.mark = .None
+    let before = st.revision
     for (q, added) in changes.entries() {
         if added {
             let _ = st.remove(q)
@@ -34,6 +39,7 @@ pub fn Store.rollback_edit(mut st: Store) {
             let _ = st.insert(q)
         }
     }
+    st.revision = before
     st.dict.rewind(mark)
 }
 
@@ -43,4 +49,16 @@ pub fn Store.snapshot(st: Store) -> Store {
     let copy = st.clone()
     copy.rollback_edit()
     copy
+}
+
+/// Local mutation counter for the committed base of a private edit.
+pub fn Store.revision(st: Store) -> u64 { st.revision }
+
+pub fn Store.editing(st: Store) -> bool { st.mark.is_some() }
+
+/// Net quad additions (true) and removals (false) since begin_edit.
+pub fn Store.changes(st: Store) -> Vec<(rdf.Quad, bool)> {
+    let out: Vec<(rdf.Quad, bool)> = Vec.with_capacity(st.changes.len())
+    for (q, added) in st.changes.entries() { out.push((q, added)) }
+    out
 }

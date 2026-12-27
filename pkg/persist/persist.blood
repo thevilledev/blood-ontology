@@ -34,7 +34,8 @@ pub struct Synced {
     pub sorted_quads: u64 = 0
     pub inspected_quads: u64 = 0
     /// The statements on disk, sorted.
-    priv quads: Vec<rdf.Quad>
+    priv quads: std.BTreeSet<rdf.Quad>
+    priv revision: u64 = 0
     /// The number on disk of each term in memory, by its id; 0 for a term not on disk.
     priv disk_of: Vec<u32>
     priv next: u32
@@ -152,7 +153,7 @@ priv fn number_at(mut db: kv.KvDb, word: str) -> Option<u64> needs { std.sys.Fs 
 priv fn read_all(mut db: kv.KvDb, dir: str, mut st: rdf.store.Store, mut prefixes: rdf.io.Prefixes) -> std.Result<Synced, Failure> needs { std.sys.Fs } fails { kv.Error } {
     let damaged: std.Result<Synced, Failure> = .Err(Failure { msg: "$dir: the store is damaged: a record cannot be read" })
     let format = db.get(meta_key("format").view_of())?
-    let s = Synced { dir: dir.clone(), generation: 0, quads: [], disk_of: [], next: 1, prefixes: [] }
+    let s = Synced { dir: dir.clone(), generation: 0, quads: std.BTreeSet.new(), disk_of: [], next: 1, prefixes: [] }
     let .Some(found) = format else {
         // A directory with no format record is a new store, unless it holds something else.
         if db.scan(.None, .None)?.len() > 0 { return .Err(Failure { msg: "$dir: not a bonto store" }) }
@@ -189,7 +190,9 @@ priv fn read_all(mut db: kv.KvDb, dir: str, mut st: rdf.store.Store, mut prefixe
         }
         // Only a graph name may be the default graph.
         if ids[1] == rdf.DEFAULT_GRAPH.raw || ids[2] == rdf.DEFAULT_GRAPH.raw || ids[3] == rdf.DEFAULT_GRAPH.raw { return damaged }
-        let _ = st.insert(rdf.Quad { s: rdf.TermId { raw: ids[1] }, p: rdf.TermId { raw: ids[2] }, o: rdf.TermId { raw: ids[3] }, g: rdf.TermId { raw: ids[0] } })
+        let q = rdf.Quad { s: rdf.TermId { raw: ids[1] }, p: rdf.TermId { raw: ids[2] }, o: rdf.TermId { raw: ids[3] }, g: rdf.TermId { raw: ids[0] } }
+        let _ = st.insert(q)
+        let _ = s.quads.insert(q)
     }
     for e in db.scan_prefix("p")? {
         let .Some(name) = text_of(e.key, 1, e.key.len()) else { return damaged }
@@ -197,21 +200,8 @@ priv fn read_all(mut db: kv.KvDb, dir: str, mut st: rdf.store.Store, mut prefixe
         prefixes.set(name, target)
         s.prefixes.push((name, target))
     }
-    s.quads = sorted(st)
+    s.revision = st.revision()
     .Ok(s)
-}
-
-priv fn quad_order(a: rdf.Quad, b: rdf.Quad) -> std.Ordering {
-    if a.g != b.g { return a.g.raw.cmp(b.g.raw) }
-    if a.s != b.s { return a.s.raw.cmp(b.s.raw) }
-    if a.p != b.p { return a.p.raw.cmp(b.p.raw) }
-    a.o.raw.cmp(b.o.raw)
-}
-
-priv fn sorted(st: rdf.store.Store) -> Vec<rdf.Quad> {
-    let all = st.matching(rdf.store.Pattern {})
-    all.sort_by({ a, b => quad_order(a, b) })
-    all
 }
 
 /// Opens the store at `dir` and reads it into `st`, which must be empty, and `prefixes`.
@@ -270,46 +260,62 @@ priv fn number_of(s: Synced, st: rdf.store.Store, id: rdf.TermId, mut fresh: std
 /// Writes what changed in `st` and `prefixes` since the last save or open, all of it or
 /// none. Nothing is written when nothing changed.
 pub fn Synced.save(mut s: Synced, st: rdf.store.Store, prefixes: rdf.io.Prefixes) -> Saved needs { std.sys.Fs } fails { Failure } {
-    s.sorted_quads = st.len()
-    s.inspected_quads = 0
-    let now = sorted(st)
+    if st.editing() { fail Failure { msg: "use save_edit for a private edit" } }
+    let saved = write_changes(mut s, st, prefixes, false)?
+    s.revision = st.revision()
+    saved
+}
+
+/// Commit an edit on the same Store passed to open. Additional data loaded
+/// before begin_edit requires one full comparison to establish a new baseline.
+/// On failure the caller retains the edit for rollback.
+pub fn Synced.save_edit(mut s: Synced, mut st: rdf.store.Store, prefixes: rdf.io.Prefixes) -> Saved needs { std.sys.Fs } fails { Failure } {
+    if !st.editing() { fail Failure { msg: "no private edit to save" } }
+    let incremental = st.revision() == s.revision
+    let saved = write_changes(mut s, st, prefixes, incremental)?
+    st.commit_edit()
+    s.revision = st.revision()
+    saved
+}
+
+priv fn diff(mut s: Synced, st: rdf.store.Store, incremental: bool) -> Vec<(rdf.Quad, bool)> {
+    s.sorted_quads = 0
+    if incremental {
+        s.inspected_quads = st.changed_quads()
+        return st.changes()
+    }
+    // Both indexes already provide membership tests. Full saves also cover
+    // callers that edited the store directly outside a private transaction.
+    s.inspected_quads = s.quads.len() + st.len()
+    let changes: Vec<(rdf.Quad, bool)> = []
+    s.quads.for_each({ q =>
+        if !st.contains(q) { changes.push((q, false)) }
+    })
+    let _ = st.scan(rdf.store.Pattern {}, { q =>
+        if !s.quads.contains(q) { changes.push((q, true)) }
+        true
+    })
+    changes
+}
+
+priv fn write_changes(mut s: Synced, st: rdf.store.Store, prefixes: rdf.io.Prefixes, incremental: bool) -> Saved needs { std.sys.Fs } fails { Failure } {
+    let changes = diff(mut s, st, incremental)
     let batch = kv.WriteBatch.new()
     let fresh: std.Map<u32, u32> = std.Map.new()
     let next = s.next
     let out = Saved { added: 0, removed: 0, terms: 0 }
-
-    // Both lists are sorted the same way: walk them together.
-    let i: u64 = 0
-    let j: u64 = 0
-    while i < s.quads.len() || j < now.len() {
-        s.inspected_quads += 1
-        let order: std.Ordering = if i >= s.quads.len() { .Greater } else if j >= now.len() { .Less } else { quad_order(s.quads[i], now[j]) }
-        match order {
-            .Equal => {
-                i += 1
-                j += 1
-            }
-            .Less => {
-                // On disk and no longer in the graph. Its terms have numbers already.
-                let q = s.quads[i]
-                let g = number_of(s, st, q.g, mut fresh, mut next, mut batch)?
-                let subject = number_of(s, st, q.s, mut fresh, mut next, mut batch)?
-                let p = number_of(s, st, q.p, mut fresh, mut next, mut batch)?
-                let o = number_of(s, st, q.o, mut fresh, mut next, mut batch)?
-                batch.delete(quad_key(g, subject, p, o).view_of())
-                out.removed += 1
-                i += 1
-            }
-            .Greater => {
-                let q = now[j]
-                let g = number_of(s, st, q.g, mut fresh, mut next, mut batch)?
-                let subject = number_of(s, st, q.s, mut fresh, mut next, mut batch)?
-                let p = number_of(s, st, q.p, mut fresh, mut next, mut batch)?
-                let o = number_of(s, st, q.o, mut fresh, mut next, mut batch)?
-                batch.put(quad_key(g, subject, p, o).view_of(), "")
-                out.added += 1
-                j += 1
-            }
+    for (q, added) in changes {
+        let g = number_of(s, st, q.g, mut fresh, mut next, mut batch)?
+        let subject = number_of(s, st, q.s, mut fresh, mut next, mut batch)?
+        let p = number_of(s, st, q.p, mut fresh, mut next, mut batch)?
+        let o = number_of(s, st, q.o, mut fresh, mut next, mut batch)?
+        let key = quad_key(g, subject, p, o)
+        if added {
+            batch.put(key.view_of(), "")
+            out.added += 1
+        } else {
+            batch.delete(key.view_of())
+            out.removed += 1
         }
     }
     out.terms = (next - s.next).to_u64()
@@ -352,7 +358,13 @@ pub fn Synced.save(mut s: Synced, st: rdf.store.Store, prefixes: rdf.io.Prefixes
 
     s.generation += 1
     s.next = next
-    s.quads = now
+    for (q, added) in changes {
+        if added {
+            let _ = s.quads.insert(q)
+        } else {
+            let _ = s.quads.remove(q)
+        }
+    }
     s.prefixes = declared
     for (id, number) in fresh.entries() {
         while s.disk_of.len() <= id.to_u64() { s.disk_of.push(0) }
