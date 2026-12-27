@@ -77,15 +77,18 @@ def check_http(binary, store, log, supervisor):
     # The path query can exhaust its logical work budget in 97 ms on CI.
     # Give the watchdog a clear margin to interrupt it first.
     guarded = [sys.executable, supervisor, "--bonto", binary, "--store", store, "--seconds", "0.02"]
-    with server(guarded, log) as (process, port):
-        try:
-            request(port, "POST", "/sparql", "ASK { ?s <urn:p>+ ?o }")
-        except (ConnectionResetError, http.client.RemoteDisconnected):
-            pass
-        else:
-            raise AssertionError("slow query completed before watchdog interruption")
-        ready(process, port)
-        assert request(port, "POST", "/sparql", ask, Accept="text/csv") == (200, b"true\n")
+    for workers in ("1", "2"):
+        previous = log.read_bytes().count(b"bonto.watchdog outcome=timeout")
+        with server([*guarded, "--workers", workers], log) as (process, port):
+            try:
+                request(port, "POST", "/sparql", "ASK { ?s <urn:p>+ ?o }")
+            except (ConnectionResetError, http.client.RemoteDisconnected):
+                pass
+            else:
+                raise AssertionError("slow query completed before watchdog interruption")
+            ready(process, port)
+            assert request(port, "POST", "/sparql", ask, Accept="text/csv") == (200, b"true\n")
+        assert log.read_bytes().count(b"bonto.watchdog outcome=timeout") == previous + 1
     events = log.read_text()
     for outcome in ("saved", "limit", "timeout"):
         assert f"outcome={outcome}" in events, outcome

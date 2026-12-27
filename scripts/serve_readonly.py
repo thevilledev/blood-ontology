@@ -13,13 +13,13 @@ import time
 
 
 def monitor(worker, seconds):
-    """The endpoint emits one pair of markers inside its serializing lock."""
-    deadline = None
+    """Track overlapping reads by ID. Serial requests have no ID."""
+    deadlines = {}
     pending = b""
     with selectors.DefaultSelector() as events:
         events.register(worker.stderr, selectors.EVENT_READ)
         while True:
-            wait = None if deadline is None else deadline - time.monotonic()
+            wait = min(deadlines.values()) - time.monotonic() if deadlines else None
             if (wait is not None and wait <= 0) or not events.select(wait):
                 worker.kill()
                 worker.wait()
@@ -31,10 +31,13 @@ def monitor(worker, seconds):
             lines = (pending + data).split(b"\n")
             pending = lines.pop()
             for line in lines:
-                if line == b"bonto.begin read":
-                    deadline = time.monotonic() + seconds
-                elif line.startswith(b"bonto.end "):
-                    deadline = None
+                if line.startswith((b"bonto.begin ", b"bonto.end ")):
+                    fields = line.split()
+                    request_id = next((field for field in fields if field.startswith(b"id=")), None)
+                    if fields[0] == b"bonto.begin":
+                        deadlines[request_id] = time.monotonic() + seconds
+                    else:
+                        deadlines.pop(request_id, None)
                 sys.stderr.buffer.write(line + b"\n")
             sys.stderr.flush()
 
@@ -44,9 +47,12 @@ def main():
     parser.add_argument("--bonto", type=Path, default=Path("./bonto"))
     parser.add_argument("--store", required=True, type=Path)
     parser.add_argument("--port", type=int, default=3030)
+    parser.add_argument("--workers", type=int, default=1, help="Concurrent HTTP workers in the supervised process")
     parser.add_argument("--seconds", type=float, default=10)
     parser.add_argument("--memory-mib", type=int, default=4096)
     args = parser.parse_args()
+    if not 1 <= args.workers <= 32:
+        parser.error("expected 1 to 32 workers")
     if not math.isfinite(args.seconds) or args.seconds <= 0 or args.memory_mib <= 0:
         parser.error("limits must be finite and positive")
 
@@ -59,7 +65,7 @@ def main():
 
     signal.signal(signal.SIGTERM, shutdown)
     command = [args.bonto.resolve(), "serve", "--store", args.store.resolve(),
-               "--port", str(args.port)]
+               "--port", str(args.port), "--workers", str(args.workers)]
     while True:
         with subprocess.Popen(command, stderr=subprocess.PIPE, preexec_fn=limit_memory) as worker:
             try:

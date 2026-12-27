@@ -137,8 +137,11 @@ Run with Python 3 and the matching binary from the same release.
 python3 scripts/serve_readonly.py --bonto ./bonto --store kg --seconds 10 --memory-mib 4096
 ```
 
-The supervisor limits worker virtual address space. Its monotonic deadline starts
-when evaluation begins. A timeout closes all client connections and reloads the
+The supervisor limits virtual address space for the whole process. Pass
+`--workers 4` to allow four concurrent requests within that budget. The
+default is one. A separate monotonic deadline starts for each evaluation
+when the supervisor reads its begin marker. Completing a fast request leaves
+other requests' deadlines running. Any timeout closes all connections and reloads the
 store in a fresh worker. Wait for readiness before retrying. A startup failure or
 worker crash exits the supervisor for investigation. Keep stderr draining to a log.
 Stop the supervisor with SIGTERM. The worker always opens an existing store read-only.
