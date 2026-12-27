@@ -90,10 +90,14 @@ pub fn serve_workers(move server: Server, port: u16, options: http.ServeOptions,
     })
     let writer = shared(move server)
     defer std.sync.Shared.release_mutex(move writer)
-    provide { Readers(writer, current, port), Routes, http.Ticker.None, http.WorkerLane.FromPool(pool), http.PipeLane.None, http.SseHub.None } {
+    let listener = http.listen_on(options.addr, port)?
+    defer std.sys.Net.close_quiet(move listener)
+    let bound_port = std.sys.Net.local_port(listener)?
+    if port == 0 { std.sys.Stdio.eprintln("bonto: listening on http://127.0.0.1:$bound_port/sparql") }
+    provide { Readers(writer, current, bound_port), Routes, http.Ticker.None, http.WorkerLane.FromPool(pool), http.PipeLane.None, http.SseHub.None } {
         scope {
             let task = fork { pool.run() }
-            try { http.serve_exchange(port, options)? } catch {
+            try { http.serve_exchange_on(listener, options)? } catch {
                 e => {
                     pool.close()
                     std.tasks.Task.join_ok<()>(move task)
