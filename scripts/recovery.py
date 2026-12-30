@@ -40,12 +40,24 @@ def verify(binary, store):
 def rehearse(root, previous, candidate):
     source = root / "data.trig"
     source.write_text(DATA)
+    original = root / "original"
+    rollback = root / "rollback"
+    run(previous, original, "load", "--reason", source)
+    expected = verify(previous, original)
+    shutil.copytree(original, rollback)
+
+    # Export with the matching reader before crossing kv table formats.
     live = root / "live"
-    backup = root / "backup"
-    run(previous, live, "load", "--reason", source)
-    expected = verify(previous, live)
-    shutil.copytree(live, backup)
+    if previous != candidate:
+        transfer = root / "transfer.trig"
+        run(previous, original, "convert", "--to", "trig", "-o", transfer)
+        run(candidate, live, "load", transfer)
+        run(candidate, live, "index")
+    else:
+        shutil.copytree(original, live)
     assert verify(candidate, live) == expected
+    backup = root / "backup"
+    shutil.copytree(live, backup)
     upgraded = root / "upgraded"
     shutil.copytree(backup, upgraded)
     run(candidate, upgraded, "update", "-e", PREFIX + "CREATE GRAPH ex:empty")
@@ -64,9 +76,9 @@ def rehearse(root, previous, candidate):
         run(candidate, store, "update", "-e", PREFIX + "DELETE DATA { ex:rex a ex:Dog }")
         assert not ask(candidate, store, INFERRED)
         assert ask(candidate, store, OWNER)
-    for binary, name in [(candidate, "restore"), (previous, "rollback")]:
+    for binary, saved, name in [(candidate, backup, "restore"), (previous, rollback, "previous")]:
         restored = root / name
-        shutil.copytree(backup, restored)
+        shutil.copytree(saved, restored)
         assert verify(binary, restored) == expected
 
 

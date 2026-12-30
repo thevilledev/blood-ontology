@@ -15,14 +15,15 @@ cat VERSION
 Expect 15 checks to pass. For a single operator on a trusted local machine, start
 with a [supervised read-only store](http.md#supervised-read-only-store-on-linux).
 Check [memory requirements](capacity.md) and rehearse [rollback](store.md#offline-backup-restore-and-rollback)
-before switching stores. The store format is bonto-store-1. Keep the previous binary
+before switching stores. For stores built with Blood 0.0.23, follow the
+[export and reload procedure](store.md#upgrading-from-blood-0023). Keep the previous binary
 and matching offline backup until the new installation passes your workload checks.
 
 For a managed local service see the [systemd installation and rollback guide](service.md).
 
 ## Building
 
-Use a clean checkout with the pinned W3C submodule and Blood 0.0.23. The compiler
+Use a clean checkout with the pinned W3C submodule and Blood 0.0.28. The compiler
 is pre-alpha. Qualify toolchain changes with the full conformance suite and recovery
 rehearsal. CI verifies the installer and compiler archive before installation.
 
