@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## [v0.2.0](https://github.com/thevilledev/blood-ontology/releases/tag/v0.2.0) — 2026-12-30
+
 - HTTP writes roll back when reasoning fails. A stale writer returns 409. Other save
   failures return 503. Restart and verify the store before retrying.
 - HTTP and MCP cap logical work and inference by default. Large responses may now

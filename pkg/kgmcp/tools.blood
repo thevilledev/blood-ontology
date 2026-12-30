@@ -34,7 +34,7 @@ pub fn catalog() -> mcp.Catalog fails { mcp.Error } {
 
 /// A session that offers the tools.
 pub fn session() -> mcp.Session fails { mcp.Error } {
-    let config = mcp.Session.Config.new("bonto", "0.1.0")
+    let config = mcp.Session.Config.new("bonto", "0.2.0")
     config.instructions = .Some("A read-only RDF knowledge graph with OWL 2 RL inference. Start with schema_summary, then query with sparql_query.")
     mcp.Session.new(move config, catalog()?)?
 }

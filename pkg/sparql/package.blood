@@ -2,6 +2,7 @@
 /// Pure Blood: no capabilities and no FFI.
 Package {
     name: "sparql"
+    version: "0.2.0"
     src: "."
     caps: []
     test_caps: [.Fs]

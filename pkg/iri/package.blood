@@ -2,6 +2,7 @@
 /// Pure Blood: no capabilities and no FFI.
 Package {
     name: "iri"
+    version: "0.2.0"
     src: "."
     caps: []
 }

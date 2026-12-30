@@ -5,7 +5,7 @@
 /// no sense.
 namespace bonto
 
-pub const VERSION: str = "bonto 0.1.0"
+pub const VERSION: str = "bonto 0.2.0"
 
 /// The data a command works on.
 @derive(cli.Command)
