@@ -3,6 +3,7 @@
 /// inferred triple.
 Package {
     name: "kgmcp"
+    version: "0.2.0"
     src: "."
     caps: [.Fs]
     deps: [

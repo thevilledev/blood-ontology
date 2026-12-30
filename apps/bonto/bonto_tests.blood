@@ -156,7 +156,7 @@ test "a command line that makes no sense exits with 2, and help with 0" {
     provide { std.sys.MemFs } {
         let help = ran(["--help"])
         assert help.code == 0 && help.err == "" && help.out.contains("Usage: bonto <COMMAND>") && help.out.contains("  explain  Show how a triple was inferred")
-        assert ran(["--version"]).out == "bonto 0.1.0\n"
+        assert ran(["--version"]).out == "bonto 0.2.0\n"
         for line in ["frob", "query|--nope", "explain|x.ttl", "run", ""] {
             let args: Vec<str> = if line == "" { [] } else { line.split("|") }
             let r = ran(args)

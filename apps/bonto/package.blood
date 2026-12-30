@@ -2,6 +2,7 @@
 /// explain an inference, run a pipeline, and serve a graph over HTTP or to an AI assistant.
 Package {
     name: "bonto"
+    version: "0.2.0"
     src: "."
     entry: "bonto.main"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]

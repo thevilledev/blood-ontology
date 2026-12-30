@@ -2,6 +2,7 @@
 /// until nothing new follows. Pure Blood: no capabilities and no FFI.
 Package {
     name: "owlrl"
+    version: "0.2.0"
     src: "."
     caps: []
     deps: [Dep { name: "rdf" }, Dep { name: "rdf.store" }]

@@ -3,6 +3,7 @@
 /// and graphs exported. Reads and writes only the files a caller or a pipeline file names.
 Package {
     name: "pipeline"
+    version: "0.2.0"
     src: "."
     caps: [.Fs]
     deps: [

@@ -1,6 +1,7 @@
 /// `rdf.io`: N-Triples, N-Quads, Turtle and TriG parsers and serializers, and an RDF/XML parser.
 Package {
     name: "rdf.io"
+    version: "0.2.0"
     src: "."
     caps: []
     test_caps: [.Fs]
