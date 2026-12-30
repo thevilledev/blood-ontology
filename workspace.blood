@@ -2,11 +2,11 @@
 /// `pkg/rdf/io`; `apps/*` holds the binaries.
 Workspace {
     members: ["pkg/**", "apps/*"]
-    toolchain: "0.0.23"
+    toolchain: "0.0.28"
     // What the `http` package's own dependencies may touch. Only `endpoint` and `bonto` use it.
     grants: [
-        Grant { via: ["http", "schedule"], caps: [.Clock] }
-        Grant { via: ["http", "tls"], caps: [.Fs] }
-        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+        Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["http", "tls"], source: .Blood, caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
     ]
 }

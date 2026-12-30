@@ -200,8 +200,8 @@ priv fn read_all(mut db: kv.KvDb, dir: str, mut st: rdf.store.Store, mut prefixe
         let ids: Vec<u32> = []
         for i in 0..4 {
             let number = std.bytes.load_u32_be(e.key, 1 + 4 * i)
-            if !mem_of.contains(number) { return damaged }
-            ids.push(mem_of.get(number) ?? 0)
+            let .Some(raw) = mem_of.get_cloned(number) else { return damaged }
+            ids.push(raw)
         }
         // Only a graph name may be the default graph.
         if ids[1] == rdf.DEFAULT_GRAPH.raw || ids[2] == rdf.DEFAULT_GRAPH.raw || ids[3] == rdf.DEFAULT_GRAPH.raw { return damaged }

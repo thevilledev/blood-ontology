@@ -1,19 +1,19 @@
 # blood-ontology
 
 An RDF / SPARQL / OWL RL stack written from first principles in [Blood](https://github.com/anomalyco/blood)
-(pre-alpha; pinned to `0.0.23` in `workspace.blood`).
+(pre-alpha; pinned to `0.0.28` in `workspace.blood`).
 
 ## Toolchain
 
 ```sh
-curl -fsSLO https://raw.githubusercontent.com/anomalyco/blood/v0.0.23/tools/install/install.sh
-sh install.sh --version 0.0.23
+curl -fsSLO https://raw.githubusercontent.com/anomalyco/blood/v0.0.28/tools/install/install.sh
+sh install.sh --version 0.0.28
 export PATH="$HOME/.blood/bin:$PATH"
 git submodule update --init --depth 1   # W3C test suites in third_party/rdf-tests
 blood pkg fetch                         # the Blood packages package.lock pins; once per machine
 ```
 
-The installer drops the Blood agent skill at `~/.blood/toolchains/v0.0.23/share/skill/`
+The installer drops the Blood agent skill at `~/.blood/toolchains/v0.0.28/share/skill/`
 (`SKILL.md`, `references/{language,errors,traps}.md`). Read it before writing Blood.
 `blood guide <topic>` and `blood map --sig 'std.text.*'` answer API questions offline.
 

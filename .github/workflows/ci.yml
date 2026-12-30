@@ -14,16 +14,16 @@ jobs:
         with:
           submodules: true
           persist-credentials: false
-      - name: Verify and install Blood 0.0.23
+      - name: Verify and install Blood 0.0.28
         working-directory: ${{ runner.temp }}
         run: |
-          archive=blood-0.0.23-linux-x86_64.tar.gz
-          curl --retry 3 -fsSLO https://raw.githubusercontent.com/anomalyco/blood/v0.0.23/tools/install/install.sh
-          echo 'efcfc001edd1fe2ca77705a0efbed7b780ce7efc7516ed6d64ec13699e1c6fc3  install.sh' | sha256sum -c -
-          curl --retry 3 -fsSLO "https://github.com/anomalyco/blood/releases/download/v0.0.23/$archive"
-          echo "22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a  $archive" > SHA256SUMS.txt
+          archive=blood-0.0.28-linux-x86_64.tar.gz
+          curl --retry 3 -fsSLO https://raw.githubusercontent.com/anomalyco/blood/v0.0.28/tools/install/install.sh
+          echo '29e42b571c5a519500dd65a94a285d20ade25f9a953f78c935f139309b526251  install.sh' | sha256sum -c -
+          curl --retry 3 -fsSLO "https://github.com/anomalyco/blood/releases/download/v0.0.28/$archive"
+          echo "6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b  $archive" > SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt
-          sh install.sh --version 0.0.23 --archive "$archive" --checksums SHA256SUMS.txt
+          sh install.sh --version 0.0.28 --archive "$archive" --checksums SHA256SUMS.txt
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - name: Fetch the pinned Blood packages
         run: blood pkg fetch

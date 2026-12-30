@@ -18,14 +18,14 @@ Every semantic-web layer is implemented here against the W3C specifications. Blo
 packages are used only for plumbing: regex, decimal, XML tokens, HTTP, TOML, MCP framing and
 the `kv` storage engine.
 
-> Blood is early pre-alpha, and so is this. The toolchain is pinned to `0.0.23`.
+> Blood is early pre-alpha, and so is this. The toolchain is pinned to `0.0.28`.
 
 ## Install
 
 ```sh
 # 1. The Blood toolchain, pinned
-curl -fsSLO https://raw.githubusercontent.com/anomalyco/blood/v0.0.23/tools/install/install.sh
-sh install.sh --version 0.0.23
+curl -fsSLO https://raw.githubusercontent.com/anomalyco/blood/v0.0.28/tools/install/install.sh
+sh install.sh --version 0.0.28
 export PATH="$HOME/.blood/bin:$PATH"
 
 # 2. This repository and the Blood packages it pins

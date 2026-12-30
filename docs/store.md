@@ -12,6 +12,24 @@ bonto serve --store kg --allow-update                            # every change 
 General SPARQL, updates and `load` work on the whole graph in memory. For direct
 reads of one subject, use [indexed reads](#indexed-reads).
 
+## Upgrading from Blood 0.0.23
+
+Blood 0.0.26 changed the underlying `kv` table format. The v4 reader
+rejects v3 SSTables with `kv.Error.Corrupt`, even when the logical
+`bonto-store` marker matches. Stop writers and keep an [offline backup](#offline-backup-restore-and-rollback)
+with the previous binary. Use that binary on a copy to export the data,
+then load it into a fresh directory with the new binary.
+
+```sh
+./bonto-old convert --store kg.restore --to trig -o kg.trig
+./bonto load --store kg.new kg.trig
+```
+
+Record and recreate [empty graph names](#what-is-inside) separately.
+Rebuild any lookup index with `./bonto index --store kg.new`. Verify
+representative queries and explanations before switching traffic.
+For rollback, use the old binary with its matching offline copy.
+
 ## Who writes
 
 | Command | Writes to the store |
@@ -111,7 +129,9 @@ The layout is described at the top of [`pkg/persist/persist.blood`](../pkg/persi
 2. Copy the complete directory to a fresh location, including the manifest and logs.
    For example, with new destination names, run `cp -a kg kg.backup` and then
    `cp -a kg.backup kg.restore`. Keep the backup offline and test only the restore.
-3. Open the copy with the candidate binary. Run `bonto query --store kg.restore -e
+3. For an [upgrade from Blood 0.0.23](#upgrading-from-blood-0023), export and
+   reload first and use `kg.new` for the checks below. For compatible formats,
+   open the copy with the candidate binary. Run `bonto query --store kg.restore -e
    'SELECT (COUNT(*) AS ?n) WHERE { ?s ?p ?o }'` and compare the saved checks,
    including named graphs and inferred facts. Test a write and restart on a disposable
    copy. Use a fresh verified restore for cutover.

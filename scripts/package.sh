@@ -14,9 +14,9 @@ cp LICENSE README.md CHANGELOG.md package.lock "$root/"
 install -Dm644 deploy/bonto.service "$root/deploy/bonto.service"
 install -Dm755 scripts/serve_readonly.py "$root/scripts/serve_readonly.py"
 install -m755 bonto "$root/bonto"
-cp "$HOME/.blood/toolchains/v0.0.23/LICENSE" "$root/BLOOD-LICENSE"
-cp "$HOME/.blood/toolchains/v0.0.23/THIRD-PARTY-NOTICES.md" "$root/"
-printf 'bonto %s\nBlood 0.0.23\nStore bonto-store-1\n' "$revision" > "$root/VERSION"
+cp "$HOME/.blood/toolchains/v0.0.28/LICENSE" "$root/BLOOD-LICENSE"
+cp "$HOME/.blood/toolchains/v0.0.28/THIRD-PARTY-NOTICES.md" "$root/"
+printf 'bonto %s\nBlood 0.0.28\nStore bonto-store-1 / bonto-store-2 (kv SST v4)\n' "$revision" > "$root/VERSION"
 tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$epoch" \
     --mode='u+rwX,go+rX,go-w' -C "$stage" -cf - "$name" | gzip -n > "target/$name.tar.gz"
 (

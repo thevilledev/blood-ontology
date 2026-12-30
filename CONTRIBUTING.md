@@ -4,8 +4,8 @@
 
 ```sh
 # The Blood toolchain, pinned to the version in workspace.blood
-curl -fsSLO https://raw.githubusercontent.com/anomalyco/blood/v0.0.23/tools/install/install.sh
-sh install.sh --version 0.0.23
+curl -fsSLO https://raw.githubusercontent.com/anomalyco/blood/v0.0.28/tools/install/install.sh
+sh install.sh --version 0.0.28
 export PATH="$HOME/.blood/bin:$PATH"
 
 git clone --recurse-submodules --shallow-submodules https://github.com/thevilledev/blood-ontology
@@ -17,7 +17,7 @@ In an existing clone, `git submodule update --init --depth 1` fetches the W3C te
 into `third_party/rdf-tests`. The tests need them; building `bonto` does not.
 
 New to Blood? The installer puts a language guide at
-`~/.blood/toolchains/v0.0.23/share/skill/` (`SKILL.md` and `references/`). `blood guide <topic>`
+`~/.blood/toolchains/v0.0.28/share/skill/` (`SKILL.md` and `references/`). `blood guide <topic>`
 and `blood map --sig 'std.text.*'` answer API questions offline.
 
 ## Everyday commands
